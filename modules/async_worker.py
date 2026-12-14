@@ -1686,6 +1686,9 @@ def worker(queue):
             job.cpp_expansion = False
             return
         from extras.expansion import FooocusExpansion
+        if (sd_cpp.session.process is not None
+                and ldm_patched.modules.model_management.text_encoder_device().type != 'cpu'):
+            sd_cpp.session.release()
         model = pipeline.final_expansion or FooocusExpansion()
         for task in tasks:
             if job.last_stop == 'stop':
@@ -1835,7 +1838,8 @@ def worker(queue):
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
             loras=adapters, vae=vae, image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
-            trace_cfg=compare)
+            trace_cfg=compare, reuse=not (compare or async_task.input_image_checkbox or async_task.enhance_checkbox
+                                         or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
             for t in tasks]
         if edit is not None and not edit.direct:
             requests = [edit.request(request) for request in requests]
@@ -1849,7 +1853,7 @@ def worker(queue):
         apply_patch_settings(async_task)
         inpaint_worker.current_task = None
         pipeline.release_models()
-        if not (edit and edit.direct) and not upload:
+        if not (edit and edit.direct) and not upload and sd_cpp.session.process is None:
             sd_cpp.report_vram(torch.cuda, sd_cpp.SD_CPP, async_task.warn)
         if compare:
             performance_metrics.begin_generation(async_task)
@@ -2568,7 +2572,14 @@ def worker(queue):
                 return
             manager.interrupt_current_processing(False)
             job.processing = True
-        backend(job)
+        if (job.renderer != sd_cpp.SD_CPP or job.input_image_checkbox or job.enhance_checkbox
+                or job.black_out_nsfw or modules.config.default_black_out_nsfw):
+            sd_cpp.session.release()
+        try:
+            backend(job)
+        finally:
+            if job.last_stop:
+                sd_cpp.session.release()
 
     while True:
         task = queue.take()

@@ -73,7 +73,7 @@ Record device, build, model hash and whether the OS file cache was warm.
 ## Windows CPP packages
 
 Close other Fooocus processes and extract the package beside `run.bat` in
-a CPP-capable Fooocus Advanced installation. Both packages reuse the
+a CPP-capable Fooocus Forward installation. Both packages reuse the
 installed Python environment and local models and write to `Fooocus/outputs`.
 
 | Package | Launcher | Runtime | Separate settings |
@@ -91,6 +91,26 @@ Run `Start-CPP.bat --check` or `Start-Vulkan.bat --check` from a terminal for
 a device probe without loading models. The CUDA launcher checks for a CUDA
 device in both PyTorch and sd-cli before opening the UI. A failed CUDA probe
 stops startup. Check for `[CUDA] sd-cli: CUDA0` and the GPU name.
+
+### Reuse a loaded model
+
+For ordinary text-to-image jobs, Forward can keep one local CPP process and
+its model context alive between images. The helper uses the shared library
+from build `999f489` beside `sd-cli`. It receives prompts and returns RGB
+pixels and previews through private pipes. No extra Python installation or
+network service is needed. If the library is missing or incompatible, Forward
+uses the CLI.
+
+To check reuse, select **stable-diffusion.cpp**, turn off UCache and tiled
+VAE and generate two images in one click. Look for `[CPP] Reusing model context.`
+on the second image. Prompt, seed and sampler settings are sent for each
+image. Changing the checkpoint, VAE or LoRAs reloads the context. The process
+exits after 60 idle seconds, on cancellation or before a different backend
+needs the GPU. GPU prompt expansion may also release it between clicks.
+
+Comparison runs always use the CLI for a cold start. Edits, Enhance, safety
+filtering and special CLI modes also use the existing paths. To measure a
+series without reuse, set `FOOOCUS_CPP_REUSE=0` before launching Forward.
 
 ### Measure CUDA performance
 

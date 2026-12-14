@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from PIL import Image
+from modules.sd_cpp_session import library_for, session
 
 
 NATIVE = 'Fooocus'
@@ -215,6 +216,7 @@ class RenderRequest:
     image_prompts: 'ImagePrompts | None' = field(default=None, repr=False, compare=False)
     ucache: bool = False
     trace_cfg: bool = False
+    reuse: bool = False
 
     @property
     def sampling_steps(self):
@@ -522,14 +524,24 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
 
 
 def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=print, preview=None, record_stage=None):
-    """Run one image in a private directory. Only the decoded RGB pixels leave it."""
-    command = [str(executable(cli)), *request.arguments()]
+    """Use a compatible local runtime for text jobs, or the isolated CLI path."""
+    cli = executable(cli)
+    command = [str(cli), *request.arguments()]
     if preview is not None:
         command.extend(['--preview', 'on' if '--script' in command else 'proj',
                         '--preview-path', PREVIEW_PATTERN, '--preview-interval', '1'])
     if cancelled():
         raise Cancelled()
     try:
+        library = library_for(cli) if request.reuse else None
+        if (library and request.init_image is None and not request.image_prompts
+                and not request.ucache and not request.vae_tiling and not request.trace_cfg
+                and '--conv-direct' not in command and '--script' not in command):
+            image = session.render(library, request, '--mmap' in command, cancelled, progress, timeout,
+                                   on_start, warn, preview, record_stage)
+            if image is not None:
+                return image
+        session.release()
         with tempfile.TemporaryDirectory(prefix='fooocus-sdcpp-') as name:
             directory = Path(name)
             if request.image_prompts:

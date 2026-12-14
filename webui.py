@@ -14,6 +14,7 @@ import modules.config_persistence as config_persistence
 import modules.external_api as external_api
 import modules.gradio_hijack as grh
 import modules.model_families as model_families
+from modules import sd_cpp
 import modules.style_sorter as style_sorter
 import modules.meta_parser
 from modules.composition import EMPTY_COMPOSITION
@@ -66,6 +67,10 @@ def generate_clicked(task: worker.AsyncTask):
                         continue
 
                 percentage, title, image = product
+                if hasattr(task, 'comparison_times'):
+                    second = bool(task.comparison_times)
+                    percentage = int(percentage / 2) + (50 if second else 0)
+                    title = ('2/2 · sd-cli · ' if second else '1/2 · Fooocus · ') + title
                 yield gr.update(visible=True, value=modules.html.make_progress_html(percentage, title)), \
                     gr.update(visible=True, value=image) if image is not None else gr.update(), \
                     gr.update(), \
@@ -79,10 +84,15 @@ def generate_clicked(task: worker.AsyncTask):
                 if not args_manager.args.disable_enhance_output_sorting:
                     product = sort_enhance_images(product, task)
 
+                gallery_items = product
+                if getattr(task, 'comparison_times', None):
+                    captions = [f'{name} · {seconds:.2f} s' for name, seconds in task.comparison_times]
+                    gallery_items = [(image, captions[i] if i < len(captions) else 'Grid')
+                                     for i, image in enumerate(product)]
                 yield gr.update(visible=False), \
                     gr.update(visible=False), \
                     gr.update(visible=False), \
-                    gr.update(visible=True, value=product)
+                    gr.update(visible=True, value=gallery_items)
                 finished = True
 
                 # delete Fooocus temp images, only keep gradio temp images
@@ -842,6 +852,14 @@ with shared.gradio_root:
                     if initial_sd1_mode:
                         initial_refiner_model = 'None'
                     initial_api_mode = initial_base_model == external_api.API_BASE_MODEL
+                    if args_manager.args.sd_cpp:
+                        renderer = gr.Radio(
+                            label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE],
+                            value=sd_cpp.NATIVE,
+                            info='Experimental SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
+                                 'Enhance uses local SAM or SAM 3. Use Standard guidance and no refiner. '
+                                 'The Fooocus inpaint head, sharpness, adaptive CFG and ADM adjustments are inactive. '
+                                 'Compare uses text to image and the built-in VAE, without Fooocus V2 expansion.')
                     with gr.Row():
                         base_model = gr.Dropdown(
                             label='Base Model (SDXL, SD 1.4/1.5, or API)',
@@ -1443,9 +1461,10 @@ with shared.gradio_root:
                                                      info='Version of Fooocus inpaint model. If set, use performance Quality or Speed (no performance LoRAs) for best results.')
                         inpaint_strength = gr.Slider(label='Inpaint Denoising Strength',
                                                      minimum=0.0, maximum=1.0, step=0.001, value=1.0,
-                                                     info='Same as the denoising strength in A1111 inpaint. '
-                                                          'Only used in inpaint, not used in outpaint. '
-                                                          '(Outpaint always use 1.0)')
+                                                     info='Fooocus outpaint always uses full denoising. '
+                                                          'For sd-cli, the default 1.0 uses 0.70 for outpaint '
+                                                          'and 0.72 for inpaint with the initial image retained. '
+                                                          'Lower values are passed through to sd-cli.')
                         inpaint_respective_field = gr.Slider(label='Inpaint Respective Field',
                                                              minimum=0.0, maximum=1.0, step=0.001, value=0.618,
                                                              info='The area to inpaint. '
@@ -1689,6 +1708,9 @@ with shared.gradio_root:
         ctrls += [debugging_dino, dino_erode_or_dilate, debugging_enhance_masks_checkbox,
                   enhance_input_image, enhance_checkbox, enhance_uov_method, enhance_uov_processing_order,
                   enhance_uov_prompt_type]
+        if args_manager.args.sd_cpp:
+            ctrls += [renderer]
+        # The composition editor updates the last input immediately before submission.
         ctrls += enhance_ctrls
         ctrls += [composition_data]
 

@@ -1,3 +1,4 @@
+import args_manager
 import modules.core as core
 import os
 import torch
@@ -255,7 +256,8 @@ def prepare_text_encoder(async_call=True):
 @torch.no_grad()
 @torch.inference_mode()
 def refresh_everything(refiner_model_name, base_model_name, loras,
-                       base_model_additional_loras=None, use_synthetic_refiner=False, vae_name=None):
+                       base_model_additional_loras=None, use_synthetic_refiner=False, vae_name=None,
+                       use_expansion=True):
     global final_unet, final_clip, final_vae, final_refiner_unet, final_refiner_vae, final_expansion
 
     final_unet = None
@@ -286,19 +288,38 @@ def refresh_everything(refiner_model_name, base_model_name, loras,
     final_refiner_unet = model_refiner.unet_with_lora
     final_refiner_vae = model_refiner.vae
 
-    if supports_prompt_expansion() and final_expansion is None:
+    if use_expansion and supports_prompt_expansion() and final_expansion is None:
         final_expansion = FooocusExpansion()
 
     prepare_text_encoder(async_call=True)
     return
 
 
-refresh_everything(
-    refiner_model_name=modules.config.default_refiner_model_name,
-    base_model_name=modules.config.default_base_model_name,
-    loras=get_enabled_loras(modules.config.default_loras),
-    vae_name=modules.config.default_vae,
-)
+def release_models():
+    """Release native checkpoint references and CLIP results before switching renderers."""
+    import gc
+
+    global model_base, model_refiner, final_expansion, final_clip, final_unet, final_vae
+    global final_refiner_unet, final_refiner_vae
+    ldm_patched.modules.model_management.unload_all_models()
+    model_base = core.StableDiffusionModel()
+    model_refiner = core.StableDiffusionModel()
+    final_expansion = final_clip = final_unet = final_vae = None
+    final_refiner_unet = final_refiner_vae = None
+    loaded_ControlNets.clear()
+    clear_all_caches()
+    gc.collect()
+    ldm_patched.modules.model_management.soft_empty_cache()
+
+
+# With optional backends the first request determines which model needs loading.
+if not args_manager.args.sd_cpp:
+    refresh_everything(
+        refiner_model_name=modules.config.default_refiner_model_name,
+        base_model_name=modules.config.default_base_model_name,
+        loras=get_enabled_loras(modules.config.default_loras),
+        vae_name=modules.config.default_vae,
+    )
 
 
 @torch.no_grad()

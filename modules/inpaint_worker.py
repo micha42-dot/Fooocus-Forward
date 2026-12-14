@@ -3,7 +3,6 @@ import numpy as np
 
 from PIL import Image, ImageFilter
 from modules.util import resample_image, set_image_shape_ceil, get_image_shape_ceil
-from modules.upscaler import perform_upscale
 import cv2
 
 
@@ -129,7 +128,7 @@ def fooocus_fill(image, mask):
 
 
 class InpaintWorker:
-    def __init__(self, image, mask, use_fill=True, k=0.618):
+    def __init__(self, image, mask, use_fill=True, k=0.618, *, upscale=None, resize=None):
         a, b, c, d = compute_initial_abcd(mask > 0)
         a, b, c, d = solve_abcd(mask, a, b, c, d, k=k)
 
@@ -140,10 +139,12 @@ class InpaintWorker:
 
         # super resolution
         if get_image_shape_ceil(self.interested_image) < 1024:
-            self.interested_image = perform_upscale(self.interested_image)
+            if upscale is None:
+                from modules.upscaler import perform_upscale as upscale
+            self.interested_image = upscale(self.interested_image)
 
         # resize to make images ready for diffusion
-        self.interested_image = set_image_shape_ceil(self.interested_image, 1024)
+        self.interested_image = (resize or set_image_shape_ceil)(self.interested_image, 1024)
         H, W, C = self.interested_image.shape
 
         # process mask
@@ -227,11 +228,15 @@ class InpaintWorker:
         return
 
     def color_correction(self, img):
-        fg = img.astype(np.float32)
-        bg = self.image.copy().astype(np.float32)
-        w = self.mask[:, :, None].astype(np.float32) / 255.0
-        y = fg * w + bg * (1 - w)
-        return y.clip(0, 255).astype(np.uint8)
+        # Bound the float buffers even when compositing multi-megapixel outpaints.
+        result = np.empty_like(img, dtype=np.uint8)
+        for start in range(0, img.shape[0], 128):
+            rows = slice(start, start + 128)
+            fg = img[rows].astype(np.float32)
+            bg = self.image[rows].astype(np.float32)
+            w = self.mask[rows, :, None].astype(np.float32) / 255.0
+            result[rows] = (fg * w + bg * (1 - w)).clip(0, 255)
+        return result
 
     def post_process(self, img):
         a, b, c, d = self.interested_area

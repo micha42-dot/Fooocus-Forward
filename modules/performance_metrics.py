@@ -16,6 +16,37 @@ from modules.external_api import API_BASE_MODEL
 _state = threading.local()
 
 
+class ComparisonMemory:
+    """Sample the Fooocus process and this render's sd-cli, excluding unrelated children."""
+    def __init__(self):
+        import psutil
+        self.parent = psutil.Process()
+        self.child = None
+        self.peak = 0
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._sample, daemon=True, name='SDXL comparison RAM')
+        self.thread.start()
+
+    def _sample(self):
+        import psutil
+        while True:
+            try:
+                rss = self.parent.memory_info().rss
+                child = self.child
+                if child and child.poll() is None:
+                    rss += psutil.Process(child.pid).memory_info().rss
+                self.peak = max(self.peak, rss)
+            except (psutil.Error, OSError):
+                pass  # The child can exit between poll() and memory_info().
+            if self.done.wait(.2):
+                return
+
+    def finish(self):
+        self.done.set()
+        self.thread.join()
+        return self.peak / (1024 * 1024)
+
+
 def _round(value):
     return round(float(value), 6)
 
@@ -103,6 +134,7 @@ class GenerationMetrics:
 
         args = args_manager.args
         self.record['configuration'] = {
+            'renderer': getattr(task, 'renderer', 'Fooocus'),
             'attention_backend': getattr(args, 'attention_backend', 'legacy'),
             'torch_compile': getattr(args, 'torch_compile', False),
             'torch_compile_mode': getattr(args, 'torch_compile_mode', 'default'),
@@ -115,7 +147,7 @@ class GenerationMetrics:
         model_management = sys.modules.get('ldm_patched.modules.model_management')
         if model_management is not None and hasattr(model_management, 'active_attention_backend'):
             self.record['configuration']['active_attention_backend'] = model_management.active_attention_backend()
-        if torch.cuda.is_available():
+        if self.record['configuration']['renderer'] == 'Fooocus' and torch.cuda.is_available():
             try:
                 torch.cuda.reset_peak_memory_stats()
             except Exception:
@@ -125,6 +157,14 @@ class GenerationMetrics:
             self._clip_stats_start = get_clip_cache().stats()
         except Exception:
             self._clip_stats_start = None
+        self.memory = None
+        if getattr(task, 'comparison_id', None):
+            self.comparison_times = task.comparison_times
+            self.record['comparison_id'] = task.comparison_id
+            workload['model_hash'] = task.comparison_model_hash
+            suffix = 'native' if task.renderer == 'Fooocus' else 'cpp'
+            self.record['label'] = f'{label}/{suffix}'
+            self.memory = ComparisonMemory()
 
     def stage(self, name: str, seconds: float):
         stages = self.record['stages']
@@ -145,6 +185,13 @@ class GenerationMetrics:
     def finish(self, status: str):
         self.record['status'] = status
         self.record['total_seconds'] = _round(time.perf_counter() - self.started)
+        if self.memory is not None:
+            peak = self.memory.finish()
+            if peak:
+                self.record['peak_rss_mb'] = _round(peak)
+            # Use the same time as the gallery. An optional grid is built after the second pass.
+            if self.comparison_times and self.comparison_times[-1][0] == self.record['configuration']['renderer']:
+                self.record['total_seconds'] = _round(self.comparison_times[-1][1])
         if self._clip_stats_start is not None:
             try:
                 from modules.clip_cache import get_clip_cache
@@ -153,7 +200,8 @@ class GenerationMetrics:
                 self.record['counters']['clip_cache_misses'] = clip_stats['misses'] - self._clip_stats_start['misses']
             except Exception:
                 pass
-        if torch.cuda.is_available():
+        # PyTorch's allocator cannot observe a separate sd-cli process.
+        if self.record['configuration']['renderer'] == 'Fooocus' and torch.cuda.is_available():
             try:
                 self.record['peak_vram_mb'] = _round(torch.cuda.max_memory_allocated() / (1024 * 1024))
             except Exception:
@@ -193,6 +241,12 @@ def begin_generation(task):
 
 def current_metrics():
     return getattr(_state, 'metrics', None)
+
+
+def track_renderer(process):
+    metrics = current_metrics()
+    if metrics is not None and metrics.memory is not None:
+        metrics.memory.child = process
 
 
 def record_stage(name: str, seconds: float):

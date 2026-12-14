@@ -5,6 +5,7 @@ __pycache__
 *.pt
 *.bin
 *.patch
+!/tools/sd_cpp/fooocus-inpaint.patch
 *.backup
 *.corrupted
 *.partial

@@ -10,13 +10,14 @@ opImageUpscaleWithModel = ImageUpscaleWithModel()
 model = None
 
 
-def perform_upscale(img):
+def perform_upscale(img, model_filename=None):
     global model
 
     print(f'Upscaling image with shape {str(img.shape)} ...')
 
     if model is None:
-        model_filename = downloading_upscale_model()
+        if model_filename is None:
+            model_filename = downloading_upscale_model()
         sd = torch.load(model_filename, weights_only=True)
         sdo = OrderedDict()
         for k, v in sd.items():

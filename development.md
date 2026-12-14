@@ -11,3 +11,8 @@ For a Windows ZIP installation, run this from the extracted `Fooocus` folder.
 ```powershell
 ..\python_embeded\python.exe -m unittest discover -s tests -t .
 ```
+
+## Local generation backends
+
+See the [experimental SDXL comparison guide](docs/local-backends.md) for running
+stable-diffusion.cpp alongside the existing Fooocus renderer.

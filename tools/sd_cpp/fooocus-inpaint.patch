@@ -1,0 +1,436 @@
+--- a/src/api/generation_image.cpp
++++ b/src/api/generation_image.cpp
+@@ -243,6 +243,23 @@
+         image_references(request);
+         image_control(request);
+         image_inpaint(request);
++        const auto mode = text(request.image.sample_params.extra_sample_args);
++        const bool enhance = mode == "fooocus=enhance" || mode == "fooocus=replace";
++        const bool edit = mode == "fooocus=edit" || mode == "fooocus=modify" || enhance;
++        const bool masked = edit || mode == "fooocus=detail" || mode == "fooocus=empty";
++        request.flags["fooocus"] = edit;
++        request.flags["fooocus_empty"] = mode == "fooocus=modify" || mode == "fooocus=empty" || mode == "fooocus=replace";
++        request.flags["fooocus_enhance"] = enhance;
++        if (masked) {
++            if (!mask || version != VERSION_SDXL || refs || control || settings.enable_mmap)
++                throw dgl::Error(SD_STATUS_UNSUPPORTED, "Fooocus requires masked SDXL without mmap or controls");
++            request.values["energy_seed"] = (uint64_t(request.seed) + 1) % uint64_t(INT64_MAX);
++            request.fields["sample_options"] += ", fooocus_rng = make_rng(rng_type, seed = energy_seed)";
++            if (edit) {
++                request.flags["inpaint_model"] = true;
++                request.fields["schedule_predictor"] = "guided";
++            }
++        }
+         if (image_guidance) {
+             request.values["image_cfg_scale"] = image_scale;
+             request.fields["guidance_options"] += ", image_only = image_only, image_scale = image_cfg_scale";
+--- a/src/api/generation_program.cpp
++++ b/src/api/generation_program.cpp
+@@ -133,6 +133,8 @@
+     }
+ 
+     struct LoraBindings {
++        std::string edit_source;
++        std::string edit_model = "edit_base";
+         std::string source;
+         std::string model = "base_model";
+         std::string text  = "base_text";
+@@ -156,6 +158,12 @@
+             const auto number = std::to_string(i);
+             const auto model = "model_" + number, encoder = "text_" + number;
+             result.source += render_template("lora", {{"name", "lora_" + number}, {"path", text(loras[i].path)}, {"diffusion", diffusion}, {"conditioning", conditioning}, {"model_result", model}, {"text_result", encoder}, {"model_source", result.model}, {"text_source", result.text}, {"weight", loras[i].multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
++            if (diffusion) {
++                const auto next = "edit_" + model;
++                result.edit_source += "    " + next + " = apply_lora(" + result.edit_model + ", lora_" + number +
++                    ", weight = " + literal(loras[i].multiplier) + ", mode = " + literal(sd_lora_apply_mode_name(settings.lora_apply_mode)) + ")\n";
++                result.edit_model = next;
++            }
+             if (diffusion)
+                 result.model = model;
+             if (conditioning)
+@@ -285,6 +293,8 @@
+                                                   {"patched_text", patches.text},
+                                                   {"references", ""},
+                                                   {"loras", patches.source},
++                                                  {"edit_loras", patches.edit_source},
++                                                  {"edit_model", patches.edit_model},
+                                                   {"positive_condition", "positive"},
+                                                   {"negative_condition", "negative"},
+                                                   {"negative_model", "model"},
+--- a/src/api/templates/image_inpaint.dgl
++++ b/src/api/templates/image_inpaint.dgl
+@@ -125,6 +125,14 @@
+     image_unconditional_concat = tensor::zeros_like(base)
+ {% endif %}
+ {% include "image_predictors" %}
++{% if flags.fooocus %}
++    edit_base = load_unet(model_path{{model_options}}, weights_override = "fooocus.index")
++{{edit_loras}}
++    feature = fooocus_head(inpaint_condition)
++    edit_pos = predictor({{edit_model}}, positive{{predictor_options}}, concat = feature)
++    edit_neg = predictor({{edit_model}}, negative{{negative_predictor_options}}, concat = feature)
++    edit_cfg = cfg(edit_pos, edit_neg, scale = cfg_scale)
++{% endif %}
+ {% if flags.custom_sigmas %}
+     full_sigmas = tensor::vector(custom_sigmas, dtype = "f32")
+ {% else %}
+@@ -141,12 +149,22 @@
+ {% else %}
+     sampler_rng = make_rng(sampler_rng_type, seed = seed)
+ {% endif %}
+-{% if flags.hidream_o1 %}
++{% if flags.fooocus_empty %}
++    start = add_noise(guided, tensor::zeros_like(base), tensor::randn_like(base, rng = rng), sigma = sigmas[0])
++{% elif flags.hidream_o1 %}
+     start = add_noise(guided, base, tensor::mul(tensor::randn_like(base, rng = rng), eta), sigma = sigmas[0])
+ {% else %}
+     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+ {% endif %}
++{% if flags.fooocus_enhance %}
++    latent = sample(start, sigmas, predict = edit_cfg, method = method, rng = sampler_rng, eta = eta{{sample_options}})
++{% elif flags.fooocus %}
++    switch_at = math::floor((tensor::numel(sigmas) - 1) * 0.8 + 0.5)
++    combined = switch_predictor(edit_cfg, guided, after_steps = switch_at)
++    latent = sample(start, sigmas, predict = combined, method = method, rng = sampler_rng, eta = eta{{sample_options}})
++{% else %}
+     latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta{{sample_options}})
++{% endif %}
+ {% if flags.hires %}
+ {% include "image_hires" %}
+ {% endif %}
+--- a/src/dgl/bindings/arguments.cpp
++++ b/src/dgl/bindings/arguments.cpp
+@@ -84,6 +84,8 @@
+             options.denoise_mask = &float_tensor(args, "denoise_mask");
+         }
+         options.mask_input = get_bool(args, "mask_input");
++        if (args.count("fooocus_rng"))
++            options.fooocus_rng = object<RNG>(args, "fooocus_rng");
+         options.extra_args = get_string(args, "extra_args");
+         if (args.count("finish"))
+             options.finish = get_bool(args, "finish");
+--- a/src/dgl/bindings/components.cpp
++++ b/src/dgl/bindings/components.cpp
+@@ -1,6 +1,8 @@
+ #include "dgl/bindings/components.h"
+ 
+ #include <climits>
++#include <fstream>
++#include "core/file_access.h"
+ #include <cmath>
+ #include <type_traits>
+ 
+@@ -249,6 +251,42 @@
+         return tensor_value(sd::Tensor<float>::from_vector(std::move(sigmas)));
+     }
+ 
++    // The feature is constant across the whole run, including both CFG branches.
++    // Replicate padding applies only to the 5 head channels, never to the UNet input.
++    Value fooocus_head(Values& args, RunState&) {
++        const auto& input = float_tensor(args, "condition");
++        const auto& dims = input.shape();
++        if (dims.size() != 4 || dims[2] != 5 || dims[3] != 1 || dims[0] < 1 || dims[1] < 1 ||
++            dims[0] > 512 || dims[1] > 512)
++            throw std::runtime_error("invalid Fooocus head input");
++        sd::require_file_access("fooocus.head", SD_DGL_FILE_READ_MODEL);
++        std::ifstream file("fooocus.head", std::ios::binary);
++        std::vector<float> weights(320 * 5 * 9);
++        if (!file.read(reinterpret_cast<char*>(weights.data()), weights.size() * sizeof(float)) || file.peek() != EOF)
++            throw std::runtime_error("invalid Fooocus head weights");
++        const int w = int(dims[0]), h = int(dims[1]);
++        sd::Tensor<float> feature({w, h, 320, 1});
++        std::vector<float> padded((w + 2) * (h + 2) * 5);
++        for (int c = 0; c < 5; ++c)
++            for (int y = -1; y <= h; ++y)
++                for (int x = -1; x <= w; ++x)
++                    padded[(c * (h + 2) + y + 1) * (w + 2) + x + 1] =
++                        input.values()[(c * h + std::clamp(y, 0, h - 1)) * w + std::clamp(x, 0, w - 1)];
++        sd::tensor_for_each(320, [&](int64_t out) {
++            for (int k = 0; k < 45; ++k) {
++                const float weight = weights[out * 45 + k];
++                for (int y = 0; y < h; ++y) {
++                    auto dst = feature.values().data() + (out * h + y) * w;
++                    auto src = padded.data() + ((k / 9) * (h + 2) + y + (k / 3) % 3) * (w + 2) + k % 3;
++                    for (int x = 0; x < w; ++x)
++                        dst[x] += weight * src[x];
++                }
++            }
++        }, 4);
++        LOG_INFO("Fooocus: head active (%dx%d)", w, h);
++        return tensor_value(std::move(feature));
++    }
++
+     Value sample_tensor(Values& args, RunState& state) {
+         const auto rng       = object<RNG>(args, "rng");
+         const auto predictor = object<ops::Predictor>(args, "predict");
+--- a/src/dgl/bindings/components.h
++++ b/src/dgl/bindings/components.h
+@@ -16,6 +16,7 @@
+     Value t_to_sigma(Values& args, RunState&);
+     Value denoiser_scalings(Values& args, RunState&);
+     Value make_sigmas(Values& args, RunState&);
++    Value fooocus_head(Values& args, RunState&);
+     Value sample_tensor(Values& args, RunState& state);
+     Value execute_vae_to_dit_latents(Values& args, RunState&);
+     Value execute_dit_to_vae_latents(Values& args, RunState&);
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -189,6 +189,8 @@
+         registry["tensor::replace_slice"] = make_operation(
+             {tensor, required("value", Kind::Tensor), axis, start}, {Kind::Tensor},
+             replace_slice);
++        registry["fooocus_head"] = make_operation(
++            {required("condition", Kind::Tensor)}, {Kind::Tensor}, fooocus_head);
+         registry["tensor::concat"] = make_operation(
+             {list_argument("items", Kind::Tensor), axis}, {Kind::Tensor},
+             concat_tensors);
+@@ -670,6 +672,7 @@
+             required("start", Kind::Tensor), required("sigmas", Kind::Tensor), required("predict", Kind::Predictor),
+             required("rng", Kind::Rng), choice("method", std::move(sample_methods), "euler"), number("eta", 0, 100, 1),
+             optional("base", Kind::Tensor), optional("denoise_mask", Kind::Tensor), optional("mask_input", Kind::Boolean, false),
++            optional("fooocus_rng", Kind::Rng),
+             optional("extra_args", Kind::String, ""),
+             optional("finish", Kind::Boolean),
+             optional("cache", Kind::Dict), optional("observer", Kind::SamplingObserver)};
+--- a/src/dgl/models/component_sources.cpp
++++ b/src/dgl/models/component_sources.cpp
+@@ -234,7 +234,11 @@
+             LOG_ERROR("cannot identify component family for '%s'; specify family", path.c_str());
+             return false;
+         }
+-        if (!params.weights_override.empty() &&
++        if (std::filesystem::u8path(params.weights_override).filename() == "fooocus.index") {
++            if (family != VERSION_SDXL)
++                throw std::runtime_error("Fooocus requires a standard SDXL UNet");
++            loader.load_fooocus_patch(params.weights_override);
++        } else if (!params.weights_override.empty() &&
+             !loader.add_file(params.weights_override, "model.diffusion_model.", nullptr, false, ModelLoader::FileScope::Overlay)) {
+             return false;
+         }
+--- a/src/dgl/ops/sampling.cpp
++++ b/src/dgl/ops/sampling.cpp
+@@ -56,6 +56,10 @@
+ 
+     Tensor<float> run_sample(const Tensor<float>& input, const std::vector<float>& sigmas, PredictionExecution& prediction_run, const SamplingSolver& solver, const SamplingOptions& options, RunEvents& events) {
+         validate_mask(input, options);
++        if (options.fooocus_rng && (!options.denoise_mask || options.mask_input))
++            throw std::runtime_error("Fooocus sampling requires a mask and unscaled input");
++        if (options.fooocus_rng)
++            LOG_INFO("Fooocus: sampler active, %zu steps", sigmas.size() - 1);
+         LOG_INFO("sampling started: method=%s, steps=%zu", options.method.c_str(), sigmas.size() - 1);
+         auto& model                  = prediction_run.dit();
+         const auto& parameterization = prediction_run.parameterization();
+@@ -83,7 +87,13 @@
+ 
+             const auto observed_step = observation.step(sigma, step);
+             observation.before_prediction(observed_step, x);
+-            auto prediction = prediction_run.evaluate(x, sigma, step);
++            // Same noisy context for both CFG branches, fresh energy for every evaluation.
++            Tensor<float> context;
++            if (options.fooocus_rng) {
++                auto energy = Tensor<float>::randn(base.shape(), options.fooocus_rng);
++                context = x * mask + (base + energy * sigma) * (1.f - mask);
++            }
++            auto prediction = prediction_run.evaluate(options.fooocus_rng ? context : x, sigma, step);
+             step.blend_mask(prediction.pred);
+             observation.after_prediction(observed_step, x, prediction);
+             return prediction;
+--- a/src/dgl/ops/sampling.h
++++ b/src/dgl/ops/sampling.h
+@@ -29,6 +29,7 @@
+             const sd::Tensor<float>* base         = nullptr;
+             const sd::Tensor<float>* denoise_mask = nullptr;
+             bool mask_input                       = false;
++            std::shared_ptr<RNG> fooocus_rng;
+             std::string extra_args;
+             std::optional<bool> finish;
+             std::optional<CacheConfig> cache;
+--- a/src/model/diffusion/unet.hpp
++++ b/src/model/diffusion/unet.hpp
+@@ -553,7 +553,8 @@
+             }
+         }
+ 
+-        if (c_concat != nullptr) {
++        const bool fooocus = c_concat && config.in_channels == 4 && c_concat->ne[2] == model_channels && version == VERSION_SDXL;
++        if (c_concat != nullptr && !fooocus) {
+             if (c_concat->ne[3] != x->ne[3]) {
+                 c_concat = ggml_repeat(ctx->ggml_ctx, c_concat, x);
+             }
+@@ -599,6 +600,8 @@
+ 
+         // input block 0
+         auto h = input_blocks_0_0->forward(ctx, x);
++        if (fooocus)
++            h = ggml_add(ctx->ggml_ctx, h, c_concat);
+         sd::ggml_graph_cut::mark_graph_cut(h, "unet.input_blocks.0", "h");
+ 
+         ggml_set_name(h, "bench-start");
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -168,6 +168,104 @@
+ }
+ 
+ /*================================================= ModelLoader ==================================================*/
++
++// Stream the original Fooocus ZIP storages while loading each SDXL weight.
++// No merged checkpoint, no write access to the user's model or patch.
++class FooocusPatch {
++    mutable std::atomic<bool> reported{false};
++    struct Entry {
++        size_t count, channels, spatial;
++        int64_t data, low, high;
++        bool floating;
++    };
++    std::map<std::string, Entry> entries;
++    std::filesystem::path path;
++
++public:
++    FooocusPatch(const std::string& manifest, const String2TensorStorage& catalog) {
++        sd::require_file_access(manifest, SD_DGL_FILE_READ_MODEL);
++        std::ifstream index(std::filesystem::u8path(manifest));
++        const auto info = nlohmann::json::parse(index);
++        auto filename = info.at("file").get<std::string>();
++        sd::require_file_access(filename, SD_DGL_FILE_READ_MODEL);
++        path = std::filesystem::u8path(filename);
++        const auto size = std::filesystem::file_size(path);
++        if (path.extension() != ".patch" || size != info.at("size").get<uint64_t>())
++            throw std::runtime_error("invalid Fooocus patch file");
++        for (auto& item : info.at("weights").items()) {
++            const auto& spec = item.value();
++            const auto key = convert_tensor_name(item.key(), VERSION_SDXL);
++            auto it = catalog.find(key);
++            if (it == catalog.end() || key.find("model.diffusion_model.") != 0)
++                throw std::runtime_error("unmatched Fooocus weight: " + key);
++            auto shape = spec.at("shape").get<std::vector<int64_t>>();
++            if (shape.empty() || shape.size() > 4)
++                throw std::runtime_error("invalid Fooocus tensor rank");
++            size_t count = 1;
++            for (size_t i = 0; i < shape.size(); ++i) {
++                if (shape[i] < 1 || shape[i] != it->second.ne[shape.size()-1-i] || size_t(shape[i]) > 100000000 / count)
++                    throw std::runtime_error("invalid Fooocus tensor shape: " + key);
++                count *= size_t(shape[i]);
++            }
++            if (count != size_t(it->second.nelements()))
++                throw std::runtime_error("invalid Fooocus tensor size: " + key);
++            size_t channels = size_t(shape[shape.size() == 1 ? 0 : 1]);
++            size_t spatial = shape.size() > 1 ? count / size_t(shape[0]) / channels : 1;
++            Entry e{count, channels, spatial, spec.at("data").get<int64_t>(), spec.at("low").get<int64_t>(),
++                    spec.at("high").get<int64_t>(), spec.at("float").get<bool>()};
++            auto fits = [size](int64_t start, size_t length) {
++                return start >= 0 && uint64_t(start) <= size && length <= size - uint64_t(start);
++            };
++            if (!fits(e.data, count * (e.floating ? 4 : 1)) || !fits(e.low, count / channels * 2) ||
++                !fits(e.high, count / channels * 2) || !entries.emplace(key, e).second)
++                throw std::runtime_error("invalid Fooocus tensor index");
++        }
++        if (entries.empty())
++            throw std::runtime_error("empty Fooocus patch");
++        LOG_INFO("Fooocus: indexed %zu patch tensors", entries.size());
++    }
++
++    bool apply(std::ifstream& file, const std::string& name, ggml_type type, void* buffer, size_t n) const {
++        auto it = entries.find(name);
++        if (it == entries.end())
++            return true;
++        const auto& e = it->second;
++        if (e.count != n || (type != GGML_TYPE_F16 && type != GGML_TYPE_F32 && type != GGML_TYPE_BF16))
++            return false;
++        if (!file.is_open())
++            file.open(path, std::ios::binary);
++        std::vector<uint8_t> bytes(e.floating ? 0 : n);
++        std::vector<float> floats(e.floating ? n : 0);
++        std::vector<ggml_fp16_t> low(n / e.channels), high(low.size());
++        auto read = [&](int64_t pos, auto& values) {
++            file.seekg(pos);
++            return bool(file.read(reinterpret_cast<char*>(values.data()), values.size() * sizeof(values[0])));
++        };
++        if (!(e.floating ? read(e.data, floats) : read(e.data, bytes)) || !read(e.low, low) || !read(e.high, high))
++            return false;
++        std::vector<float> weights(n);
++        convert_tensor(buffer, type, weights.data(), GGML_TYPE_F32, 1, int(n));
++        std::vector<float> a(low.size()), b(low.size());
++        ggml_fp16_to_fp32_row(low.data(), a.data(), int(low.size()));
++        ggml_fp16_to_fp32_row(high.data(), b.data(), int(high.size()));
++        // torch broadcasts min/max over axis 1, including 3x3 convolution kernels.
++        size_t i = 0;
++        for (size_t row = 0; row < low.size(); row += e.spatial)
++            for (size_t c = 0; c < e.channels; ++c)
++                for (size_t k = row; k < row + e.spatial; ++k, ++i) {
++                    const float q = e.floating ? floats[i] : float(bytes[i]);
++                    weights[i] += q / 255.f * (b[k] - a[k]) + a[k];
++                }
++        convert_tensor(weights.data(), GGML_TYPE_F32, buffer, type, 1, int(n));
++        if (!reported.exchange(true))
++            LOG_INFO("Fooocus: weights applied");
++        return true;
++    }
++};
++
++void ModelLoader::load_fooocus_patch(const std::string& manifest) {
++    fooocus_patch = std::make_shared<FooocusPatch>(manifest, get_tensor_storage_map());
++}
+ 
+ ModelLoader::ModelLoader()
+     : n_threads_(sd_get_num_physical_cores()) {
+@@ -1265,6 +1363,7 @@
+                 std::vector<uint8_t> read_buffer;
+                 std::vector<uint8_t> convert_buffer;
+                 std::vector<uint8_t> zip_entry_buffer;
++                std::ifstream patch_file;
+ 
+                 while (true) {
+                     int64_t t0, t1;
+@@ -1297,6 +1396,10 @@
+                     }
+ 
+                     if (file_has_mmap_buffer(fdata, dst_tensor->buffer)) {
++                        if (fooocus_patch) {
++                            failed = true;
++                            return;
++                        }
+                         continue;
+                     }
+ 
+@@ -1407,6 +1510,12 @@
+                     } else if (tensor_storage.is_f8_e5m2) {
+                         f8_e5m2_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
+ #endif
++                    }
++                    if (fooocus_patch && !fooocus_patch->apply(patch_file, tensor_storage.name,
++                            tensor_storage.type, target_buf, tensor_storage.nelements())) {
++                        LOG_ERROR("Fooocus patch failed: %s", tensor_storage.name.c_str());
++                        failed = true;
++                        return;
+                     }
+                     if (tensor_storage.type != dst_tensor->type) {
+                         if (convert_buf == nullptr) {
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -22,6 +22,7 @@
+                     std::vector<float> imatrix = {});
+ 
+ class MmapWrapper;
++class FooocusPatch;
+ 
+ struct ModelFileData {
+     std::string path;
+@@ -104,6 +105,8 @@
+ 
+ public:
+     ModelLoader();
++    std::shared_ptr<const FooocusPatch> fooocus_patch;
++    void load_fooocus_patch(const std::string& manifest);
+ 
+     bool add_file(const std::string& path, const std::string& prefix = "", FileId* id = nullptr, bool force = false, FileScope scope = FileScope::Catalog);
+     bool set_file_prefix(FileId id, const std::string& prefix);
+--- a/src/model_loader_files.cpp
++++ b/src/model_loader_files.cpp
+@@ -433,6 +433,7 @@
+ 
+ ModelLoader ModelLoader::file_reader(FileId id, SDVersion version) const {
+     ModelLoader reader;
++    reader.fooocus_patch = fooocus_patch;
+     reader.file_paths_      = file_paths_;
+     reader.n_threads_       = n_threads_;
+     reader.version_         = version;

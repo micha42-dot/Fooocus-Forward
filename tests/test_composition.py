@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from modules.worker_queue import WorkerQueue
+from modules import sd_cpp
 from modules.composition import (
     EMPTY_COMPOSITION, COMPOSITION_METHOD, CompositionError, active_boxes, build_box_masks, compose_conditioning,
     parse_composition, serialize_composition, spatial_metadata, validate_composition_mode,
@@ -108,11 +109,11 @@ class TestComposition(unittest.TestCase):
         class PreviewComplete(BaseException):
             pass
 
-        for error in (None, CompositionError('empty boxes'), RuntimeError('sampling failed'),
+        for error in (None, CompositionError('empty boxes'), RuntimeError('sampling failed'), sd_cpp.BackendError('bad model'),
                       APIError('API failed'), Cancelled('cancelled'), PreviewComplete(), InterruptedError(), 'stop', 'skip'):
             with self.subTest(error=error):
                 task = types.SimpleNamespace(processing=True, generate_image_grid=False, yields=[], results=[],
-                                             interrupted=False, last_stop=False)
+                                             renderer=sd_cpp.NATIVE, interrupted=False, last_stop=False)
                 queue = WorkerQueue(None)
                 queue.take = Mock(side_effect=[task, EndLoop()])
 
@@ -128,7 +129,7 @@ class TestComposition(unittest.TestCase):
                 metrics = types.SimpleNamespace(begin_generation=Mock(), finish_generation=Mock())
                 namespace = dict(queue=queue, ldm_patched=types.SimpleNamespace(modules=types.SimpleNamespace(
                                      model_management=types.SimpleNamespace(InterruptProcessingException=InterruptedError))),
-                                 handler=handler, persist_last_enhancement=Mock(),
+                                 run_generation=handler, sd_cpp=sd_cpp, persist_last_enhancement=Mock(),
                                  performance_metrics=metrics, CompositionError=CompositionError,
                                  EarlyReturnException=PreviewComplete,
                                  external_api=types.SimpleNamespace(ExternalAPICancelled=Cancelled, ExternalAPIError=APIError),
@@ -141,7 +142,7 @@ class TestComposition(unittest.TestCase):
                 self.assertFalse(task.processing)
                 self.assertEqual(sum(flag == 'finish' for flag, _ in task.yields), 1)
                 self.assertEqual(any(flag == 'error' for flag, _ in task.yields),
-                                 isinstance(error, (CompositionError, APIError, RuntimeError)))
+                                 isinstance(error, (CompositionError, APIError, RuntimeError, sd_cpp.BackendError)))
                 self.assertEqual(settings, {})
                 metrics.finish_generation.assert_called_once_with(
                     'complete' if error is None or isinstance(error, PreviewComplete)

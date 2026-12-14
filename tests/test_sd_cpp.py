@@ -1,0 +1,1027 @@
+"""Local renderer contract tests without a full model, GPU or installed sd-cli."""
+
+import ast
+from dataclasses import replace
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+from safetensors.numpy import save_file
+import torch
+
+from modules import flags, sd_cpp
+from modules.composition import active_boxes, parse_composition
+
+
+class TestSDCpp(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='sd cpp tests ')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / 'base model.safetensors'
+        self.weights = {
+            'model.diffusion_model.input_blocks.1.1.attn2.to_k.weight': np.zeros((1, 2048), np.float32),
+            'first_stage_model.decoder.conv_in.weight': np.zeros(1, np.float32),
+            'conditioner.embedders.0.foo': np.zeros(1, np.float32),
+            'conditioner.embedders.1.foo': np.zeros(1, np.float32),
+        }
+        save_file(self.weights, self.path)
+        self.request = sd_cpp.RenderRequest(self.path, 'München & --output wrong.png', 'fog', 64, 80,
+                                            42, 4, 5., 'dpmpp_2m_sde_gpu', 'karras', 2)
+
+    def adapter(self, name):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save_file({'lora_unet_test.lora_down.weight': np.ones((1, 2), np.float32),
+                   'lora_unet_test.lora_up.weight': np.ones((2, 1), np.float32)}, path)
+        return path.resolve()
+
+    def test_selected_and_inline_loras_use_real_paths_and_signed_weights(self):
+        from modules.util import parse_lora_references_from_prompt
+        from PIL import Image
+
+        files = ['A/Grün & Blau.safetensors', 'B/Grün & Blau.safetensors']
+        for name in files:
+            self.adapter(name)
+        prompt = 'a fox, <lora:B/Grün & Blau:-0.25>'
+        loras, text = parse_lora_references_from_prompt(prompt, [(files[0], .7)], lora_filenames=files)
+        sd_cpp.check_inline_loras(prompt, files, loras)
+        req = replace(self.request, prompt=text, loras=sd_cpp.resolve_loras(loras, [self.root]))
+
+        def verify(command, directory, *_):
+            self.assertEqual(Path(command[command.index('--lora-model-dir') + 1]), self.root.resolve())
+            actual = (directory / 'prompt.txt').read_text(encoding='utf-8')
+            self.assertEqual(actual, 'a fox<lora:A/Grün & Blau.safetensors:0.7><lora:B/Grün & Blau.safetensors:-0.25>')
+            self.assertEqual((directory / 'negative.txt').read_text(encoding='utf-8'), 'fog')
+            self.assertNotIn('Grün', ' '.join(command))
+            Image.new('RGB', (64, 80)).save(directory / 'image.png')
+
+        with patch.object(sd_cpp, '_run', side_effect=verify):
+            sd_cpp.render(sys.executable, req, lambda: False, Mock())
+        self.assertEqual(req.prompt, 'a fox')
+        self.assertNotIn('--lora-model-dir', self.request.arguments())
+
+    def test_invalid_or_unresolved_loras_fail_before_sampling(self):
+        self.adapter('ok.safetensors')
+        for name, strength in [('missing.safetensors', 1.), ('../ok.safetensors', 1.), ('a.ckpt', 1.),
+                               (self.path.name, 1.), ('ok.safetensors', float('nan')), ('ok.safetensors', 11.)]:
+            with self.subTest(name=name), self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.resolve_loras([(name, strength)], [self.root])
+        with self.assertRaises(sd_cpp.BackendError):
+            sd_cpp.check_inline_loras('foo <lora:missing:0.5>', ['ok.safetensors'], [])
+        with self.assertRaises(sd_cpp.BackendError):
+            sd_cpp._run([sys.executable, '-c', "print('[W] can not found lora missing')",
+                         '--lora-model-dir', '.'], self.root, lambda: False, Mock(), 4, 15)
+        warning = sd_cpp._run([sys.executable, '-c', "print('[W] Only (0 / 8) LoRA tensors have been applied')",
+                               '--lora-model-dir', '.'], self.root, lambda: False, Mock(), 4, 15)
+        self.assertIn('skipped', warning)
+
+    def test_only_full_sdxl_in_model_folder_is_accepted(self):
+        check = sd_cpp.sdxl_checkpoint
+        self.assertEqual(check(self.path.name, [self.root]), self.path.resolve())
+        with self.assertRaises(sd_cpp.BackendError):
+            check('../' + self.path.name, [self.root / 'sub'])
+        for dim in (768, 1280):
+            weights = self.weights.copy()
+            weights[next(iter(weights))] = np.zeros((1, dim), np.float32)
+            save_file(weights, self.path)
+            with self.assertRaises(sd_cpp.BackendError):
+                check(self.path.name, [self.root])
+        del self.weights['conditioner.embedders.0.foo']
+        save_file(self.weights, self.path)
+        with self.assertRaises(sd_cpp.BackendError):
+            check(self.path.name, [self.root])
+
+    def test_subprocess_uses_private_prompt_files_and_decodes_one_image(self):
+        real_popen = subprocess.Popen
+        directories = []
+
+        def fake_cli(command, **kwargs):
+            directory = kwargs['cwd']
+            directories.append(directory)
+            self.assertNotIn(self.request.prompt, command)
+            self.assertEqual((directory / 'prompt.txt').read_text(encoding='utf-8'), self.request.prompt)
+            self.assertEqual((directory / 'negative.txt').read_text(encoding='utf-8'), 'fog')
+            self.assertIn('dpm++2m_sde', command)
+            self.assertIn(str(self.path.resolve()), command)
+            self.assertNotIn('shell', kwargs)
+            return real_popen([sys.executable, '-c',
+                               "from PIL import Image; import time; print('2/4',flush=True); time.sleep(.4); "
+                               "Image.new('RGB',(64,80),(4,5,6)).save('image.png')"], **kwargs)
+
+        progress = Mock()
+        with patch.object(subprocess, 'Popen', side_effect=fake_cli):
+            result = sd_cpp.render(sys.executable, self.request, lambda: False, progress)
+        self.assertEqual(result.shape, (80, 64, 3))
+        np.testing.assert_array_equal(result[0, 0], [4, 5, 6])
+        progress.assert_called_once_with(2)
+        self.assertFalse(directories[0].exists())
+
+    def test_invalid_settings_and_cancel_do_not_start_a_process(self):
+        with patch.object(subprocess, 'Popen') as popen:
+            for change in (dict(scheduler='turbo'), dict(sampler='uni_pc'), dict(width=0),
+                           dict(steps=0), dict(seed=-1), dict(clip_skip=0), dict(prompt='<lora:test:1>')):
+                with self.assertRaises(sd_cpp.BackendError):
+                    sd_cpp.render(sys.executable, replace(self.request, **change), lambda: False, Mock())
+            with self.assertRaises(sd_cpp.Cancelled):
+                sd_cpp.render(sys.executable, self.request, lambda: True, Mock())
+            popen.assert_not_called()
+
+    def test_stop_timeout_and_failed_process_are_reaped(self):
+        for cancel, timeout, script, error in (
+            (True, 20, 'import time; time.sleep(20)', sd_cpp.Cancelled),
+            (False, 0, 'import time; time.sleep(20)', sd_cpp.BackendError),
+            (False, 20, 'raise SystemExit(13)', sd_cpp.BackendError),
+        ):
+            with self.subTest(script=script, cancel=cancel), self.assertRaises(error):
+                sd_cpp._run([sys.executable, '-c', script], self.root, lambda: cancel, Mock(), 4, timeout)
+        (self.root / 'render.log').unlink()
+
+    def test_no_result_or_wrong_dimensions_fail_closed(self):
+        from PIL import Image
+
+        def wrong_size(command, directory, *_):
+            Image.new('RGB', (32, 32)).save(directory / 'image.png')
+
+        for effect in (None, wrong_size):
+            with patch.object(sd_cpp, '_run', side_effect=effect), self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.render(sys.executable, self.request, lambda: False, Mock())
+
+    def test_ui_inputs_reach_the_worker_with_and_without_the_optional_selector(self):
+        import args_manager
+        from modules import config
+        from modules.composition import EMPTY_COMPOSITION
+
+        root = Path(__file__).resolve().parents[1]
+        source = (root / 'webui.py').read_text(encoding='utf-8')
+        # Execute the actual control ordering. composition.js writes to the final input.
+        start = source.index('ctrls = [currentTask, generate_image_grid]')
+        end = source.index('def parse_meta(', start)
+        controls = ast.parse(source[start:end].replace('\n        ', '\n'))
+        tree = ast.parse((root / 'modules/async_worker.py').read_bytes())
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'AsyncTask')
+        env = dict(sd_cpp=sd_cpp, modules=SimpleNamespace(config=config), EMPTY_COMPOSITION=EMPTY_COMPOSITION)
+        exec(compile(ast.Module(body=[cls], type_ignores=[]), '<task>', 'exec'), env)
+        inputs = {n.id: False for n in ast.walk(controls) if isinstance(n, ast.Name)}
+        inputs.update(args_manager=args_manager, renderer=sd_cpp.SD_CPP, image_seed=42,
+                      style_selections=[], performance_selection=flags.Performance.SPEED.value,
+                      lora_ctrls=[False, 'None', 1.] * config.default_max_lora_number,
+                      ip_ctrls=[None, 1, 1, ''] * config.default_controlnet_image_count,
+                      freeu_ctrls=[False] * 5, inpaint_ctrls=[False] * 8,
+                      enhance_ctrls=[False, '', '', '', 'sam', '', '', .2, .3, 0,
+                                     False, 'None', .3, .618, 0, False, False] * config.default_enhance_tabs,
+                      metadata_scheme=flags.MetadataScheme.FOOOCUS.value, composition_data=EMPTY_COMPOSITION)
+        for path, expected in ((None, sd_cpp.NATIVE), ('sd-cli', sd_cpp.SD_CPP), ('sd-cli', sd_cpp.COMPARE)):
+            if path:
+                inputs['renderer'] = expected
+            with patch.object(args_manager.args, 'sd_cpp', path):
+                exec(compile(controls, '<controls>', 'exec'), inputs)
+                self.assertEqual(inputs['ctrls'][-1], EMPTY_COMPOSITION)
+                values = inputs['ctrls'][1:]
+                task = env['AsyncTask'](values)
+                self.assertEqual(values, [])
+                self.assertEqual(task.renderer, expected)
+                self.assertEqual(task.composition, EMPTY_COMPOSITION)
+
+    def worker_fixture(self):
+        path = Path(__file__).resolve().parents[1] / 'modules/async_worker.py'
+        nodes = [n for n in ast.walk(ast.parse(path.read_bytes())) if isinstance(n, ast.FunctionDef)
+                 and n.name in ('run_generation', 'run_comparison_reference', 'sd_cpp_handler', 'apply_overrides',
+                                'prepare_cpp_edit', 'read_inpaint_input', 'apply_outpaint', 'render_cpp_pass',
+                                'enhance_cpp', 'expand_cpp_prompts')]
+        manager = SimpleNamespace(interrupt_processing_mutex=threading.Lock(), interrupt_current_processing=Mock())
+        job = SimpleNamespace(
+            renderer=sd_cpp.NATIVE, last_stop=False, base_model_name=self.path.name,
+            input_image_checkbox=False, enhance_checkbox=False, composition=None, uov_method='Disabled',
+            mixing_image_prompt_and_inpaint=False, mixing_image_prompt_and_vary_upscale=False,
+            current_tab='ip', cn_tasks={}, overwrite_vary_strength=-1, overwrite_upscale_strength=-1,
+            disable_preview=False, enhance_ctrls=[], enhance_uov_method=flags.disabled, original_steps=30,
+            save_final_enhanced_image_only=False, debugging_enhance_masks_checkbox=False,
+            enhance_uov_prompt_type=flags.enhancement_uov_prompt_type_original,
+            enhance_uov_processing_order=flags.enhancement_uov_after,
+            outpaint_selections=[], inpaint_strength=.5, inpaint_respective_field=.618,
+            inpaint_engine='v2.6', inpaint_disable_initial_latent=False, inpaint_additional_prompt='',
+            debugging_inpaint_preprocessor=False, inpaint_advanced_masking_checkbox=False,
+            invert_mask_checkbox=False, inpaint_erode_or_dilate=0,
+            results=[], yields=[], interrupted=False, save_metadata_to_images=False, warn=Mock(),
+            refiner_model_name='None', vae_name=flags.default_vae, performance_selection=flags.Performance.SPEED,
+            guidance_mode='Standard', freeu_enabled=False, deep_cache_profile='off', tomesd_profile='off',
+            translate_prompts=False, style_selections=[], prompt='tree', negative_prompt='fog',
+            image_number=2, disable_seed_increment=False, aspect_ratios_selection='64×80',
+            steps=30, overwrite_step=4, refiner_switch=.8, overwrite_switch=-1, overwrite_width=-1,
+            overwrite_height=-1, sampler_name='euler', scheduler_name='normal', clip_skip=2, cfg_scale=4.,
+            black_out_nsfw=True, disable_intermediate_results=False)
+        tasks = [dict(positive=['tree'], negative=['fog'], task_seed=seed) for seed in (42, 43)]
+        config = SimpleNamespace(paths_checkpoints=[self.root], paths_loras=[self.root], default_black_out_nsfw=False)
+        from modules.util import HWC3, erode_or_dilate, resample_image
+        config.path_upscale_models = config.path_vae = config.path_fooocus_expansion = self.root
+        env = dict(torch=torch, sd_cpp=sd_cpp, flags=flags, Performance=flags.Performance, time=time,
+                   np=np, HWC3=HWC3, erode_or_dilate=erode_or_dilate, resample_image=resample_image,
+                   handler=Mock(), pipeline=Mock(), performance_metrics=Mock(), apply_patch_settings=Mock(),
+                   prepare_prompt_tasks=Mock(return_value=(tasks, [], True)), external_api=Mock(),
+                   active_boxes=active_boxes, parse_composition=parse_composition, fooocus_expansion='Fooocus V2',
+                   progressbar=Mock(), save_and_log=Mock(), yield_result=Mock(), inpaint_worker=Mock(),
+                   default_censor=Mock(return_value=['checked']), GUIDANCE_STANDARD='Standard',
+                   persist_last_enhancement=Mock(),
+                   args_manager=SimpleNamespace(args=SimpleNamespace(sd_cpp=sys.executable, performance_log=None,
+                                                                     sam3_url='http://127.0.0.1:7866')),
+                   modules=SimpleNamespace(config=config),
+                   ldm_patched=SimpleNamespace(modules=SimpleNamespace(model_management=manager)))
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), env)
+        return env, job, tasks
+
+    def test_img2img_preserves_full_step_count_for_each_fooocus_strength(self):
+        image = np.zeros((80, 64, 3), np.uint8)
+        for strength in (1., .85, .5, .382, .28, .01):
+            req = replace(self.request, init_image=image, strength=strength, steps=30)
+            args = req.arguments()
+            schedule = int(args[args.index('--steps') + 1])
+            fraction = np.float32(args[args.index('--strength') + 1])
+            self.assertEqual(schedule, int(30 / strength))
+            self.assertEqual(min(int(fraction * schedule) + 1, schedule), 30)
+            self.assertEqual(req.sampling_steps, 30)
+
+    def test_fooocus_inpaint_uses_local_head_and_indexes_zip_without_copy(self):
+        from modules.sd_cpp_inpaint import Inpaint
+        import json
+
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'fooocus_inpaint_head'):
+            Inpaint.resolve(self.root, 'v2.6', False)
+        self.assertEqual(Inpaint.resolve(self.root, 'None', True).mode, 'empty')
+        head = torch.randn(320, 5, 3, 3)
+        torch.save({'head': head}, self.root / 'fooocus_inpaint_head.pth')
+        path = self.root / 'inpaint_v26.fooocus.patch'
+        values = {}
+        for key, shape in [('in.weight', (3, 2, 3, 3)), ('time.weight', (8, 2)), ('time.bias', (8,))]:
+            limits = list(shape)
+            limits[int(len(shape) > 1)] = 1
+            q = torch.randint(0, 256, shape, dtype=torch.uint8)
+            values['diffusion_model.' + key] = (q.float() if len(shape) == 1 else q,
+                                              torch.randn(limits).half(), torch.randn(limits).half())
+        torch.save(values, path)
+        task = Inpaint.resolve(self.root, 'v2.6', True)
+        self.assertEqual(task.mode, 'modify')
+        self.assertEqual(Inpaint.resolve(self.root, 'v2.6', False, synthetic_refiner=False).mode, 'enhance')
+        self.assertEqual(Inpaint.resolve(self.root, 'v2.6', True, synthetic_refiner=False).mode, 'replace')
+        folder = self.root / 'stage'
+        folder.mkdir()
+        with patch.object(torch, 'load', wraps=torch.load) as load:
+            task.prepare(folder)
+        load.assert_any_call(str(path), weights_only=True, map_location='cpu', mmap=True)
+        self.assertEqual({p.name for p in folder.iterdir()}, {'fooocus.index', 'fooocus.head'})
+        np.testing.assert_array_equal(np.fromfile(folder / 'fooocus.head', '<f4'), head.numpy().ravel())
+        index = json.loads((folder / 'fooocus.index').read_text())
+        with path.open('rb') as raw:
+            for key, tensors in values.items():
+                for field, t in zip(('data', 'low', 'high'), tensors):
+                    raw.seek(index['weights'][key][field])
+                    self.assertEqual(raw.read(t.numel() * t.element_size()), t.numpy().tobytes())
+        torch.save({'bad': ()}, path)
+        with self.assertRaises(sd_cpp.BackendError):
+            task.prepare(folder)
+
+    def test_extended_outpaint_reuses_original_worker_and_restores_protected_pixels(self):
+        env, job, _ = self.worker_fixture()
+        env['args_manager'].args.sd_cpp_inpaint = 'fooocus-cli.exe'
+        env['modules'].config.path_inpaint = self.root
+        job.renderer, job.input_image_checkbox, job.current_tab = sd_cpp.SD_CPP, True, 'inpaint'
+        job.inpaint_engine = 'None'
+        job.outpaint_selections = ['Left', 'Right']
+        job.inpaint_strength = 1.
+        image = np.broadcast_to(np.arange(128, dtype=np.uint8)[None, :, None], (96, 128, 3)).copy()
+        job.inpaint_input_image = dict(image=image, mask=None)
+        with patch('modules.inpaint_worker.fooocus_fill', side_effect=lambda x, m: x.copy()) as fill:
+            edit = env['prepare_cpp_edit'](job)
+        fill.assert_called_once()
+        self.assertEqual(edit.strength, 1.)
+        self.assertEqual(edit.fooocus.mode, 'detail')
+        self.assertEqual(edit.original.shape, (96, 204, 3))
+        self.assertTrue(np.all(edit.original[:, :38] == 0))
+        self.assertTrue(np.all(edit.original[:, -38:] == 127))
+        output = edit.finish(np.full_like(edit.image, 199))
+        np.testing.assert_array_equal(output[:, 70:134], image[:, 32:96])
+        request = edit.request(self.request)
+        self.assertIn('fooocus=detail', request.arguments())
+        job.inpaint_engine = 'v2.6'
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'Missing local'):
+            env['prepare_cpp_edit'](job)
+
+    def test_companion_outpaint_matches_sky_and_keeps_brush_and_corners(self):
+        from modules.sd_cpp_inpaint import prepare_edit
+
+        config = SimpleNamespace(path_inpaint=self.root, path_upscale_models=self.root)
+        image = np.full((641, 853, 3), [140, 157, 178], np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        mask[220:340, -80:] = 255
+        edit = prepare_edit(image, mask, ['left', 'top', 'right', 'bottom'], .9, 1, False,
+                            'None', config, Mock())
+        generated = np.full_like(edit.original, [137, 166, 186])
+        (top, bottom), (left, right) = edit.padding
+        generated[top+220:top+340, -right-80:] = [190, 60, 75]
+        result = edit.finish(generated)
+        stroke = np.s_[top + 245:top + 315, -right - 70:-right]
+        np.testing.assert_array_equal(result[stroke], generated[stroke])
+        for corner in [result[:64, :64], result[:64, -64:], result[-64:, :64], result[-64:, -64:]]:
+            self.assertLessEqual(np.abs(corner - image[0, 0].astype(int)).max(), 1)
+        np.testing.assert_array_equal(result[top+32:-bottom-32, left+32:-right-112], image[32:-32, 32:-112])
+
+    def test_companion_outpaint_handles_partial_crop_and_plain_inpaint_unchanged(self):
+        from modules.sd_cpp_inpaint import prepare_edit
+
+        config = SimpleNamespace(path_inpaint=self.root, path_upscale_models=self.root)
+        image = np.full((512, 2048, 3), 110, np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        edit = prepare_edit(image, mask, ['right'], .8, .25, False, 'None', config, Mock())
+        self.assertGreater(edit.area[2], 0)
+        result = edit.finish(np.full_like(edit.image, [106, 119, 118]))
+        self.assertLessEqual(np.abs(result.astype(int) - 110).max(), 1)
+        mask[:, -100:] = 255
+        edit = prepare_edit(image, mask, [], .8, .25, False, 'None', config, Mock())
+        pixels = np.full_like(edit.image, 143)
+        np.testing.assert_array_equal(edit.finish(pixels), edit.worker.post_process(pixels))
+
+    def test_companion_large_outpaint_local_upscale_and_fallback(self):
+        from modules.sd_cpp_inpaint import prepare_edit
+
+        config = SimpleNamespace(path_inpaint=self.root, path_upscale_models=self.root)
+        image = np.full((1664, 2048, 3), 110, np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        warn = Mock()
+        args = (image, mask, ['right'], .9, 1, False, 'None', config, warn)
+        model = self.root / 'fooocus_upscaler_s409985e5.bin'
+        upscaler = Mock()
+        with patch.dict(sys.modules, {'modules.upscaler': upscaler}):
+            edit = prepare_edit(*args)
+            self.assertIsNone(edit.detail_upscale)
+            warn.assert_called_once()
+            upscaler.perform_upscale.assert_not_called()
+            model.touch()
+            edit = prepare_edit(*args)
+            pixels = np.full_like(edit.image, 110)
+            upscaler.perform_upscale.return_value = np.full_like(edit.original, 110)
+            upscaler.perform_upscale.return_value[:, -50:, :] = 160
+            result = edit.finish(pixels)
+            upscaler.perform_upscale.assert_called_once_with(pixels, model_filename=str(model))
+            self.assertTrue(np.all(result[:, -50:] == 160))
+            np.testing.assert_array_equal(result[:, :2016], image[:, :2016])
+            warn.reset_mock()
+            upscaler.perform_upscale.side_effect = RuntimeError('out of memory')
+            self.assertTrue(np.all(edit.finish(pixels) == 110))
+            warn.assert_called_once()
+
+    def test_companion_matches_scaled_color_transition_without_flattening_gradient(self):
+        from modules.sd_cpp_images import _match_outpaint_edges
+
+        x = np.arange(-256, 1296, dtype=np.float32)[None, :, None]
+        y = np.arange(128)[:, None, None]
+        sky = np.rint([140, 157, 178] - x * .025 + 2 * np.sin(y / 83)).astype(np.uint8)
+        drift = np.clip((x + 15) / 50, 0, 1) * [-3, 9, 8]
+        generated = np.rint(sky + drift).astype(np.uint8)
+        _match_outpaint_edges(generated, sky, None, ((0, 0), (0, 1296)), 74, companion=True)
+        error = np.abs(generated.astype(int) - sky)
+        self.assertLess(error[:, 224:352].mean(), .5)
+        self.assertLess(error[:, 352:].mean(), .5)
+
+    def test_large_companion_outpaint_generates_both_sides_against_source(self):
+        from modules.sd_cpp_inpaint import prepare_edit
+
+        config = SimpleNamespace(path_inpaint=self.root, path_upscale_models=self.root)
+        for weight in ('fooocus_inpaint_head.pth', 'inpaint_v26.fooocus.patch'):
+            (self.root / weight).touch()
+        image = np.full((2048, 3072, 3), 115, np.uint8)
+        image[:, 1536:] = 160
+        image[:, 1152:1920] = 45
+        mask = np.zeros(image.shape[:2], np.uint8)
+        edit = prepare_edit(image, mask, ['left', 'right'], .9, .618, False, 'v2.6', config, Mock())
+        self.assertTrue(edit.tiled)
+        self.assertEqual(edit.tile_count, 2)
+        base = replace(self.request, steps=30, loras=((self.root / 'style.safetensors', .8),))
+        request = edit.request(base)
+        seen = []
+
+        def draw(current, index):
+            current.arguments()
+            self.assertEqual(index, len(seen))
+            seen.append(current)
+            self.assertEqual((current.fooocus.mode, current.steps, current.strength), ('edit', 30, .9))
+            self.assertEqual((current.prompt, current.loras), (base.prompt, base.loras))
+            self.assertEqual(current.width % 64, 0)
+            self.assertGreater(current.height, 704)
+            half = current.width // 2
+            self.assertTrue(np.all(current.mask[:, :half] == (0 if index else 255)))
+            self.assertTrue(np.all(current.mask[:, half:] == (255 if index else 0)))
+            self.assertTrue(np.all(current.init_image == (160 if index else 115)))
+            # A large new shape must survive, even when it has no fine texture.
+            output = current.init_image.copy()
+            output[:, -180:] = 90 if index else 115
+            if not index:
+                output[:, :180] = 180
+            return output
+
+        result = edit.render_tiles(request, draw, lambda: False)
+        self.assertEqual(len({r.seed for r in seen}), 2)
+        self.assertEqual(seen[0].seed, base.seed)
+        left, right = edit.padding[1]
+        self.assertEqual(result.shape, edit.original.shape)
+        self.assertTrue(np.all(result[:, :40] == 180))
+        self.assertTrue(np.all(result[:, -40:] == 90))
+        np.testing.assert_array_equal(result[:, left + 32:-right - 32], image[:, 32:-32])
+        first = Mock(return_value=request.init_image)
+        with self.assertRaises(sd_cpp.Cancelled):
+            edit.render_tiles(request, first, lambda: first.called)
+        first.assert_called_once()
+        mask[100:120, :100] = 255
+        brush = prepare_edit(image, mask, ['left', 'right'], .9, .618, False, 'v2.6', config, Mock())
+        self.assertFalse(brush.tiled)
+        self.assertIsNotNone(brush.marked)
+
+    def test_companion_side_geometry_and_exclusions(self):
+        from modules.sd_cpp_inpaint import _side_crops
+
+        for vertical in [True, False]:
+            dim = (6912, 3240) if vertical else (3240, 6912)
+            padding = ((1296, 1296), (0, 0))
+            if not vertical:
+                padding = padding[::-1]
+            sides = list(_side_crops(dim, padding))
+            self.assertEqual(len(sides), 2)
+            labels = np.zeros(dim, np.uint8)
+            for idx, (crop, margins) in enumerate(sides, 1):
+                view = labels[crop] if vertical else labels[crop].T
+                self.assertEqual(view.shape, (2592, 3240))
+                before, after = margins[0 if vertical else 1]
+                self.assertEqual(before + after, 1296)
+                view[:before] = idx
+                view[len(view) - after:] = idx
+            ordered = labels if vertical else labels.T
+            self.assertTrue(np.all(ordered[:1296] == 1))
+            self.assertTrue(np.all(ordered[1296:-1296] == 0))
+            self.assertTrue(np.all(ordered[-1296:] == 2))
+        self.assertFalse(list(_side_crops((3240, 6912), ((600, 0), (0, 1296)))))
+        self.assertFalse(list(_side_crops((512, 2048), ((0, 0), (0, 384)))))
+
+    def test_companion_preview_shows_each_actual_side_mask(self):
+        env, job, _ = self.worker_fixture()
+        env['args_manager'].args.sd_cpp_inpaint = 'fooocus-cli.exe'
+        env['modules'].config.path_inpaint = self.root
+        env['EarlyReturnException'] = type('EarlyReturnException', (Exception,), {})
+        job.debugging_inpaint_preprocessor = True
+        job.current_tab, job.inpaint_engine = 'inpaint', 'None'
+        job.outpaint_selections = ['Top', 'Bottom']
+        job.inpaint_input_image = dict(image=np.zeros((3072, 2048, 3), np.uint8), mask=None)
+        with self.assertRaises(env['EarlyReturnException']):
+            env['prepare_cpp_edit'](job)
+        previews = env['yield_result'].call_args.args[1]
+        self.assertEqual(len(previews), 6)
+        for offset in [0, 3]:
+            pixels, mask, original = previews[offset:offset+3]
+            self.assertEqual(pixels.shape, mask.shape)
+            self.assertEqual(original.shape[:2], (1842, 2048))
+            self.assertTrue(np.all(mask[0] == (255 if offset == 0 else 0)))
+            self.assertTrue(np.all(mask[-1] == (0 if offset == 0 else 255)))
+
+    def test_extended_enhance_uses_stage_engine_and_does_not_inherit_initial_mask(self):
+        from modules import sd_cpp_enhance
+        env, job, tasks = self.worker_fixture()
+        del tasks[1:]
+        env['args_manager'].args.sd_cpp_inpaint = 'fooocus-cli.exe'
+        env['modules'].config.path_inpaint = self.root
+        job.current_tab, job.renderer = 'enhance', sd_cpp.SD_CPP
+        job.enhance_checkbox = job.input_image_checkbox = True
+        job.enhance_input_image = np.full((100, 160, 3), 20, np.uint8)
+        job.enhance_ctrls = [['face', 'smiling', '', 'sam3', '', 'vit_b', .2, .3, 2, True,
+                             'None', .5, .618, 0, False, False]]
+        job.enhance_uov_method = flags.subtle_variation
+        mask = np.zeros((100, 160), np.uint8)
+        mask[20:40, 20:40] = 255
+        job.black_out_nsfw = False
+        with patch.object(sd_cpp_enhance.Region, 'detect', return_value=([mask], False)), \
+                patch.object(sd_cpp, 'render', side_effect=lambda _, r, *a, **kw: r.init_image) as render:
+            env['run_generation'](job)
+        masked, vary = render.call_args_list
+        self.assertEqual(masked.args[0], 'fooocus-cli.exe')
+        self.assertIn('fooocus=empty', masked.args[1].arguments())
+        self.assertIsNone(vary.args[1].fooocus)
+        self.assertIsNone(vary.args[1].mask)
+
+    def test_edit_png_contract_and_local_vae(self):
+        from PIL import Image
+
+        folder = self.root / 'vae'
+        folder.mkdir()
+        vae = folder / 'vae.safetensors'
+        save_file({key: np.ones(1, np.float32) for key in ('encoder.conv_in', 'decoder.conv_in')}, vae)
+        self.assertEqual(sd_cpp.resolve_vae(vae.name, folder), vae.resolve())
+        for name in ('../base model.safetensors', str(vae.resolve()), 'missing.safetensors'):
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.resolve_vae(name, folder)
+        pixels = np.full((80, 64, 3), 91, np.uint8)
+        mask = np.zeros((80, 64), np.uint8)
+        mask[2:10] = 255
+        req = replace(self.request, init_image=pixels, mask=mask, strength=.5, vae=vae, prompt='')
+        paths = []
+
+        def verify(command, directory, cancelled, progress, steps, *_):
+            paths.append(directory)
+            self.assertEqual(steps, 4)
+            self.assertEqual(command[command.index('--vae')+1], str(vae))
+            self.assertEqual(command[command.index('--steps')+1], '8')
+            self.assertEqual(command[command.index('--strength')+1], '0.4375')
+            for flag, expected in (('--init-img', pixels), ('--mask', mask)):
+                with Image.open(directory / command[command.index(flag)+1]) as image:
+                    np.testing.assert_array_equal(np.array(image), expected)
+            Image.fromarray(pixels).save(directory / 'image.png')
+
+        with patch.object(sd_cpp, '_run', side_effect=verify):
+            sd_cpp.render(sys.executable, req, lambda: False, Mock())
+        self.assertFalse(paths[0].exists())
+        for change in (dict(init_image=None), dict(mask=mask[:50]), dict(mask=mask*0),
+                       dict(strength=float('nan')), dict(strength=0), dict(init_image=pixels.astype(float))):
+            with self.assertRaises(sd_cpp.BackendError):
+                replace(req, **change).arguments()
+
+    def test_inpaint_composites_only_requested_pixels_and_saves_original_dimensions(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.input_image_checkbox, job.current_tab = sd_cpp.SD_CPP, True, 'inpaint'
+        job.inpaint_additional_prompt = 'rose'
+        job.black_out_nsfw = False
+        image = np.full((129, 193, 3), 20, np.uint8)
+        mask = np.zeros_like(image)
+        mask[22:44, 44:66] = 255
+        job.inpaint_input_image = dict(image=image, mask=mask)
+        job.inpaint_advanced_masking_checkbox = True
+        extra = np.zeros_like(mask)
+        extra[90:112, 80:100] = 255
+        job.inpaint_mask_image_upload = dict(image=extra, mask=np.zeros_like(extra))
+        job.inpaint_erode_or_dilate = 1
+        with patch.object(sd_cpp, 'render', side_effect=lambda _, r, *a, **kw: np.full_like(r.init_image, 245)) as render:
+            env['run_generation'](job)
+        self.assertEqual(env['prepare_prompt_tasks'].call_args.args[1], 'rose\ntree')
+        self.assertEqual(render.call_count, 2)
+        req = render.call_args.args[1]
+        self.assertIn('--mask', req.arguments())
+        self.assertEqual(req.strength, .5)
+        self.assertEqual((req.height % 64, req.width % 64), (0, 0))
+        _, h, results, _, _, w, _ = env['save_and_log'].call_args.args
+        self.assertEqual((w, h), (193, 129))
+        result = results[0]
+        self.assertTrue(np.all(image == 20))
+        self.assertTrue(np.all(result[30, 50] == 245) and np.all(result[100, 90] == 245))
+        self.assertGreater(result[21, 44, 0], 20)
+        self.assertTrue(np.all(result[:21] == 20))
+        job.invert_mask_checkbox = True
+        _, inverted = env['read_inpaint_input'](job)
+        self.assertEqual((inverted[30, 50], inverted[0, 0]), (0, 255))
+
+    def test_small_inpaint_mask_retains_surroundings_and_initial_content(self):
+        from modules import sd_cpp_images
+        source = np.full((61, 93, 3), 34, np.uint8)
+        mask = np.zeros(source.shape[:2], np.uint8)
+        source[-1, -1] = 192
+        mask[-1, -1] = 255
+        edit = sd_cpp_images.inpaint(source, mask, 1, 0)
+        self.assertEqual(edit.strength, .72)
+        a, b, c, d = edit.area
+        self.assertGreaterEqual(b - a, 17)
+        self.assertGreaterEqual(d - c, 17)
+        self.assertEqual(int(edit.mask[0, 0]), 0)
+        self.assertGreater(int(edit.image[-1, -1, 0]), 160)
+        result = edit.finish(np.full_like(edit.image, 140))
+        np.testing.assert_array_equal(result[mask == 0], source[mask == 0])
+        self.assertTrue((result[-1, -1] == 140).all())
+
+        edit = sd_cpp_images.inpaint(source, mask, 1, 0, disable_initial=True)
+        self.assertEqual(edit.strength, 1.)
+        self.assertTrue((edit.image[-1, -1] == 127).all())
+        # The diffusion mask extends beyond the cleared pixels for a natural join.
+        first = np.flatnonzero(edit.mask[-1])[0]
+        self.assertFalse((edit.image[-1, first] == 127).all())
+
+    def test_inpaint_compensates_shared_vae_cast_without_changing_protected_pixels(self):
+        from modules import sd_cpp_images
+
+        image = np.full((1024, 1024, 3), 110, np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        mask[300:600, 300:600] = 255
+        edit = sd_cpp_images.inpaint(image, mask, .6, 1)
+        decoded = np.full_like(edit.image, [118, 107, 130])
+        decoded[400:500, 400:500] = [143, 132, 155]
+        output = edit.finish(decoded)
+        self.assertTrue((output[420:480, 420:480] == 135).all())
+        np.testing.assert_array_equal(output[mask == 0], image[mask == 0])
+
+    def test_large_outpaint_renders_only_affected_regions_with_context(self):
+        from modules import sd_cpp_images
+
+        selection = np.zeros((3240, 6912), np.uint8)
+        selection[:, :1344] = selection[:, -1344:] = 1
+        regions = sd_cpp_images._outpaint_regions(selection, ((0, 0), (1296, 1296)))
+        self.assertEqual(len(regions), 4)
+        for y, x, h, w in regions:
+            crop = selection[y:y+h, x:x+w]
+            self.assertTrue(crop.any() and not crop.all())
+
+        image = np.full((1800, 1600, 3), 80, np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        edit = sd_cpp_images.outpaint(image, mask, ['left', 'right'], .7)
+        request = edit.request(self.request)
+        self.assertTrue(edit.tiled)
+        seeds = set()
+
+        def draw(req, index):
+            self.assertIn('--mask', req.arguments())
+            self.assertTrue(req.mask.any() and not req.mask.all())
+            seeds.add(req.seed)
+            return np.full_like(req.init_image, 200)
+
+        output = edit.render_tiles(request, draw, lambda: False)
+        self.assertEqual(len(seeds), edit.tile_count)
+        self.assertEqual(output.shape, (1800, 2560, 3))
+        self.assertTrue((output[:, 512:-512] == 80).all())
+        self.assertTrue((output[:, (0, -1)] == 200).all())
+        with self.assertRaises(sd_cpp.Cancelled):
+            edit.render_tiles(request, draw, lambda: True)
+
+    def test_outpaint_detects_displaced_color_seam_without_flattening_textures(self):
+        from modules import sd_cpp_images
+
+        # A long step lies 190 pixels away from the join in a 1296 px extension.
+        edge = 1296
+        band = np.full((1500, 384, 3), 115, np.uint8)
+        band[:edge - 190] = [139, 128, 112]
+        band[:, ::2] += 6
+        sd_cpp_images._level_outer_step(band, edge, 0, band.shape[1], 32)
+        self.assertTrue((band[:, ::2] == 121).all())
+        self.assertTrue((band[:, 1::2] == 115).all())
+        # A narrow, high-contrast building is not a full-width color seam.
+        band[:edge - 190, :50] = [186, 36, 124]
+        before = band.copy()
+        sd_cpp_images._level_outer_step(band, edge, 0, band.shape[1], 32)
+        np.testing.assert_array_equal(band, before)
+
+    def test_outpaint_all_sides_keep_center_with_odd_dimensions(self):
+        env, job, _ = self.worker_fixture()
+        job.current_tab = 'inpaint'
+        original = np.full((101, 153, 3), 21, np.uint8)
+        job.inpaint_input_image = dict(image=original, mask=None)
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'mask'):
+            env['prepare_cpp_edit'](job)
+        job.outpaint_selections = ['Left', 'Right', 'Top', 'Bottom']
+        job.inpaint_disable_initial_latent = True
+        job.inpaint_strength = 1.
+        edit = env['prepare_cpp_edit'](job)
+        self.assertEqual(edit.strength, .70)
+        self.assertEqual(edit.mode, 'Outpaint')
+        result = edit.finish(np.full_like(edit.image, 199))
+        self.assertEqual(result.shape, (161, 243, 3))
+        np.testing.assert_array_equal(result[33:128, 48:195], original[3:-3, 3:-3])
+        self.assertGreater(result[30, 80, 0], 21)
+        self.assertLess(result[30, 80, 0], 199)
+        self.assertTrue(np.all(result[0] == 199))
+        self.assertTrue(np.all(result[:, -1] == 199))
+
+    def test_outpaint_fades_color_steps_at_each_join_including_corners(self):
+        from modules import sd_cpp_images
+
+        h, w = 512, 625
+        image = np.full((h, w, 3), 120, np.uint8)
+        mask = np.zeros((h, w), np.uint8)
+        for directions in (['top'], ['right'], ['bottom', 'left'], ['left', 'top', 'bottom', 'right']):
+            with self.subTest(directions=directions):
+                edit = sd_cpp_images.outpaint(image, mask, directions, 1.)
+                outside = np.pad(mask, edit.padding, constant_values=1).astype(bool)
+                output = edit.original.copy()
+                output[outside] = [147, 104, 161]
+                result = edit.finish(output)
+                for axis in (0, 1):
+                    jumps = np.abs(np.diff(result.astype(np.int16), axis=axis))
+                    self.assertLessEqual(jumps.max(), 3)
+                self.assertTrue(np.all(result[edit.alpha == 0] == 120))
+                # The same cast should not reappear farther out in the extension.
+                for direction in directions:
+                    edge = {'top': result[0], 'bottom': result[-1],
+                            'left': result[:, 0], 'right': result[:, -1]}[direction]
+                    self.assertLessEqual(np.abs(edge[:, :2].astype(int) - 120).max(), 1)
+                    self.assertLess(np.abs(edge[:, 2].astype(int) - 120).max(), 20)
+
+    def test_outpaint_matches_a_gradual_cast_across_the_extension_and_keeps_sky_gradient(self):
+        from modules import sd_cpp_images
+
+        h, w = 512, 640
+        top = int(h * .3)
+        y = np.arange(-top, h, dtype=np.float32)[:, None, None]
+        x = np.arange(w, dtype=np.float32)[None, :, None]
+        sky = np.rint([90, 120, 157] + y * .08 + 6 * np.sin(x / 70)).astype(np.uint8)
+        edit = sd_cpp_images.outpaint(sky[top:], np.zeros((h, w), np.uint8), ['top'], .7)
+        cast = np.clip(.5 - y / 12, 0, 1) * [14, -8, 21]
+        generated = np.rint(sky + cast).astype(np.uint8)
+        result = edit.finish(generated)
+        error = np.abs(result.astype(np.int16) - sky)
+        self.assertLess(error[:top].mean(), 1.)
+        self.assertLess(error[top - 8:top + 8].mean(), 1.)
+        np.testing.assert_array_equal(result[top + edit.overlap:], sky[top + edit.overlap:])
+
+    def test_outpaint_does_not_spread_a_thin_line_of_color_to_the_far_edge(self):
+        from modules import sd_cpp_images
+
+        image = np.full((400, 500, 3), 110, np.uint8)
+        edit = sd_cpp_images.outpaint(image, np.zeros(image.shape[:2], np.uint8), ['top'], .7)
+        painted = edit.original.copy()
+        painted[120 - edit.overlap] = [180, 90, 65]
+        np.testing.assert_array_equal(edit.finish(painted), painted)
+
+    def test_outpaint_corrects_local_casts_preserving_texture_and_painted_regions(self):
+        from modules import sd_cpp_images
+
+        image = np.full((400, 501, 3), 120, np.uint8)
+        mask = np.zeros(image.shape[:2], np.uint8)
+        mask[:32, 215:285] = 255
+        edit = sd_cpp_images.outpaint(image, mask, ['top'], .7)
+        border = 120
+        generated = edit.original.copy()
+        generated[:, :200] = [155, 110, 125]
+        generated[:, 300:] = [100, 140, 113]
+        generated[:, 215:285] = 200
+        generated[:, 1::2, 0] += 12
+        result = edit.finish(generated)
+        self.assertTrue(np.all(result[border, 100:150, 1:] == 120))
+        self.assertTrue(np.all(result[border, 350:400, 1:] == 120))
+        self.assertGreaterEqual(int(result[border, 101, 0]) - int(result[border, 100, 0]), 10)
+        np.testing.assert_array_equal(result[border:border + 20, 230:270],
+                                      generated[border:border + 20, 230:270])
+        np.testing.assert_array_equal(result[border + 40:], image[40:])
+        # The CLI's hard mask ends behind fully preserved original pixels.
+        hidden_row = border + edit.overlap + 1
+        self.assertEqual(edit.alpha[hidden_row, 0], 0)
+        work_row = int(hidden_row * edit.mask.shape[0] / edit.original.shape[0])
+        self.assertEqual(edit.mask[work_row, 0], 255)
+
+    def test_outpaint_uses_reflected_context_and_skips_styles_for_empty_prompt(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.input_image_checkbox, job.current_tab = sd_cpp.SD_CPP, True, 'inpaint'
+        job.prompt = ''
+        job.style_selections = ['Fooocus Photograph']
+        job.inpaint_strength = 1.
+        job.outpaint_selections = ['Left']
+        job.black_out_nsfw = False
+        # A horizontal gradient exposes both stretched-edge and neutral-fill initialization.
+        ramp = np.arange(200, dtype=np.uint8)[None, :, None] + 30
+        image = np.broadcast_to(ramp, (120, 200, 3)).copy()
+        job.inpaint_input_image = dict(image=image, mask=None)
+        tasks[:] = [dict(tasks[0], positive=[''], styles=job.style_selections.copy())]
+        with patch.object(sd_cpp, 'render', side_effect=lambda _, req, *a, **k: req.init_image) as render:
+            env['run_generation'](job)
+        self.assertFalse(env['prepare_prompt_tasks'].call_args.args[-1])
+        self.assertEqual(tasks[0]['styles'], [])
+        req = render.call_args.args[1]
+        self.assertEqual(req.strength, .70)
+        self.assertEqual(req.prompt, '')
+        self.assertGreater(req.init_image[req.height // 2, 0, 0], 65)
+        self.assertEqual(req.mask[req.height // 2, 0], 255)
+        self.assertEqual(req.mask[req.height // 2, -1], 0)
+        result = env['save_and_log'].call_args.args[2][0]
+        self.assertEqual(result.shape, (120, 260, 3))
+        np.testing.assert_array_equal(result[:, 64:], image[:, 4:])
+
+    def test_variation_upscale_and_tiled_detail(self):
+        env, job, _ = self.worker_fixture()
+        job.current_tab = 'uov'
+        job.uov_input_image = np.full((513, 641, 3), 72, np.uint8)
+        for method, strength in ((flags.subtle_variation, .5), (flags.strong_variation, .85),
+                                 (flags.upscale_15, .382), (flags.upscale_2, .382)):
+            job.uov_method = method
+            edit = env['prepare_cpp_edit'](job)
+            req = edit.request(self.request)
+            self.assertEqual(req.strength, strength)
+            self.assertNotIn('--mask', req.arguments())
+            self.assertEqual('--vae-tiling' in req.arguments(), 'Upscale' in method)
+            self.assertEqual(edit.finish(req.init_image).shape[:2], edit.output_shape)
+        job.uov_method = flags.upscale_fast
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'fooocus_upscaler'):
+            env['prepare_cpp_edit'](job)
+        job.uov_method = flags.upscale_tiled_detail
+        edit = env['prepare_cpp_edit'](job)
+        seeds = []
+
+        def draw(req, index):
+            self.assertEqual(index, len(seeds))
+            seeds.append(req.seed)
+            self.assertEqual(req.init_image.shape, (1024, 1024, 3))
+            return req.init_image
+
+        result = edit.render_tiles(edit.request(self.request), draw, lambda: False)
+        self.assertEqual(len(set(seeds)), edit.tile_count)
+        self.assertGreater(edit.tile_count, 1)
+        self.assertEqual(result.shape, (1026, 1282, 3))
+        self.assertTrue(np.all(np.abs(result.astype(float) - 72) <= 1))
+        with self.assertRaises(sd_cpp.Cancelled):
+            edit.render_tiles(edit.request(self.request), draw, lambda: True)
+
+    def test_enhance_upload_runs_objects_sequentially_then_variation(self):
+        from modules import sd_cpp_enhance
+        env, job, tasks = self.worker_fixture()
+        job.current_tab, job.renderer = 'enhance', sd_cpp.SD_CPP
+        job.enhance_checkbox = job.input_image_checkbox = job.save_final_enhanced_image_only = True
+        job.enhance_input_image = np.full((100, 160, 3), 20, np.uint8)
+        job.black_out_nsfw = False
+        job.enhance_ctrls = [['face', 'smiling', '', 'sam3', '', 'vit_b', .2, .3, 2, False,
+                              'None', .5, .15, 0, False, True]]
+        job.enhance_uov_method = flags.subtle_variation
+        a = np.zeros((100, 160), np.uint8)
+        b = a.copy()
+        a[25:50, 20:40] = 255
+        b[50:75, 110:130] = 255
+        del tasks[1:]
+        env['prepare_prompt_tasks'].side_effect = lambda *a, **k: ([dict(tasks[0], positive=[a[1]])], [], True)
+        with patch.object(sd_cpp_enhance.Region, 'detect', return_value=([a, b], True)), \
+                patch.object(sd_cpp, 'render', side_effect=lambda _, r, *a, **kw: np.full_like(r.init_image, 185)) as render:
+            env['run_generation'](job)
+        self.assertEqual(render.call_count, 3)
+        self.assertEqual([call.args[1].prompt for call in render.call_args_list], ['smiling', 'smiling', 'tree'])
+        saved = env['save_and_log'].call_args_list
+        self.assertEqual([c.kwargs['persist_image'] for c in saved], [False, True])
+        self.assertEqual(saved[0].args[3]['enhance_object_count'], 2)
+        combined = saved[0].args[2][0]
+        self.assertTrue(np.all(combined[35, 30] == 185) and np.all(combined[60, 120] == 185))
+        self.assertTrue(np.all(combined[0, 0] == 20))
+        self.assertTrue(all(call.kwargs['preview'] is not None for call in render.call_args_list))
+        env['args_manager'].args.sam3_url = 'http://example.org'
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'loopback'):
+            env['run_generation'](job)
+
+    def test_local_performance_presets_and_preview_filter(self):
+        for mode, sampler in [(flags.Performance.LIGHTNING, 'euler'), (flags.Performance.EXTREME_SPEED, 'lcm')]:
+            env, job, tasks = self.worker_fixture()
+            job.renderer = sd_cpp.SD_CPP
+            job.performance_selection = mode
+            job.steps, job.overwrite_step = mode.steps(), -1
+            path = self.adapter(mode.lora_filename())
+            env['prepare_prompt_tasks'].side_effect = lambda *a: (tasks, job.performance_loras, True)
+            with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+                env['run_generation'](job)
+            req = render.call_args.args[1]
+            self.assertEqual((req.sampler, req.steps, req.cfg), (sampler, mode.steps(), 1))
+            self.assertEqual(req.loras, ((path, 1.),))
+            self.assertIsNone(render.call_args.kwargs['preview'])
+
+    def test_preview_ignores_partial_png_and_duplicate_frame(self):
+        from PIL import Image
+        preview = Mock()
+        path = self.root / 'preview.png'
+        path.write_bytes(b'partial')
+        self.assertIsNone(sd_cpp._read_preview(path, None, preview, 1))
+        Image.new('RGB', (1024, 512)).save(path)
+        stamp = sd_cpp._read_preview(path, None, preview, 2)
+        self.assertEqual(sd_cpp._read_preview(path, stamp, preview, 3), stamp)
+        preview.assert_called_once()
+        self.assertEqual(preview.call_args.args[1].shape, (384, 768, 3))
+
+    def test_skip_before_start_avoids_first_render(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.last_stop = sd_cpp.SD_CPP, 'skip'
+        with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+            env['run_generation'](job)
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args[1].seed, tasks[1]['task_seed'])
+        self.assertFalse(job.last_stop)
+        self.assertTrue(job.interrupted)
+
+    def test_fast_uses_only_existing_upscaler_and_no_diffusion(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.current_tab, job.input_image_checkbox = sd_cpp.SD_CPP, 'uov', True
+        job.uov_method = flags.upscale_fast
+        job.uov_input_image = np.zeros((512, 512, 3), np.uint8)
+        job.black_out_nsfw = False
+        del tasks[1:]
+        model = self.root / 'fooocus_upscaler_s409985e5.bin'
+        model.touch()
+        upscaler = Mock()
+        upscaler.perform_upscale.return_value = job.uov_input_image
+        with patch.dict(sys.modules, {'modules.upscaler': upscaler}), patch.object(sd_cpp, 'render') as render:
+            env['run_generation'](job)
+        render.assert_not_called()
+        self.assertEqual(upscaler.perform_upscale.call_args.kwargs['model_filename'], str(model))
+        self.assertEqual(env['save_and_log'].call_args.args[2][0].shape, (1024, 1024, 3))
+        self.assertEqual(tasks[0]['sampling_steps'], 0)
+
+    def test_expansion_uses_local_files_and_seed(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.style_selections = sd_cpp.SD_CPP, ['Fooocus V2']
+        for task in tasks:
+            task['task_prompt'] = 'tree'
+        for name in ('config.json', 'positive.txt', 'pytorch_model.bin'):
+            (self.root / name).touch()
+        env['pipeline'].final_expansion.side_effect = lambda text, seed: f'{text} {seed}'
+        with patch.dict(sys.modules, {'extras.expansion': Mock()}), patch.object(sd_cpp, 'render') as render:
+            env['run_generation'](job)
+        self.assertEqual(render.call_args.args[1].prompt, 'tree\ntree 43')
+        self.assertTrue(env['save_and_log'].call_args.args[4])
+
+    def test_worker_selects_only_requested_renderer_and_handles_skip(self):
+        env, job, tasks = self.worker_fixture()
+        run = env['run_generation']
+        run(job)
+        env['handler'].assert_called_once_with(job)
+        job.renderer = sd_cpp.SD_CPP
+        job.input_image_checkbox = True
+        with self.assertRaises(sd_cpp.BackendError):
+            run(job)
+        env['pipeline'].release_models.assert_not_called()
+        job.input_image_checkbox = False
+
+        def skip_first(cli, request, cancelled, *args, **kwargs):
+            if request.seed == 42:
+                job.last_stop = 'skip'
+                self.assertTrue(cancelled())
+                raise sd_cpp.Cancelled()
+            return 'pixels'
+
+        with patch.object(sd_cpp, 'render', side_effect=skip_first) as render:
+            run(job)
+        self.assertEqual([call.args[1].seed for call in render.call_args_list], [42, 43])
+        env['pipeline'].release_models.assert_called_once()
+        env['default_censor'].assert_called_once_with(['pixels'])
+        env['save_and_log'].assert_called_once_with(job, 80, ['checked'], tasks[1], False, 64, [])
+        self.assertEqual(tasks[1]['renderer'], sd_cpp.SD_CPP)
+        self.assertEqual(tasks[1]['sampling_steps'], 4)
+        self.assertEqual(env['handler'].call_count, 1)
+        self.assertFalse(job.last_stop)
+        self.assertTrue(job.interrupted)
+
+    def test_comparison_reuses_one_prompt_and_releases_native_model_before_cli(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer = sd_cpp.COMPARE
+        job.style_selections = ['Fooocus V2', 'Random Style']
+        job.warn = Mock()
+        del tasks[1:]
+        path = self.adapter('style.safetensors')
+        selected = [(path.name, .65)]
+        env['prepare_prompt_tasks'].return_value = (tasks, selected, True)
+        events = []
+
+        def native(task, prepared_prompts):
+            self.assertEqual(task.image_number, 1)
+            self.assertEqual(task.style_selections, ['Random Style'])
+            self.assertEqual(task.adaptive_cfg, task.cfg_scale)
+            self.assertEqual(task.sharpness, 0)
+            self.assertIs(prepared_prompts[0], tasks)
+            self.assertEqual(prepared_prompts[1], selected)
+            self.assertEqual(tasks[0]['renderer'], sd_cpp.NATIVE)
+            task.results = ['first.png']
+            events.append(task.renderer)
+
+        def cli(executable, request, *args, **kwargs):
+            self.assertEqual((request.prompt, request.negative, request.seed), ('tree', 'fog', 42))
+            self.assertEqual(request.loras, ((path, .65),))
+            events.append(job.renderer)
+            return 'pixels'
+
+        env['handler'].side_effect = native
+        env['pipeline'].release_models.side_effect = lambda: events.append('release')
+        with patch.object(sd_cpp, 'render', side_effect=cli):
+            env['run_generation'](job)
+        self.assertEqual(events, ['release', sd_cpp.NATIVE, 'release', sd_cpp.SD_CPP])
+        self.assertEqual([name for name, seconds in job.comparison_times], [sd_cpp.NATIVE, sd_cpp.SD_CPP])
+        env['prepare_prompt_tasks'].assert_called_once()
+        self.assertEqual(env['performance_metrics'].begin_generation.call_count, 2)
+        env['performance_metrics'].finish_generation.assert_called_once_with('complete')
+        self.assertEqual(env['performance_metrics'].update_workload.call_args.kwargs['loras'], [[path.name, .65]])
+        self.assertEqual(env['save_and_log'].call_args.args[-1], selected)
+        self.assertEqual(tasks[0]['renderer'], sd_cpp.SD_CPP)
+
+    def test_comparison_rejects_bad_options_before_native_and_honors_stop(self):
+        env, job, _ = self.worker_fixture()
+        job.renderer = sd_cpp.COMPARE
+        job.sampler_name = 'unsupported'
+        with self.assertRaises(sd_cpp.BackendError):
+            env['run_generation'](job)
+        env['handler'].assert_not_called()
+        job.sampler_name = 'euler'
+        job.results = ['partial.png']
+        env['handler'].side_effect = lambda *a, **k: setattr(job, 'last_stop', 'stop')
+        with patch.object(sd_cpp, 'render') as render:
+            env['run_generation'](job)
+            render.assert_not_called()
+        env['pipeline'].release_models.assert_called_once()
+        self.assertTrue(job.interrupted)
+
+    def test_comparison_aborts_on_replaced_checkpoint(self):
+        env, job, _ = self.worker_fixture()
+        job.renderer = sd_cpp.COMPARE
+
+        def replace_model(task, **kwargs):
+            task.results.append('native.png')
+            self.path.write_bytes(b'changed')
+
+        env['handler'].side_effect = replace_model
+        with patch.object(sd_cpp, 'render') as render, self.assertRaisesRegex(sd_cpp.BackendError, 'changed'):
+            env['run_generation'](job)
+        render.assert_not_called()
+        self.assertEqual(job.results, ['native.png'])

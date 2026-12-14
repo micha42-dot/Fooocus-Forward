@@ -1,4 +1,5 @@
 from modules.worker_queue import WorkerQueue
+from modules import sd_cpp
 
 from extras.inpaint_mask import generate_mask_from_image, SAMOptions
 from modules.enhance_masks import object_context_field, prepare_enhance_masks
@@ -42,6 +43,7 @@ class AsyncTask:
         self.processing = False
 
         self.performance_loras = []
+        self.renderer = sd_cpp.NATIVE
         self.tiled_upscale_tile_count = 1
         self.composition = EMPTY_COMPOSITION
         self.composition_metadata = None
@@ -163,6 +165,8 @@ class AsyncTask:
         self.enhance_uov_method = args.pop()
         self.enhance_uov_processing_order = args.pop()
         self.enhance_uov_prompt_type = args.pop()
+        if args_manager.args.sd_cpp:
+            self.renderer = args.pop()
         self.enhance_ctrls = []
         for _ in range(modules.config.default_enhance_tabs):
             enhance_enabled = args.pop()
@@ -712,6 +716,15 @@ def worker(queue):
                 if n != 'None':
                     d.append((f'LoRA {li + 1}', f'lora_combined_{li + 1}', f'{n} : {w}'))
 
+            if task.get('renderer') == sd_cpp.SD_CPP:
+                d = [field for field in d if field[1] not in (
+                    'sharpness', 'adm_guidance', 'adaptive_cfg', 'refiner_switch', 'refiner_swap_method')]
+                if 'image_operation' in task:
+                    d.append(('Image operation', 'image_operation', task['image_operation']))
+                    if 'strength' in task:
+                        d.append(('Denoising strength', 'denoising_strength', task['strength']))
+            if task.get('renderer'):
+                d.append(('Generation backend', 'renderer', task['renderer']))
             metadata_parser = None
             if async_task.save_metadata_to_images:
                 if (async_task.base_model_name != external_api.API_BASE_MODEL
@@ -1079,20 +1092,21 @@ def worker(queue):
 
     def process_prompt(async_task, prompt, negative_prompt, base_model_additional_loras, image_number, disable_seed_increment, use_expansion, use_style,
                        use_synthetic_refiner, current_progress, advance_progress=False,
-                       base_model_name=None, refiner_model_name=None, source_task=None):
+                       base_model_name=None, refiner_model_name=None, source_task=None, prepared_prompts=None):
         if async_task.base_model_name == external_api.API_BASE_MODEL and base_model_name is None:
             base_model_name = async_task.refiner_model_name
             refiner_model_name = 'None'
         if advance_progress:
             current_progress += 1
         progressbar(async_task, current_progress, 'Loading models ...')
-        tasks, loras, has_prompt = prepare_prompt_tasks(
+        tasks, loras, has_prompt = prepared_prompts or prepare_prompt_tasks(
             async_task, prompt, negative_prompt, image_number, disable_seed_increment, use_style, source_task)
         use_expansion = use_expansion and has_prompt
         pipeline.refresh_everything(refiner_model_name=refiner_model_name or async_task.refiner_model_name,
                                     base_model_name=base_model_name or async_task.base_model_name,
                                     loras=loras, base_model_additional_loras=base_model_additional_loras,
-                                    use_synthetic_refiner=use_synthetic_refiner, vae_name=async_task.vae_name)
+                                    use_synthetic_refiner=use_synthetic_refiner, vae_name=async_task.vae_name,
+                                    use_expansion=use_expansion)
         if use_expansion and not pipeline.supports_prompt_expansion():
             print('[SD1] Fooocus V2 prompt expansion is SDXL-only and has been disabled.')
             use_expansion = False
@@ -1229,6 +1243,35 @@ def worker(queue):
         async_task.adm_scaler_end = 0.0
         return current_progress
 
+    def read_inpaint_input(async_task):
+        inpaint_image = async_task.inpaint_input_image['image']
+        inpaint_mask = async_task.inpaint_input_image.get('mask')
+        if inpaint_mask is None:
+            inpaint_mask = np.zeros(inpaint_image.shape[:2], dtype=np.uint8)
+        elif inpaint_mask.ndim == 3:
+            inpaint_mask = inpaint_mask[:, :, 0]
+
+        if async_task.inpaint_advanced_masking_checkbox:
+            upload = async_task.inpaint_mask_image_upload
+            if isinstance(upload, dict):
+                overlay = upload.get('mask')
+                upload = upload.get('image')
+                if isinstance(upload, np.ndarray) and isinstance(overlay, np.ndarray):
+                    upload = np.maximum(HWC3(upload), HWC3(overlay))
+            if isinstance(upload, np.ndarray):
+                height, width = inpaint_image.shape[:2]
+                uploaded = resample_image(HWC3(upload), width=width, height=height)
+                uploaded = (uploaded.mean(axis=2) > 127).astype(np.uint8) * 255
+                inpaint_mask = np.maximum(inpaint_mask, uploaded)
+
+        if int(async_task.inpaint_erode_or_dilate) != 0:
+            inpaint_mask = erode_or_dilate(inpaint_mask, async_task.inpaint_erode_or_dilate)
+
+        if async_task.invert_mask_checkbox:
+            inpaint_mask = 255 - inpaint_mask
+
+        return HWC3(inpaint_image), inpaint_mask
+
     def apply_image_input(async_task, base_model_additional_loras, clip_vision_path, controlnet_canny_path,
                           controlnet_cpds_path, goals, inpaint_head_model_path, inpaint_image, inpaint_mask,
                           inpaint_parameterized,  ip_adapter_face_path, ip_adapter_path, ip_negative_path,
@@ -1242,34 +1285,7 @@ def worker(queue):
         if (async_task.current_tab == 'inpaint' or (
                 async_task.current_tab == 'ip' and async_task.mixing_image_prompt_and_inpaint)) \
                 and isinstance(async_task.inpaint_input_image, dict):
-            inpaint_image = async_task.inpaint_input_image['image']
-            inpaint_mask = async_task.inpaint_input_image['mask'][:, :, 0]
-
-            if async_task.inpaint_advanced_masking_checkbox:
-                if isinstance(async_task.inpaint_mask_image_upload, dict):
-                    if (isinstance(async_task.inpaint_mask_image_upload['image'], np.ndarray)
-                            and isinstance(async_task.inpaint_mask_image_upload['mask'], np.ndarray)
-                            and async_task.inpaint_mask_image_upload['image'].ndim == 3):
-                        async_task.inpaint_mask_image_upload = np.maximum(
-                            async_task.inpaint_mask_image_upload['image'],
-                            async_task.inpaint_mask_image_upload['mask'])
-                if isinstance(async_task.inpaint_mask_image_upload,
-                              np.ndarray) and async_task.inpaint_mask_image_upload.ndim == 3:
-                    H, W, C = inpaint_image.shape
-                    async_task.inpaint_mask_image_upload = resample_image(async_task.inpaint_mask_image_upload,
-                                                                          width=W, height=H)
-                    async_task.inpaint_mask_image_upload = np.mean(async_task.inpaint_mask_image_upload, axis=2)
-                    async_task.inpaint_mask_image_upload = (async_task.inpaint_mask_image_upload > 127).astype(
-                        np.uint8) * 255
-                    inpaint_mask = np.maximum(inpaint_mask, async_task.inpaint_mask_image_upload)
-
-            if int(async_task.inpaint_erode_or_dilate) != 0:
-                inpaint_mask = erode_or_dilate(inpaint_mask, async_task.inpaint_erode_or_dilate)
-
-            if async_task.invert_mask_checkbox:
-                inpaint_mask = 255 - inpaint_mask
-
-            inpaint_image = HWC3(inpaint_image)
+            inpaint_image, inpaint_mask = read_inpaint_input(async_task)
             if isinstance(inpaint_image, np.ndarray) and isinstance(inpaint_mask, np.ndarray) \
                     and (np.any(inpaint_mask > 127) or len(async_task.outpaint_selections) > 0):
                 progressbar(async_task, 1, 'Downloading upscale models ...')
@@ -1510,16 +1526,359 @@ def worker(queue):
             yield_result(async_task, paths, int(100 * (index + 1) / len(api_tasks)),
                          async_task.black_out_nsfw, False, async_task.disable_intermediate_results)
 
-    @torch.no_grad()
-    @torch.inference_mode()
-    def handler(async_task: AsyncTask):
-        preparation_start_time = time.perf_counter()
+    def run_comparison_reference(job, model, prepared, adapters):
+        import uuid
+        from modules.hash_cache import sha256_from_cache
+        from modules.util import file_signature
+
+        # A first-time checkpoint hash can take seconds. Keep it outside both timers.
+        signature = file_signature(model)
+        adapter_signatures = {path: file_signature(path) for path, _ in adapters}
+        if job.save_metadata_to_images or args_manager.args.performance_log:
+            progressbar(job, 0, 'Checking model hash ...')
+            job.comparison_model_hash = sha256_from_cache(model)
+            for path in adapter_signatures:
+                sha256_from_cache(path)
+        if job.last_stop:
+            return False
+        job.comparison_id = uuid.uuid4().hex
+        job.comparison_times = []
+        job.renderer = sd_cpp.NATIVE
+        job.sharpness = 0
+        job.adm_scaler_positive = job.adm_scaler_negative = 1.
+        job.adm_scaler_end = 0.
+        job.adaptive_cfg = job.cfg_scale
+        job.disable_preview = True
+        job.uov_method = job.uov_method.casefold()
+        tasks, _, _ = prepared
+        tasks[0]['renderer'] = sd_cpp.NATIVE
+
+        # Both timings should include loading the model, even after a regular Fooocus run.
+        inpaint_worker.current_task = None
+        pipeline.release_models()
+        performance_metrics.begin_generation(job)
+        started = time.perf_counter()
+        handler(job, prepared_prompts=prepared)
+        if job.results:
+            job.comparison_times.append((sd_cpp.NATIVE, time.perf_counter() - started))
+        if job.last_stop or job.interrupted or not job.results:
+            job.interrupted = True
+            return False
+        if file_signature(model) != signature:
+            raise sd_cpp.BackendError('The checkpoint changed during the comparison. Run the pair again.')
+        if any(not path.is_file() or file_signature(path) != old for path, old in adapter_signatures.items()):
+            raise sd_cpp.BackendError('A LoRA changed during the comparison. Run the pair again.')
+        performance_metrics.finish_generation('complete')
+        job.renderer = sd_cpp.SD_CPP
+        job.processing = True
+        if not job.disable_intermediate_results:
+            job.yields.append(['results', job.results])
+        return True
+
+    def prepare_cpp_edit(job):
+        from modules import sd_cpp_images
+
+        if (job.mixing_image_prompt_and_inpaint or job.mixing_image_prompt_and_vary_upscale) and any(job.cn_tasks.values()):
+            raise sd_cpp.BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
+        if job.current_tab == 'uov':
+            return sd_cpp_images.vary_or_upscale(job, job.uov_input_image, job.uov_method,
+                                                modules.config.path_upscale_models)
+        if job.current_tab != 'inpaint':
+            raise sd_cpp.BackendError('Select Upscale or Variation, or Inpaint or Outpaint for sd-cli.')
+        if not isinstance(job.inpaint_input_image, dict) or job.inpaint_input_image.get('image') is None:
+            raise sd_cpp.BackendError('Provide an image to inpaint or outpaint.')
+        directions = [direction.lower() for direction in job.outpaint_selections]
+        image, mask = read_inpaint_input(job)
+        extended = getattr(args_manager.args, 'sd_cpp_inpaint', None)
+        if not extended and job.inpaint_engine != 'None':
+            job.warn('sd-cli uses SDXL masked diffusion. The Fooocus inpaint head and patch are inactive.')
+        if not extended and job.inpaint_disable_initial_latent and not directions:
+            job.warn('sd-cli approximates Disable initial latent by clearing the masked pixels before encoding.')
+        if job.inpaint_additional_prompt:
+            # The common parser only consumes LoRA tags on the first positive line.
+            if '<lora:' in job.prompt:
+                from modules.util import LORAS_PROMPT_PATTERN
+                tags = [tag for tag, _, _ in LORAS_PROMPT_PATTERN.findall(job.prompt)]
+                if tags:
+                    job.inpaint_additional_prompt = ''.join(tags) + job.inpaint_additional_prompt
+                    job.prompt = LORAS_PROMPT_PATTERN.sub('', job.prompt)
+            job.prompt = '\n'.join(filter(None, (job.inpaint_additional_prompt, job.prompt)))
+        if extended:
+            from modules.sd_cpp_inpaint import prepare_edit
+            edit = prepare_edit(image, mask, directions, job.inpaint_strength, job.inpaint_respective_field,
+                                job.inpaint_disable_initial_latent, job.inpaint_engine, modules.config, job.warn)
+        elif directions:
+            edit = sd_cpp_images.outpaint(image, mask, directions, job.inpaint_strength)
+        else:
+            edit = sd_cpp_images.inpaint(image, mask, job.inpaint_strength, job.inpaint_respective_field,
+                                         disable_initial=job.inpaint_disable_initial_latent)
+        if job.debugging_inpaint_preprocessor:
+            previews = []
+            for _, part in edit.outpaint_sides or ((None, edit),):
+                a, b, c, d = part.area
+                previews.extend([part.image, HWC3(part.mask), part.original[a:b, c:d]])
+            yield_result(job, previews, 100, job.black_out_nsfw)
+            raise EarlyReturnException
+        return edit
+
+    def render_cpp_pass(job, cli, request, edit, start, span, label):
+        def cancelled():
+            return bool(job.last_stop)
+
+        def draw(current, tile=0):
+            def progress(step, pixels=None):
+                count = current.sampling_steps
+                total = edit.tile_count if edit else 1
+                percent = int(start + span * (tile + step / count) / total)
+                prefix = f'tile {tile + 1}/{total}, ' if total > 1 else ''
+                if edit and edit.outpaint_sides:
+                    prefix = f'outpaint {tile + 1}/{total} ({current.width}x{current.height}), '
+                message = f'sd-cli {label}, {prefix}step {step}/{count}'
+                if pixels is None:
+                    progressbar(job, percent, message)
+                else:
+                    job.yields.append(['preview', (percent, message, pixels)])
+
+            progress(0)
+            hide = job.disable_preview or job.black_out_nsfw or modules.config.default_black_out_nsfw
+            renderer = args_manager.args.sd_cpp_inpaint if current.fooocus else cli
+            return sd_cpp.render(renderer, current, cancelled, progress, preview=None if hide else progress,
+                                 on_start=performance_metrics.track_renderer, warn=job.warn)
+
+        if cancelled():
+            raise sd_cpp.Cancelled()
+        if edit is None:
+            image = draw(request)
+        elif edit.direct:
+            image = edit.image
+        elif edit.tiled:
+            image = edit.render_tiles(request, draw, cancelled)
+        else:
+            image = edit.finish(draw(request))
+        if cancelled():
+            raise sd_cpp.Cancelled()
+        if modules.config.default_black_out_nsfw or job.black_out_nsfw:
+            image = default_censor([image])[0]
+        return image
+
+    def expand_cpp_prompts(job, tasks):
+        from pathlib import Path
+
+        root = Path(modules.config.path_fooocus_expansion)
+        if not ((root / 'positive.txt').is_file() and (root / 'config.json').is_file()
+                and any((root / name).is_file() for name in ('pytorch_model.bin', 'model.safetensors'))):
+            job.warn('Fooocus V2 skipped. The local prompt expansion files are missing.')
+            job.cpp_expansion = False
+            return
+        from extras.expansion import FooocusExpansion
+        model = pipeline.final_expansion or FooocusExpansion()
+        for task in tasks:
+            if job.last_stop == 'stop':
+                break
+            if task['task_prompt']:
+                task['expansion'] = model(task['task_prompt'], task['task_seed'])
+                task['positive'].append(task['expansion'])
+
+    def enhance_cpp(job, cli, request, source, image, stages, start, span):
+        from dataclasses import replace
+        from modules import sd_cpp_enhance
+
+        def show_mask(mask):
+            yield_result(job, HWC3(mask), int(start), job.black_out_nsfw, False, job.disable_intermediate_results)
+
+        def run(edit, prompts, index, number, count, separate):
+            positive = prompts[0] if prompts[0].strip() else job.prompt
+            negative = prompts[1] if prompts[1].strip() else job.negative_prompt
+            tasks, loras, _ = prepare_prompt_tasks(job, positive, negative, 1, True, bool(job.style_selections),
+                                                   source_task=source)
+            task = tasks[0]
+            if job.cpp_expansion and not edit.direct:
+                if positive == job.prompt and source.get('expansion'):
+                    task['expansion'] = source['expansion']
+                    task['positive'].append(task['expansion'])
+                else:
+                    expand_cpp_prompts(job, tasks)
+                    pipeline.release_models()
+            if '<lora:' in positive:
+                sd_cpp.check_inline_loras(positive, modules.config.lora_filenames, loras)
+            steps = job.performance_selection.steps_uov() if edit.upscale else job.original_steps
+            if job.overwrite_step > 0:
+                steps = job.overwrite_step
+            if edit.direct:
+                steps, loras = 0, []
+            else:
+                task['strength'] = edit.strength
+            current = replace(request, prompt='\n'.join(task['positive']), negative='\n'.join(task['negative']),
+                              steps=steps, loras=sd_cpp.resolve_loras(loras, modules.config.paths_loras))
+            offset = start + (index + number / count) * span
+            label = f'Enhance {index + 1}/{len(stages)}, pass {number + 1}/{count}'
+            result = render_cpp_pass(job, cli, edit.request(current), edit, offset, span / count, label)
+            if number + 1 == count:
+                task.update(sampling_steps=steps, renderer=sd_cpp.SD_CPP, image_operation='Enhance ' + edit.mode)
+                if edit.area:
+                    task.update(enhance_separate_objects=separate, enhance_object_count=count)
+                persist = not job.save_final_enhanced_image_only or index + 1 == len(stages)
+                h, w = result.shape[:2]
+                paths = save_and_log(job, h, [result], task, bool(task.get('expansion')), w, loras,
+                                     persist_image=persist)
+                yield_result(job, paths, int(offset + span / count), job.black_out_nsfw, False,
+                             job.disable_intermediate_results)
+            return result
+
+        sd_cpp_enhance.process(job, stages, image, modules.config.path_upscale_models, run, show_mask,
+                               pipeline.release_models,
+                               modules.config if getattr(args_manager.args, 'sd_cpp_inpaint', None) else None)
+
+    def sd_cpp_handler(async_task):
+        async_task.fal_api_key = async_task.replicate_api_key = ''
+        cli = sd_cpp.executable(args_manager.args.sd_cpp)
+        compare = async_task.renderer == sd_cpp.COMPARE
+        if compare and (async_task.input_image_checkbox or async_task.enhance_checkbox
+                        or async_task.vae_name != flags.default_vae):
+            raise sd_cpp.BackendError('Comparison requires text to image with the built-in VAE.')
+        if (async_task.base_model_name == external_api.API_BASE_MODEL
+                or parse_composition(async_task.composition)['enabled']
+                or async_task.refiner_model_name != 'None'):
+            raise sd_cpp.BackendError(
+                'Use a local SDXL model. Disable boxes and the refiner.')
+        if (async_task.performance_selection in (Performance.LIGHTNING, Performance.EXTREME_SPEED) and not compare):
+            mode = async_task.performance_selection
+            async_task.performance_loras = [(mode.lora_filename(), 1.)]
+            async_task.cfg_scale = 1.
+            async_task.sampler_name, async_task.scheduler_name = (
+                ('euler', 'sgm_uniform') if mode == Performance.LIGHTNING else ('lcm', 'lcm'))
+        elif Performance.has_restricted_features(async_task.performance_selection):
+            raise sd_cpp.BackendError('Use Speed, Quality or Quality 10 for comparison. Hyper-SD requires DPM++ SDE.')
+        if (async_task.guidance_mode != GUIDANCE_STANDARD or async_task.freeu_enabled
+                or async_task.deep_cache_profile != 'off' or async_task.tomesd_profile != 'off'):
+            raise sd_cpp.BackendError(
+                'Select Standard guidance. Disable FreeU, DeepCache and ToMeSD.')
+        if async_task.translate_prompts:
+            raise sd_cpp.BackendError('Disable online translation for the local sd-cli test.')
+        async_task.cpp_expansion = fooocus_expansion in async_task.style_selections and not compare
+        if fooocus_expansion in async_task.style_selections:
+            async_task.style_selections.remove(fooocus_expansion)
+            if compare:
+                async_task.warn('Fooocus V2 prompt expansion is skipped during comparison.')
+        if compare:
+            async_task.image_number = 1
+        vae = None
+        if async_task.vae_name != flags.default_vae:
+            vae = sd_cpp.resolve_vae(async_task.vae_name, modules.config.path_vae)
+        stages = []
+        upload = async_task.input_image_checkbox and async_task.current_tab == 'enhance'
+        if async_task.enhance_checkbox:
+            from modules import sd_cpp_enhance
+            stages = sd_cpp_enhance.stages(async_task, modules.config, args_manager.args.sam3_url)
+        edit = None
+        if upload:
+            if not stages or async_task.enhance_input_image is None:
+                raise sd_cpp.BackendError('Upload an image and enable Enhance.')
+            async_task.image_number = 1
+        elif async_task.input_image_checkbox:
+            progressbar(async_task, 0, 'Preparing input image ...')
+            edit = prepare_cpp_edit(async_task)
+            if edit.direct:
+                async_task.image_number = 1
+            elif edit.upscale:
+                async_task.steps = async_task.performance_selection.steps_uov()
+        image_only = (edit is not None and edit.mask is not None and edit.fooocus is None
+                      and not async_task.prompt.strip())
+        prepared = prepare_prompt_tasks(
+            async_task, async_task.prompt, async_task.negative_prompt, async_task.image_number,
+            async_task.disable_seed_increment, bool(async_task.style_selections) and not image_only)
+        tasks, loras, _ = prepared
+        if image_only:
+            for task in tasks:
+                task['styles'] = []
+        if async_task.cpp_expansion and not upload and (edit is None or not edit.direct):
+            expand_cpp_prompts(async_task, tasks)
+        if '<lora:' in async_task.prompt:
+            sd_cpp.check_inline_loras(async_task.prompt, modules.config.lora_filenames, loras)
+        adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
+        model = sd_cpp.sdxl_checkpoint(async_task.base_model_name, modules.config.paths_checkpoints)
+        width, height = map(int, async_task.aspect_ratios_selection.replace('×', ' ').split()[:2])
+        steps, switch, width, height = apply_overrides(async_task, async_task.steps, height, width)
+        requests = [sd_cpp.RenderRequest(
+            model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
+            steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
+            loras=adapters, vae=vae)
+            for t in tasks]
+        if edit is not None and not edit.direct:
+            requests = [edit.request(request) for request in requests]
+        if not upload and (edit is None or not edit.direct):
+            for request in requests:
+                request.arguments()  # Validate the batch before releasing the active model.
+        # One queue entry, with random styles, arrays and wildcards resolved once.
+        if compare and not run_comparison_reference(async_task, model, prepared, adapters):
+            return
+
+        apply_patch_settings(async_task)
+        inpaint_worker.current_task = None
+        pipeline.release_models()
+        if compare:
+            performance_metrics.begin_generation(async_task)
+            cpp_started = time.perf_counter()
+        performance_metrics.record_prompts(tasks)
+        if upload:
+            height, width = async_task.enhance_input_image.shape[:2]
+            steps = 0
+        if stages:
+            performance_metrics.update_workload(enhance_stages=len(stages))
+        if edit is not None:
+            height, width = edit.original.shape[:2] if edit.area else edit.output_shape
+            performance_metrics.update_workload(image_operation=edit.mode, strength=None if edit.direct else edit.strength,
+                                                tile_count=edit.tile_count)
+            if edit.direct:
+                steps, loras = 0, []
+                async_task.warn('Direct upscale uses only the local Fooocus upscaler, without diffusion or LoRAs.')
+        performance_metrics.update_workload(resolution=f'{width}x{height}', steps=steps, switch=switch,
+                                            loras=[[str(name), float(weight)] for name, weight in loras])
         manager = ldm_patched.modules.model_management
-        with manager.interrupt_processing_mutex:
-            if async_task.last_stop == 'stop':
-                return
-            manager.interrupt_current_processing(False)
-            async_task.processing = True
+        for index, (task, request) in enumerate(zip(tasks, requests)):
+            started = time.perf_counter()
+            span = 100 / len(tasks) / (len(stages) + int(not upload))
+            start = 100 * index / len(tasks)
+            try:
+                if stages:
+                    async_task.enhance_image_index = index
+                if upload:
+                    image = HWC3(async_task.enhance_input_image)
+                    yield_result(async_task, image, 0, async_task.black_out_nsfw, True,
+                                 async_task.disable_intermediate_results)
+                else:
+                    image = render_cpp_pass(async_task, cli, request, edit, start, span,
+                                            f'image {index + 1}/{len(tasks)}')
+                    task.update(sampling_steps=steps, renderer=sd_cpp.SD_CPP)
+                    if edit is not None:
+                        task['image_operation'] = edit.mode
+                        if not edit.direct:
+                            task['strength'] = edit.strength
+                    log_options = {'persist_image': False} if stages and async_task.save_final_enhanced_image_only else {}
+                    paths = save_and_log(async_task, height, [image], task, bool(task.get('expansion')),
+                                         width, loras, **log_options)
+                    if compare:
+                        async_task.comparison_times.append((sd_cpp.SD_CPP, time.perf_counter() - cpp_started))
+                    start += span
+                    yield_result(async_task, paths, int(start), async_task.black_out_nsfw, False,
+                                 async_task.disable_intermediate_results)
+                if stages:
+                    # Emit each source followed by its own tabs. No gallery reordering needed.
+                    enhance_cpp(async_task, cli, request, task, image, stages, start, span)
+                    persist_last_enhancement(async_task, index)
+            except sd_cpp.Cancelled:
+                with manager.interrupt_processing_mutex:
+                    async_task.interrupted = True
+                    if async_task.last_stop != 'skip':
+                        return
+                    async_task.last_stop = False
+                    manager.interrupt_current_processing(False)
+                continue
+            finally:
+                performance_metrics.record_stage('sd_cpp', time.perf_counter() - started)
+
+    def handler(async_task: AsyncTask, prepared_prompts=None):
+        preparation_start_time = time.perf_counter()
 
         async_task.outpaint_selections = [o.lower() for o in async_task.outpaint_selections]
         base_model_additional_loras = []
@@ -1709,7 +2068,7 @@ def worker(queue):
                     async_task.disable_seed_increment, use_expansion, use_style,
                     use_synthetic_refiner, current_progress, advance_progress=True,
                     base_model_name=api_local_model_name,
-                    refiner_model_name='None' if api_mode else None)
+                    refiner_model_name='None' if api_mode else None, prepared_prompts=prepared_prompts)
             except Exception as exc:
                 if api_mode:
                     traceback.print_exc()
@@ -2140,19 +2499,38 @@ def worker(queue):
         stop_processing(async_task, processing_start_time)
         return
 
+    @torch.no_grad()
+    @torch.inference_mode()
+    def run_generation(job):
+        backend = {sd_cpp.NATIVE: handler, sd_cpp.SD_CPP: sd_cpp_handler,
+                   sd_cpp.COMPARE: sd_cpp_handler}.get(job.renderer)
+        if backend is None:
+            raise sd_cpp.BackendError('Unknown generation backend.')
+        manager = ldm_patched.modules.model_management
+        with manager.interrupt_processing_mutex:
+            if job.last_stop == 'stop':
+                return
+            manager.interrupt_current_processing(False)
+            job.processing = True
+        backend(job)
+
     while True:
         task = queue.take()
         status = 'complete'
-        performance_metrics.begin_generation(task)
+        if task.renderer != sd_cpp.COMPARE:
+            performance_metrics.begin_generation(task)
         try:
             try:
-                handler(task)
+                run_generation(task)
             finally:
                 persist_last_enhancement(task)
             if task.generate_image_grid:
                 build_image_wall(task)
         except EarlyReturnException:
             pass  # An inpaint debug preview can also finish an Enhance job.
+        except sd_cpp.BackendError as exc:
+            status = 'error'
+            task.yields.append(['error', str(exc)])
         except CompositionError as exc:
             status = 'error'
             print(f'[Composition] {exc}')
@@ -2177,7 +2555,7 @@ def worker(queue):
             performance_metrics.finish_generation(status)
             if pid in modules.patch.patch_settings:
                 del modules.patch.patch_settings[pid]
-        if status == 'complete' and pipeline.final_clip is not None:
+        if status == 'complete' and task.renderer == sd_cpp.NATIVE and pipeline.final_clip is not None:
             try:
                 pipeline.prepare_text_encoder(async_call=True)
             except Exception:

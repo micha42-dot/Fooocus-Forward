@@ -484,6 +484,7 @@ class A1111MetadataParser(MetadataParser):
         'resolution': 'Size',
         'sharpness': 'Sharpness',
         'guidance_mode': 'Guidance',
+        'renderer': 'Generation backend',
         'pag_scale': 'PAG Scale',
         'deep_cache_profile': 'DeepCache',
         'tomesd_profile': 'ToMeSD',
@@ -608,8 +609,6 @@ class A1111MetadataParser(MetadataParser):
             self.fooocus_to_a1111['seed']: data['seed'],
             self.fooocus_to_a1111['resolution']: f'{width}x{height}',
             self.fooocus_to_a1111['guidance_scale']: data['guidance_scale'],
-            self.fooocus_to_a1111['sharpness']: data['sharpness'],
-            self.fooocus_to_a1111['adm_guidance']: data['adm_guidance'],
             self.fooocus_to_a1111['base_model']: self.base_model_name,
             self.fooocus_to_a1111['base_model_hash']: self.base_model_hash,
 
@@ -627,7 +626,7 @@ class A1111MetadataParser(MetadataParser):
                 self.fooocus_to_a1111['refiner_model_hash']: self.refiner_model_hash
             }
 
-        for key in ['guidance_mode', 'pag_scale', 'deep_cache_profile', 'tomesd_profile',
+        for key in ['sharpness', 'adm_guidance', 'renderer', 'guidance_mode', 'pag_scale', 'deep_cache_profile', 'tomesd_profile',
                     'tiled_detail_upscale', 'adaptive_cfg', 'clip_skip', 'overwrite_switch',
                     'refiner_switch', 'refiner_swap_method', 'freeu', 'composition', 'composition_method']:
             if key in data:

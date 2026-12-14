@@ -59,6 +59,25 @@ class TestMetadataImport(unittest.TestCase):
         image = np.zeros((8, 8, 3), dtype=np.uint8)
         return private_logger.log(image, metadata, parser, fmt)
 
+    def test_local_renderer_metadata_without_fooocus_only_settings(self):
+        for scheme in flags.MetadataScheme:
+            with self.subTest(scheme=scheme):
+                parser = meta_parser.get_metadata_parser(scheme)
+                parser.set_data('tree', ['tree'], 'fog', ['fog'], 30, self.names[1], 'None', [], flags.default_vae)
+                fields = dict(prompt='tree', negative_prompt='fog', styles='[]', resolution='(1024, 1024)',
+                              sampler='euler', scheduler='karras', seed='42', guidance_scale=5,
+                              performance='Speed', vae=flags.default_vae, version='test',
+                              base_model=self.names[1], renderer='stable-diffusion.cpp')
+                path = private_logger.log(np.zeros((8, 8, 3), dtype=np.uint8),
+                                          [(k, k, v) for k, v in fields.items()], parser, 'png')
+                with Image.open(path) as image:
+                    raw, detected = meta_parser.read_info_from_image(image)
+                self.assertEqual(detected, scheme)
+                data = meta_parser.get_metadata_parser(detected).to_json(raw)
+                self.assertEqual(data['renderer'], fields['renderer'])
+                self.assertNotIn('sharpness', data)
+                self.assertNotIn('adm_guidance', data)
+
     def test_round_trip_unicode_hashes_and_refiner_in_all_formats(self):
         for scheme in flags.MetadataScheme:
             for fmt in flags.OutputFormat.list():

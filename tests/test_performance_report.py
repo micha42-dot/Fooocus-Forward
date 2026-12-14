@@ -13,6 +13,42 @@ from tools.performance_report import compare, compare_images, summarize, workloa
 
 
 class TestPerformanceReport(unittest.TestCase):
+    def test_comparison_only_matches_complete_pairs_with_identical_workloads(self):
+        def run(pair, label, seconds, status='complete', seed=42):
+            return dict(comparison_id=pair, label=label, workload={'seed': seed}, status=status,
+                        total_seconds=seconds, images=[dict(path=f'{pair}.{label}')], peak_rss_mb=125)
+
+        records = [run('a', 'native', 10), run('a', 'cpp', 5),
+                   run('b', 'native', 20), run('b', 'cpp', 10),
+                   run('c', 'native', 200), run('c', 'cpp', 1, 'cancelled'),
+                   run('d', 'native', 100), run('e', 'cpp', 1),
+                   run('f', 'native', 100), run('f', 'cpp', 1, seed=43)]
+        with patch('tools.performance_report.compare_images', return_value=None) as images:
+            baseline, candidate, speedup, _ = compare(records, 'native', 'cpp')
+        self.assertEqual((baseline['runs'], candidate['runs'], speedup), (2, 2, 2))
+        self.assertEqual(baseline['median_peak_rss_mb'], 125)
+        self.assertEqual([c.args for c in images.call_args_list], [('a.native', 'a.cpp'), ('b.native', 'b.cpp')])
+
+    def test_comparison_memory_samples_child_and_stops(self):
+        child = SimpleNamespace(pid=123, poll=lambda: None)
+        import threading
+        sampled = threading.Event()
+
+        def memory(pid=None):
+            if pid == 123:
+                sampled.set()
+            return SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=(2 if pid else 1) * 1024**2))
+
+        with patch('psutil.Process', side_effect=memory):
+            monitor = performance_metrics.ComparisonMemory()
+            try:
+                monitor.child = child
+                self.assertTrue(sampled.wait(3))
+            finally:
+                peak = monitor.finish()
+            self.assertFalse(monitor.thread.is_alive())
+            self.assertEqual(peak, 3)
+
     def test_stripes_match_full_precision_metrics_with_partial_last_block(self):
         rng = np.random.default_rng(42)
         a = rng.integers(0, 256, (1067, 509, 3), dtype=np.uint8)

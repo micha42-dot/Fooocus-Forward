@@ -31,6 +31,10 @@ args_parser.parser.add_argument("--disable-preset-download", action='store_true'
 args_parser.parser.add_argument("--disable-model-download", action='store_true',
                                 help="Disables all automatic model downloads at startup and on preset changes",
                                 default=False)
+args_parser.parser.add_argument("--sd-cpp-inpaint", metavar="FOOOCUS_CLI",
+                                help="Use a local Fooocus-enabled SDXL CLI for masked image jobs.")
+args_parser.parser.add_argument("--sd-cpp", metavar="SD_CLI",
+                                help="Enable the experimental SDXL text-to-image renderer using this local sd-cli executable.")
 
 args_parser.parser.add_argument("--disable-enhance-output-sorting", action='store_true',
                                 help="Disables enhance output sorting for final image gallery.")

@@ -28,10 +28,12 @@ def summarize(records):
     completed = [record for record in records if record.get('status') == 'complete']
     times = [record['total_seconds'] for record in completed]
     peaks = [record['peak_vram_mb'] for record in completed if 'peak_vram_mb' in record]
+    ram = [record['peak_rss_mb'] for record in completed if 'peak_rss_mb' in record]
     return {
         'runs': len(completed),
         'median_seconds': statistics.median(times) if times else None,
         'median_peak_vram_mb': statistics.median(peaks) if peaks else None,
+        'median_peak_rss_mb': statistics.median(ram) if ram else None,
     }
 
 
@@ -68,6 +70,17 @@ def compare_images(reference_path, candidate_path):
 def compare(records, baseline_label, candidate_label):
     baseline = [record for record in records if record.get('label') == baseline_label]
     candidate = [record for record in records if record.get('label') == candidate_label]
+
+    def pairs(runs):
+        return {run['comparison_id']: run for run in runs
+                if run.get('comparison_id') and run.get('status') == 'complete' and run.get('workload')}
+
+    # A stopped second pass must not be matched with another run of the same seed.
+    before_pairs, after_pairs = pairs(baseline), pairs(candidate)
+    matched = {key for key in before_pairs.keys() & after_pairs.keys()
+               if workload_key(before_pairs[key]) == workload_key(after_pairs[key])}
+    baseline = [r for r in baseline if not r.get('comparison_id') or r['comparison_id'] in matched]
+    candidate = [r for r in candidate if not r.get('comparison_id') or r['comparison_id'] in matched]
     baseline_summary = summarize(baseline)
     candidate_summary = summarize(candidate)
 
@@ -92,7 +105,8 @@ def compare(records, baseline_label, candidate_label):
     for record in candidate:
         if record.get('status') != 'complete' or not record.get('workload'):
             continue
-        references = baseline_groups.get(workload_key(record))
+        references = ([before_pairs[record['comparison_id']]] if record.get('comparison_id')
+                      else baseline_groups.get(workload_key(record)))
         if references:
             for reference_image, candidate_image in zip(references[-1].get('images', []), record.get('images', [])):
                 score = compare_images(reference_image['path'], candidate_image['path'])

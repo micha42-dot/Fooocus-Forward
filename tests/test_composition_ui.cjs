@@ -61,11 +61,12 @@ const {chromium} = require('playwright');
         assert.equal((await data()).boxes[0].prompt, 'a woman in a red jacket');
         assert.equal((await data()).enabled, true);
         const submitted = await page.evaluate(() => window.fooocusComposition.submit(
-            ['session state', 'main prompt', '{"enabled":false}', 'old output task'], 3));
-        assert.equal(submitted.length, 3);
+            ['session state', 'main prompt', 'stable-diffusion.cpp', '{"enabled":false}', 'old output task'], 4));
+        assert.equal(submitted.length, 4);
         assert.equal(submitted[0], 'session state');
         assert.equal(submitted[1], 'main prompt');
-        assert.equal(JSON.parse(submitted[2]).boxes[0].prompt, 'a woman in a red jacket');
+        assert.equal(submitted[2], 'stable-diffusion.cpp');
+        assert.equal(JSON.parse(submitted[3]).boxes[0].prompt, 'a woman in a red jacket');
         await add.click();
         await prompt.fill('a black dog, sitting');
         const beforeTyping = (await data()).boxes[1];

@@ -201,7 +201,8 @@ class TestSDCpp(unittest.TestCase):
             renderer=sd_cpp.NATIVE, last_stop=False, base_model_name=self.path.name,
             input_image_checkbox=False, enhance_checkbox=False, composition=None, uov_method='Disabled',
             mixing_image_prompt_and_inpaint=False, mixing_image_prompt_and_vary_upscale=False,
-            current_tab='ip', cn_tasks={}, overwrite_vary_strength=-1, overwrite_upscale_strength=-1,
+            current_tab='ip', cn_tasks={}, skipping_cn_preprocessor=False, debugging_cn_preprocessor=False,
+            overwrite_vary_strength=-1, overwrite_upscale_strength=-1,
             disable_preview=False, enhance_ctrls=[], enhance_uov_method=flags.disabled, original_steps=30,
             save_final_enhanced_image_only=False, debugging_enhance_masks_checkbox=False,
             enhance_uov_prompt_type=flags.enhancement_uov_prompt_type_original,
@@ -236,6 +237,108 @@ class TestSDCpp(unittest.TestCase):
                    ldm_patched=SimpleNamespace(modules=SimpleNamespace(model_management=manager)))
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), env)
         return env, job, tasks
+
+    def test_cpp_image_prompt_and_face_use_local_adapters_with_independent_stops(self):
+        from modules import sd_cpp_ip
+        from PIL import Image
+        from safetensors.torch import load_file
+
+        config = SimpleNamespace(path_controlnet=self.root, path_clip_vision=self.root)
+        (self.root / 'clip_vision_vit_h.safetensors').touch()
+        adapter = self.root / 'ip-adapter-plus_sdxl_vit-h.bin'
+        torch.save({'image_proj': {'latents': torch.ones(1, 16, 64)},
+                    'ip_adapter': {'1.to_k_ip.weight': torch.eye(64)}}, adapter)
+        face = self.root / 'ip-adapter-plus-face_sdxl_vit-h.safetensors'
+        face.touch()
+        save_file({'data': np.ones((1, 16, 2048), np.float16)}, self.root / 'fooocus_ip_negative.safetensors')
+        source = np.full((32, 48, 3), 91, np.uint8)
+        job = SimpleNamespace(skipping_cn_preprocessor=True, cn_tasks={
+            flags.cn_ip: [(source, .5, .6), (source, 1, .2)],
+            flags.cn_ip_face: [(source, .9, .75)]})
+        refs = sd_cpp_ip.prepare(job, config)
+        prompt = 'München "quoted"\n} # text'
+        request = replace(self.request, image_prompts=refs, prompt=prompt,
+                          loras=((self.adapter('test.safetensors'), -.5),), vae=self.root / 'vae.safetensors')
+        work = []
+
+        def verify(command, directory, *_):
+            work.append(directory)
+            self.assertEqual(command[1:5], ['-M', 'dgl', '--script', 'ip.dgl'])
+            self.assertNotIn(prompt, ' '.join(command))
+            code = (directory / 'ip.dgl').read_text(encoding='utf-8')
+            self.assertEqual(code.count('ip_adapter::load('), 2)
+            self.assertEqual(code.count('ip_adapter::apply('), 6)
+            self.assertIn('strength = 0.75, end_sigma = t_to_sigma(schedule, t = 0.100000)', code)
+            self.assertIn('strength = 0.6, end_sigma = t_to_sigma(schedule, t = 0.500000)', code)
+            self.assertIn('weights = [-0.5]', code)
+            self.assertIn('vae.safetensors', code)
+            self.assertIn('observer = preview()', code)
+            self.assertNotIn(prompt, code)
+            self.assertIn(face.resolve().as_posix(), code)
+            self.assertEqual(np.load(directory / 'negative.npy').shape, (16, 2048))
+            flat = load_file(str(directory / 'adapter-0.safetensors'))
+            self.assertEqual(set(flat), {'image_proj.latents', 'ip_adapter.1.to_k_ip.weight'})
+            self.assertFalse((directory / 'adapter-1.safetensors').exists())
+            for i in range(3):
+                with Image.open(directory / f'ref-{i}.png') as ref:
+                    self.assertEqual(ref.size, (224, 224))
+            Image.new('RGB', (64, 80)).save(directory / 'image.png')
+
+        with patch.object(sd_cpp, '_run', side_effect=verify):
+            sd_cpp.render(sys.executable, request, lambda: False, Mock(), preview=Mock())
+        self.assertFalse(work[0].exists())
+        self.assertTrue(adapter.exists())
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'Mixing'):
+            replace(request, init_image=np.zeros((80, 64, 3), np.uint8)).arguments()
+
+    def test_cpp_image_prompt_checks_local_files_and_uses_native_crop(self):
+        from modules import sd_cpp_ip
+
+        config = SimpleNamespace(path_controlnet=self.root, path_clip_vision=self.root)
+        image = np.zeros((128, 128, 3), np.uint8)
+        job = SimpleNamespace(skipping_cn_preprocessor=False, cn_tasks={flags.cn_ip_face: [(image, .9, .75)]})
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'plus-face'):
+            sd_cpp_ip.prepare(job, config)
+        for name in ('ip-adapter-plus-face_sdxl_vit-h.bin', 'clip_vision_vit_h.safetensors'):
+            (self.root / name).touch()
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'detection_Resnet50'):
+            sd_cpp_ip.prepare(job, config)
+        for name in ('detection_Resnet50_Final.pth', 'parsing_parsenet.pth'):
+            (self.root / name).touch()
+        with patch('extras.face_crop.crop_image', return_value=image) as crop:
+            refs = sd_cpp_ip.prepare(job, config)
+        crop.assert_called_once()
+        self.assertIsNone(refs.negative)
+        with self.assertRaises(sd_cpp.BackendError):
+            refs.write(self.root, self.request, lambda: False, False)
+        with self.assertRaises(sd_cpp.Cancelled):
+            refs.write(self.root, self.request, lambda: True, False)
+        for kind, stop, weight in [(flags.cn_canny, .5, 1), (flags.cn_cpds, .5, 1),
+                                   (flags.cn_ip, 0, 1), (flags.cn_ip, 1, float('nan'))]:
+            job.cn_tasks = {kind: [(image, stop, weight)]}
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp_ip.prepare(job, config)
+
+    def test_cpp_image_prompt_worker_accepts_empty_prompt_and_resets_references_for_enhance(self):
+        env, job, tasks = self.worker_fixture()
+        del tasks[1:]
+        env['modules'].config.path_clip_vision = env['modules'].config.path_controlnet = self.root
+        for name in ('clip_vision_vit_h.safetensors', 'ip-adapter-plus_sdxl_vit-h.safetensors'):
+            (self.root / name).touch()
+        job.renderer, job.input_image_checkbox, job.enhance_checkbox = sd_cpp.SD_CPP, True, True
+        job.enhance_uov_method = flags.subtle_variation
+        job.black_out_nsfw = False
+        job.prompt, tasks[0]['positive'] = '', ['']
+        pixels = np.full((80, 64, 3), 101, np.uint8)
+        job.cn_tasks = {flags.cn_ip: [(pixels, .5, .6)]}
+        with patch.object(sd_cpp, 'render', side_effect=[pixels, pixels]) as render:
+            env['run_generation'](job)
+        first, second = render.call_args_list
+        req = first.args[1]
+        self.assertIn('ip.dgl', req.arguments())
+        self.assertEqual(req.prompt, '')
+        self.assertIsNone(second.args[1].image_prompts)
+        self.assertEqual(env['save_and_log'].call_count, 2)
 
     def test_img2img_preserves_full_step_count_for_each_fooocus_strength(self):
         image = np.zeros((80, 64, 3), np.uint8)

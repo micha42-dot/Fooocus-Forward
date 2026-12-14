@@ -91,6 +91,12 @@ limited to text-to-image with the built-in VAE. Use Standard guidance, no
 refiner and a full SDXL base checkpoint. An optional standalone SDXL VAE
 in the configured VAE folder must be a local `.safetensors` file.
 
+- **Image Prompt** accepts one or several ImagePrompt and FaceSwap images
+  with individual Stop At and Weight values. It runs the pinned sd-cli in
+  [DGL mode](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/docs/models/ip_adapter.md).
+  It accepts an empty text prompt. Use the existing local files below.
+  PyraCanny, CPDS and mixing references with Inpaint or Vary/Upscale still
+  need native Fooocus. A subsequent Enhance pass uses the generated image.
 - **Inpaint and Outpaint** use the existing input tabs. White selects the area to
   change. Mask upload, expansion, erosion, inversion and additional prompts
   share the native input parser. The portable starter enables the companion
@@ -131,6 +137,31 @@ in the configured VAE folder must be a local `.safetensors` file.
   Sampling previews use the CLI projection every second step. Comparison, the
   preview opt-out and the NSFW filter disable these previews.
 
+### Image Prompt files
+
+| Folder | File | Purpose |
+|---|---|---|
+| clip_vision | `clip_vision_vit_h.safetensors` or `clip_vision_h.safetensors` | CLIP Vision ViT-H for both modes |
+| controlnet | `ip-adapter-plus_sdxl_vit-h.bin` | ImagePrompt |
+| controlnet | `ip-adapter-plus-face_sdxl_vit-h.bin` | FaceSwap |
+| controlnet | `detection_Resnet50_Final.pth` and `parsing_parsenet.pth` | Fooocus face alignment unless Skip Preprocessors is enabled |
+| controlnet | `fooocus_ip_negative.safetensors` | Optional negative tokens. Without this file CPP encodes an empty vision input. |
+
+Flat Plus adapters with the same stems and the `.safetensors` extension take
+priority. The launcher prints the selected folders. For a nested Fooocus
+`.bin`, each render creates one temporary flat copy per distinct adapter.
+Allow free disk space for those copies. The private directory also holds
+the resized reference PNGs and a DGL program. It is removed after rendering.
+Nothing is downloaded. The vision input is 224 × 224. CPP uses its own
+IP-Adapter attention weighting, so a native weight may need adjustment.
+The DGL sampler uses the selected scheduler and a normalized training time
+of `1 - Stop At` to determine the last active noise level.
+
+Run `python tools/sd_cpp/check_ip_adapter.py path/to/sd-cli.exe` to validate
+the single and combined reference programs and run a miniature adapter
+projection. The test creates temporary random weights and needs no SDXL
+checkpoint. It does not evaluate face likeness or image quality.
+
 ## Image editing audit against Fooocus 5ba643c
 
 The comparison uses the pre-migration archive, principally
@@ -148,7 +179,7 @@ The comparison uses the pre-migration archive, principally
 | Fast / regular Upscale | Local ESRGAN, direct when fast or above 2800 shape ceil, otherwise tiled VAE with 0.382 strength | Same thresholds and direct behavior. Regular refinement allows the warned resize fallback above. |
 | Tiled Detail | 0.28 strength, position seeds, overlap, frequency anchoring and blending | Shared tile functions. Each tile has its own CLI process, without native adaptive batch retries. |
 | Enhance | Tab order, mask processing, optional separate objects, UOV before/after, prompts and final-only saving | Local SAM/SAM 3 use the companion for each mask. Standalone Enhance keeps the patch through the last step. Other detectors including clothing segmentation remain native. |
-| Image Prompt / FaceSwap | CLIP Vision and IP-Adapter attention hooks, face crop for FaceSwap | Native only. |
+| Image Prompt / FaceSwap | CLIP Vision and IP-Adapter attention hooks, face crop for FaceSwap | SDXL Plus via DGL, original face crop, separate weights and stop times. Attention scaling differs. |
 | PyraCanny / CPDS | Preprocessed edge or structure images, ControlNet weights and stop percentages | Native only. No silent substitution. |
 
 For image-to-image generation, Fooocus takes the last N steps from a schedule of
@@ -203,7 +234,7 @@ and full-size image quality.
 ## Current boundaries
 
 Fooocus resolves styles, arrays,
-wildcards and per-image seeds. Each CLI run uses temporary UTF-8 prompt files
+wildcards and per-image seeds. Each CLI run uses temporary UTF-8 prompt files or a DGL script
 and a private PNG output. Only decoded RGB pixels enter the normal filtering,
 history and output flow. The renderer is recorded in history and exported
 metadata. The CLI has its own sampler implementations. Fooocus-specific
@@ -221,7 +252,7 @@ Importing image metadata never selects an executable.
 - Keep other model families on hold while SDXL features are being ported.
   Check real inpaint edges, outpaint seams, LoRAs, VAE color and Enhance results
   on CPU and Vulkan with installed weights.
-- Use native Fooocus for Image Prompt, FaceSwap, PyraCanny, CPDS, regional
+- Use native Fooocus for mixed Image Prompt edits, PyraCanny, CPDS, regional
   boxes, refiner switches, non-SAM Enhance detectors, Hyper-SD, FreeU, DeepCache,
   ToMeSD and alternative guidance. The current CLI interface does not expose
   all the required conditioning, scheduling and model hooks.

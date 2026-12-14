@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from modules.sd_cpp_inpaint import Inpaint
+    from modules.sd_cpp_ip import ImagePrompts
 
 import numpy as np
 from PIL import Image
@@ -160,6 +161,7 @@ class RenderRequest:
     strength: float = 1.0
     vae_tiling: bool = False
     fooocus: 'Inpaint | None' = None
+    image_prompts: 'ImagePrompts | None' = field(default=None, repr=False, compare=False)
 
     @property
     def sampling_steps(self):
@@ -192,7 +194,7 @@ class RenderRequest:
         if not (1 <= self.steps <= 200 and 0 <= self.seed < 2**63 and math.isfinite(self.cfg)
                 and 1 <= self.clip_skip <= 12):
             raise BackendError('Invalid steps, seed, guidance scale or CLIP skip.')
-        if self.init_image is None and not self.prompt.strip():
+        if self.init_image is None and not self.image_prompts and not self.prompt.strip():
             raise BackendError('Enter a prompt for stable-diffusion.cpp.')
         extra = []
         if self.vae:
@@ -227,6 +229,10 @@ class RenderRequest:
             extra.extend(['--extra-sample-args', 'fooocus=' + self.fooocus.mode])
         if any(re.search(r'<\s*lora\s*:', p, re.I) for p in (self.prompt, self.negative)):
             raise BackendError('Select LoRAs in Models or use <lora:name:weight> on the first positive prompt line.')
+        if self.image_prompts:
+            if self.init_image is not None:
+                raise BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
+            return ['-M', 'dgl', '--script', 'ip.dgl']
         if self.loras:
             self.cli_prompt()  # Validate the generated tags before a comparison starts.
         return [
@@ -294,7 +300,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
         if cancelled():
             raise Cancelled()
         lora_warning = None
-        if '--lora-model-dir' in command:
+        if '--lora-model-dir' in command or '--script' in command:
             # sd-cli may warn and still return success when a file disappears.
             reader.seek(0)
             for line in reader:
@@ -314,6 +320,9 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
             for message in messages:
                 print(message)
         if process.returncode:
+            if '--script' in command:
+                raise BackendError(f'CPP Image Prompt failed (exit {process.returncode}). '
+                                   'Check SDXL Plus adapters, CLIP Vision, model and available memory.')
             raise BackendError(f'sd-cli exited with code {process.returncode}. Check the model, device and CLI version.')
         return lora_warning
 
@@ -322,14 +331,20 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
     """Run one image in a private directory. Only the decoded RGB pixels leave it."""
     command = [str(executable(cli)), *request.arguments()]
     if preview is not None:
-        command.extend(['--preview', 'proj', '--preview-path', 'preview.png', '--preview-interval', '2'])
+        command.extend(['--preview', 'on' if request.image_prompts else 'proj',
+                        '--preview-path', 'preview.png', '--preview-interval', '2'])
     if cancelled():
         raise Cancelled()
     try:
         with tempfile.TemporaryDirectory(prefix='fooocus-sdcpp-') as name:
             directory = Path(name)
-            (directory / 'prompt.txt').write_text(request.cli_prompt(), encoding='utf-8')
-            (directory / 'negative.txt').write_text(request.negative, encoding='utf-8')
+            if request.image_prompts:
+                request.image_prompts.write(directory, request, cancelled, preview is not None)
+                if cancelled():
+                    raise Cancelled()
+            else:
+                (directory / 'prompt.txt').write_text(request.cli_prompt(), encoding='utf-8')
+                (directory / 'negative.txt').write_text(request.negative, encoding='utf-8')
             if request.init_image is not None:
                 Image.fromarray(request.init_image).save(directory / 'init.png')
             if request.mask is not None:

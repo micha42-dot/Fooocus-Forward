@@ -97,8 +97,17 @@ for name in ('embeddings', 'vae_approx', 'vae', 'upscale_models', 'inpaint',
     folders.extend(root / subdir for root in roots if (root / subdir).is_dir())
     if name == 'inpaint':
         folders.sort(key=lambda p: not (p / 'fooocus_inpaint_head.pth').is_file())
+    elif name == 'clip_vision':
+        folders.sort(key=lambda p: not any((p / filename).is_file() for filename in
+                                           ('clip_vision_vit_h.safetensors', 'clip_vision_h.safetensors')))
+    elif name == 'controlnet':
+        adapters = ('ip-adapter-plus_sdxl_vit-h', 'ip-adapter-plus-face_sdxl_vit-h')
+        folders.sort(key=lambda p: -sum(any((p / (stem + ext)).is_file() for ext in ('.bin', '.safetensors'))
+                                        for stem in adapters))
     data['path_' + name] = str(next(iter(folders), empty))
 Path(os.environ['config_path']).write_text(json.dumps(data, indent=2), encoding='utf-8')
+print('CLIP Vision:', data['path_clip_vision'])
+print('IP-Adapter:', data['path_controlnet'])
 cli = test / mode / 'sd-cli.exe'
 if not cli.is_file():
     raise SystemExit(f'Datei fehlt: {cli}')

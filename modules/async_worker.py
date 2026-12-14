@@ -1709,6 +1709,7 @@ def worker(queue):
             else:
                 task['strength'] = edit.strength
             current = replace(request, prompt='\n'.join(task['positive']), negative='\n'.join(task['negative']),
+                              image_prompts=None,
                               steps=steps, loras=sd_cpp.resolve_loras(loras, modules.config.paths_loras))
             offset = start + (index + number / count) * span
             label = f'Enhance {index + 1}/{len(stages)}, pass {number + 1}/{count}'
@@ -1771,10 +1772,19 @@ def worker(queue):
             from modules import sd_cpp_enhance
             stages = sd_cpp_enhance.stages(async_task, modules.config, args_manager.args.sam3_url)
         edit = None
+        image_prompts = None
         if upload:
             if not stages or async_task.enhance_input_image is None:
                 raise sd_cpp.BackendError('Upload an image and enable Enhance.')
             async_task.image_number = 1
+        elif async_task.input_image_checkbox and async_task.current_tab == 'ip':
+            from modules import sd_cpp_ip
+            progressbar(async_task, 0, 'Preparing local Image Prompt ...')
+            image_prompts = sd_cpp_ip.prepare(async_task, modules.config)
+            if async_task.debugging_cn_preprocessor:
+                yield_result(async_task, [ref.image for ref in image_prompts.references], 100,
+                             async_task.black_out_nsfw, do_not_show_finished_images=True)
+                raise EarlyReturnException
         elif async_task.input_image_checkbox:
             progressbar(async_task, 0, 'Preparing input image ...')
             edit = prepare_cpp_edit(async_task)
@@ -1802,7 +1812,7 @@ def worker(queue):
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
-            loras=adapters, vae=vae)
+            loras=adapters, vae=vae, image_prompts=image_prompts)
             for t in tasks]
         if edit is not None and not edit.direct:
             requests = [edit.request(request) for request in requests]
@@ -1832,6 +1842,8 @@ def worker(queue):
             if edit.direct:
                 steps, loras = 0, []
                 async_task.warn('Direct upscale uses only the local Fooocus upscaler, without diffusion or LoRAs.')
+        elif image_prompts:
+            performance_metrics.update_workload(image_operation='Image Prompt')
         performance_metrics.update_workload(resolution=f'{width}x{height}', steps=steps, switch=switch,
                                             loras=[[str(name), float(weight)] for name, weight in loras])
         manager = ldm_patched.modules.model_management
@@ -1854,6 +1866,8 @@ def worker(queue):
                         task['image_operation'] = edit.mode
                         if not edit.direct:
                             task['strength'] = edit.strength
+                    elif image_prompts:
+                        task['image_operation'] = 'Image Prompt'
                     log_options = {'persist_image': False} if stages and async_task.save_final_enhanced_image_only else {}
                     paths = save_and_log(async_task, height, [image], task, bool(task.get('expansion')),
                                          width, loras, **log_options)

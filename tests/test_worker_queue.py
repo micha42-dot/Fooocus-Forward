@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from modules.worker_queue import WorkerQueue
+from modules import sd_cpp
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,30 @@ class Task:
 
 
 class TestWorkerQueue(unittest.TestCase):
+    def test_ui_keeps_images_across_text_updates_and_short_bursts(self):
+        task = Task()
+        task.renderer = sd_cpp.SD_CPP
+        task.yields = [['preview', (i, 'step', image)]
+                       for i, image in enumerate(['first', None, 'second', 'third', None])]
+        task.yields.append(['finish', ['final']])
+        generate = load_function(
+            'webui.py', 'generate_clicked', worker=SimpleNamespace(AsyncTask=Task, async_tasks=Mock()),
+            modules=SimpleNamespace(html=Mock()), gr=SimpleNamespace(update=lambda **kwargs: kwargs), sd_cpp=sd_cpp,
+            time=SimpleNamespace(sleep=Mock(), perf_counter=time.perf_counter),
+            args_manager=SimpleNamespace(args=SimpleNamespace(
+                disable_enhance_output_sorting=True, disable_image_log=False)))
+        updates = list(generate(task))
+        self.assertEqual([frame['value'] for _, frame, _, _ in updates if frame.get('value')],
+                         ['first', 'second', 'third'])
+        self.assertEqual(updates[-1][-1]['value'], ['final'])
+        task.renderer = sd_cpp.NATIVE
+        task.yields = [['preview', (i, 'step', image)]
+                       for i, image in enumerate(['first', 'second', 'third'])]
+        task.yields.append(['finish', ['final']])
+        updates = list(generate(task))
+        self.assertEqual([frame['value'] for _, frame, _, _ in updates if frame.get('value')], ['third'])
+        generate.__globals__['time'].sleep.assert_not_called()
+
     def test_ui_finishes_after_startup_failure_and_retries_only_on_new_request(self):
         attempts = []
 

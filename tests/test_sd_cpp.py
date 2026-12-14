@@ -1,6 +1,7 @@
 """Local renderer contract tests without a full model, GPU or installed sd-cli."""
 
 import ast
+import json
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -107,9 +108,12 @@ class TestSDCpp(unittest.TestCase):
             directory = kwargs['cwd']
             directories.append(directory)
             self.assertNotIn(self.request.prompt, command)
+            self.assertNotIn('--preview', command)
+            self.assertNotIn('--cache-mode', command)
             self.assertEqual((directory / 'prompt.txt').read_text(encoding='utf-8'), self.request.prompt)
             self.assertEqual((directory / 'negative.txt').read_text(encoding='utf-8'), 'fog')
-            self.assertIn('dpm++2m_sde', command)
+            self.assertIn('dpm++2m_sde_bt', command)
+            self.assertIn('brownian_tree_rng=cuda', command)
             self.assertIn(str(self.path.resolve()), command)
             self.assertNotIn('shell', kwargs)
             return real_popen([sys.executable, '-c',
@@ -126,13 +130,272 @@ class TestSDCpp(unittest.TestCase):
 
     def test_invalid_settings_and_cancel_do_not_start_a_process(self):
         with patch.object(subprocess, 'Popen') as popen:
-            for change in (dict(scheduler='turbo'), dict(sampler='uni_pc'), dict(width=0),
+            for change in (dict(scheduler='edm_playground_v2.5'), dict(sampler='uni_pc'), dict(width=0),
                            dict(steps=0), dict(seed=-1), dict(clip_skip=0), dict(prompt='<lora:test:1>')):
                 with self.assertRaises(sd_cpp.BackendError):
                     sd_cpp.render(sys.executable, replace(self.request, **change), lambda: False, Mock())
             with self.assertRaises(sd_cpp.Cancelled):
                 sd_cpp.render(sys.executable, self.request, lambda: True, Mock())
             popen.assert_not_called()
+
+    def test_cpp_samplers_and_custom_sdxl_schedules(self):
+        self.assertEqual(len(set(sd_cpp.SAMPLERS.values())), 21)
+        for sampler, name in sd_cpp.SAMPLERS.items():
+            args = replace(self.request, sampler=sampler).arguments()
+            self.assertEqual(args[args.index('--sampling-method') + 1], name)
+        self.assertEqual(sd_cpp.SAMPLERS['ddim'], 'euler')
+        self.assertNotIn('dpmpp_sde_gpu', sd_cpp.SAMPLERS)
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'masked DDIM'):
+            replace(self.request, sampler='ddim', mask=np.ones((80, 64), np.uint8)).arguments()
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'Turbo'):
+            replace(self.request, scheduler='turbo', steps=11).arguments()
+
+        # Standard Fooocus SDXL noise table, sampled at the original training timesteps.
+        betas = torch.linspace(.00085 ** .5, .012 ** .5, 1000, dtype=torch.float64).square()
+        alphas = (1 - betas).cumprod(0)
+        table = ((1 - alphas) / alphas).sqrt().float()
+        for scheduler, indices in [('turbo', [999, 899, 799, 699]), ('ddim_uniform', [751, 501, 251, 1])]:
+            args = replace(self.request, scheduler=scheduler).arguments()
+            self.assertNotIn('--scheduler', args)
+            levels = list(map(float, args[args.index('--sigmas') + 1].split(',')))
+            np.testing.assert_allclose(levels, table[indices].tolist() + [0.], rtol=1e-6)
+        args = replace(self.request, sampler='tcd', scheduler='tcd', steps=7).arguments()
+        self.assertEqual(args[args.index('--eta') + 1], '0.3')
+        levels = list(map(float, args[args.index('--sigmas') + 1].split(',')))
+        np.testing.assert_allclose(levels, table[[999, 859, 719, 579, 439, 299, 159]].tolist() + [0.], rtol=1e-6)
+
+    def test_portable_launcher_uses_fooocus_defaults_without_changing_host_config(self):
+        project = Path(__file__).resolve().parents[1]
+        preset = json.loads((project / 'presets/default.json').read_text(encoding='utf-8'))
+        launcher = self.root / 'test_start.py'
+        launcher.write_bytes((project / 'tools/sd_cpp/portable_start.py').read_bytes())
+        app = self.root / 'Fooocus'
+        (app / 'models/checkpoints').mkdir(parents=True)
+        (app / 'launch.py').touch()
+        (app / 'config.txt').write_text('{}')
+        (self.root / 'vulkan').mkdir()
+        (self.root / 'vulkan/sd-cli.exe').touch()
+        script = ("import sys,runpy,unittest.mock; sys.modules['launch']=sys.modules['__main__']; "
+                  "sys.modules['torch']=unittest.mock.Mock(); "
+                  "sys.argv=['test_start.py','vulkan']; runpy.run_path('test_start.py')")
+        # Use the project modules and stub launch to avoid any download or server.
+        script = f"import sys; sys.path.insert(0, {str(project)!r}); " + script
+
+        def start():
+            subprocess.run([sys.executable, '-c', script], cwd=self.root, check=True, stdout=subprocess.PIPE)
+            self.assertEqual((app / 'config.txt').read_text(), '{}')
+            return json.loads((self.root / 'Test-Konfiguration.txt').read_text(encoding='utf-8'))
+
+        data = start()
+        self.assertNotIn('Fooocus V2', data['default_styles'])
+        self.assertEqual(data['default_loras'][0][1], 'None')
+        (app / 'models/loras').mkdir()
+        (app / 'models/loras' / preset['default_loras'][0][1]).touch()
+        expansion = app / 'models/prompt_expansion/fooocus_expansion'
+        expansion.mkdir(parents=True)
+        for name in ('positive.txt', 'config.json', 'pytorch_model.bin', 'tokenizer.json'):
+            (expansion / name).touch()
+        data = start()
+        for key in ('default_sampler', 'default_scheduler', 'default_performance', 'default_styles',
+                    'default_cfg_scale', 'default_sample_sharpness', 'default_aspect_ratio', 'default_loras'):
+            self.assertEqual(data[key], preset[key])
+        self.assertEqual(data['default_image_number'], 2)
+        from modules.config_persistence import save_sampling_defaults, reset_sampling_defaults
+        config_file = self.root / 'Test-Konfiguration.txt'
+        save_sampling_defaults(config_file, 'heun', 'simple')
+        data = start()
+        self.assertEqual((data['default_sampler'], data['default_scheduler']), ('heun', 'simple'))
+        reset_sampling_defaults(config_file)
+        data = start()
+        self.assertEqual((data['default_sampler'], data['default_scheduler']),
+                         (preset['default_sampler'], preset['default_scheduler']))
+
+    def test_portable_cuda_reuses_torch_dlls_and_rejects_cpu_only_cli(self):
+        project = Path(__file__).resolve().parents[1]
+        launcher = self.root / 'test_cuda.py'
+        launcher.write_bytes((project / 'tools/sd_cpp/portable_start.py').read_bytes())
+        app = self.root / 'Fooocus'
+        (app / 'models/checkpoints').mkdir(parents=True)
+        (app / 'launch.py').write_text('raise AssertionError("unexpected UI launch")')
+        (self.root / 'Test-Konfiguration.txt').write_text('unchanged')
+        cli = self.root / 'cuda'
+        cli.mkdir()
+        (cli / 'sd-cli.exe').touch()
+        (cli / 'ggml-cuda.dll').touch()
+        lib = self.root / 'python_embeded/Lib/site-packages/torch/lib'
+        lib.mkdir(parents=True)
+        for dll in ('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'):
+            (lib / dll).touch()
+        script = f"""
+import os, sys, runpy, subprocess
+from pathlib import Path
+from unittest.mock import Mock
+sys.path.insert(0, {str(project)!r})
+cpu_only = 'cpu-only' in sys.argv
+sys.argv = ['test_cuda.py', *[a for a in sys.argv[1:] if a != 'cpu-only']]
+use_mmap = '--no-mmap' not in sys.argv
+conv_off = '--conv-off' in sys.argv
+lib = Path({str(lib)!r})
+torch = sys.modules['torch'] = Mock()
+torch.__file__ = str(lib.parent / '__init__.py')
+torch.cuda.is_available.return_value = True
+torch.cuda.get_device_name.return_value = 'RTX 4060'
+sys.modules['launch'] = sys.modules['__main__']
+def probe(command, **kwargs):
+    assert Path(command[0]) == Path({str(cli)!r}).resolve() / 'sd-cli.exe'
+    assert command[1:] == ['--list-devices']
+    assert Path(os.environ['PATH'].split(os.pathsep)[0]) == lib.resolve()
+    devices = 'CPU  test' if cpu_only else 'CUDA0\\tRTX 4060\\nCPU\\ttest'
+    return subprocess.CompletedProcess(command, 0, devices, '')
+subprocess.run = probe
+runpy.run_path('test_cuda.py')
+assert '--always-cpu' not in sys.argv
+assert Path(sys.argv[sys.argv.index('--sd-cpp')+1]) == Path({str(cli)!r}).resolve() / 'sd-cli.exe'
+assert os.environ['FOOOCUS_CPP_DEVICE'] == 'cuda'
+assert os.environ['FOOOCUS_CPP_MMAP'] == str(int(use_mmap))
+assert os.environ['FOOOCUS_CPP_CONV_OFF'] == str(int(conv_off))
+label = ('cuda-mmap' if use_mmap else 'cuda') + ('-conv-off' if conv_off else '')
+assert sys.argv[sys.argv.index('--performance-run-label')+1] == label
+"""
+        def start(*args):
+            return subprocess.run([sys.executable, '-c', script, *args], cwd=self.root, capture_output=True, text=True)
+
+        config = self.root / 'Test-Konfiguration-CUDA.txt'
+        result = start('cpu-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('kein CUDA0', result.stderr)
+        result = start('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[CUDA] sd-cli: CUDA0', result.stdout)
+        self.assertFalse(config.exists())
+        result = start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(config.exists())
+        result = start('cuda', '--no-mmap')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = start('cuda', '--conv-off')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cuda-mmap-conv-off', result.stdout)
+        self.assertEqual((self.root / 'Test-Konfiguration.txt').read_text(), 'unchanged')
+
+    def test_portable_vulkan_checks_without_cuda_or_models(self):
+        project = Path(__file__).resolve().parents[1]
+        launcher = self.root / 'test_vulkan.py'
+        launcher.write_bytes((project / 'tools/sd_cpp/portable_start.py').read_bytes())
+        (self.root / 'Fooocus').mkdir()
+        (self.root / 'Fooocus/launch.py').touch()
+        (self.root / 'vulkan').mkdir()
+        (self.root / 'vulkan/sd-cli.exe').touch()
+        script = """
+import sys, runpy, subprocess
+from pathlib import Path
+def probe(command, **kwargs):
+    assert Path(command[0]).parent.name == 'vulkan'
+    assert command[1:] == ['--list-devices']
+    return subprocess.CompletedProcess(command, 0, 'Vulkan0\\tGPU\\nCPU\\tCPU', '')
+subprocess.run = probe
+sys.argv = ['test_vulkan.py', *sys.argv[1:]]
+runpy.run_path('test_vulkan.py')
+"""
+        def check(*args):
+            return subprocess.run([sys.executable, '-c', script, *args, '--check'], cwd=self.root,
+                                  text=True, capture_output=True)
+        result = check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('CUDA-Paket', result.stderr)
+        result = check('vulkan')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Vulkan0', result.stdout)
+        self.assertFalse((self.root / 'Test-Konfiguration.txt').exists())
+
+    def test_cuda_mmap_only_for_portable_text_to_image(self):
+        import os
+        with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='1'):
+            self.assertIn('--mmap', self.request.arguments())
+            edit = replace(self.request, init_image=np.zeros((80, 64, 3), np.uint8))
+            self.assertNotIn('--mmap', edit.arguments())
+            os.environ['FOOOCUS_CPP_DEVICE'] = 'vulkan'
+            self.assertNotIn('--mmap', self.request.arguments())
+            os.environ.update(FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='0')
+            self.assertNotIn('--mmap', self.request.arguments())
+
+    def test_conv_override_changes_only_cuda_text_to_image_unet(self):
+        import os
+        with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='1',
+                        FOOOCUS_CPP_CONV_OFF='0', FOOOCUS_CPP_BATCH_CFG='0'):
+            baseline = self.request.arguments()
+            self.assertNotIn('--conv-direct', baseline)
+            os.environ['FOOOCUS_CPP_CONV_OFF'] = '1'
+            args = self.request.arguments()
+            index = args.index('--conv-direct')
+            self.assertEqual(args[index+1], 'auto,diffusion=off')
+            self.assertEqual(args[:index] + args[index+2:], baseline)
+            edit = replace(self.request, init_image=np.zeros((80, 64, 3), np.uint8))
+            self.assertNotIn('--conv-direct', edit.arguments())
+            self.assertNotIn('--conv-direct', replace(self.request, image_prompts=Mock()).arguments())
+            os.environ['FOOOCUS_CPP_BATCH_CFG'] = '1'
+            self.assertNotIn('--conv-direct', self.request.arguments())
+            os.environ['FOOOCUS_CPP_DEVICE'] = 'vulkan'
+            self.assertNotIn('--conv-direct', self.request.arguments())
+
+    def test_batch_cfg_is_opt_in_and_preserves_sampling_and_loras(self):
+        import os
+        from PIL import Image
+        request = replace(self.request, prompt='forest "test"\nnext line', steps=30,
+                          loras=((self.adapter('offset.safetensors'), .1),), seed=3063097156519236859)
+
+        def verify(command, directory, *_):
+            self.assertEqual(command[1:7], ['-M', 'dgl', '--script', 'cfg.dgl', '--verbose', '--mmap'])
+            self.assertNotIn('--extra-sample-args', command)
+            self.assertNotIn(request.prompt, ' '.join(command))
+            code = (directory / 'cfg.dgl').read_text(encoding='utf-8')
+            self.assertIn(json.dumps(request.prompt), code)
+            self.assertIn('weights = [0.1]', code)
+            self.assertIn('seed = 3063097156519236859', code)
+            self.assertIn('scheduler = "karras", steps = 30', code)
+            self.assertIn('method = "dpm++2m_sde_bt"', code)
+            self.assertIn('brownian_tree_rng=cuda', code)
+            self.assertIn('observer = preview()', code)
+            self.assertIn('match_tokens(pos0, n)', code)
+            self.assertIn('match_tokens(neg0, p)', code)
+            self.assertIn('vector = cond.vector', code)
+            self.assertNotIn('tiling()', code)
+            Image.new('RGB', (64, 80)).save(directory / 'image.png')
+
+        with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='1', FOOOCUS_CPP_BATCH_CFG='0'):
+            self.assertNotIn('--script', request.arguments())
+            os.environ['FOOOCUS_CPP_BATCH_CFG'] = '1'
+            with patch.object(sd_cpp, '_run', side_effect=verify):
+                sd_cpp.render(sys.executable, request, lambda: False, Mock(), preview=Mock())
+            for change in (dict(negative=''), dict(cfg=1.), dict(ucache=True), dict(vae_tiling=True),
+                           dict(vae=self.path), dict(sampler='lcm'), dict(scheduler='simple'),
+                           dict(init_image=np.zeros((80, 64, 3), np.uint8))):
+                self.assertNotIn('--script', replace(request, **change).arguments())
+            os.environ['FOOOCUS_CPP_DEVICE'] = 'vulkan'
+            self.assertNotIn('--script', request.arguments())
+
+    def test_batch_cfg_diagnostics_and_error_are_distinct_from_ip_adapter(self):
+        np.save(self.root / 'cfg-lengths.npy', np.array([77, 154, 154, 154], dtype=np.int64))
+        with patch('builtins.print') as output:
+            sd_cpp._run([sys.executable, '-c', 'pass', 'cfg.dgl'], self.root, lambda: False, Mock(), 4, 10)
+        output.assert_any_call('[sd-cli] CFG tokens (+/-): 77/154 -> 154/154', flush=True)
+        with self.assertRaisesRegex(sd_cpp.BackendError, 'batched CFG'):
+            sd_cpp._run([sys.executable, '-c', 'raise SystemExit(1)', 'cfg.dgl'], self.root,
+                        lambda: False, Mock(), 4, 10)
+
+    def test_vram_pressure_distinguishes_own_native_weights_from_other_processes(self):
+        gib = 1024 ** 3
+        cuda, warn = Mock(), Mock()
+        cuda.mem_get_info.return_value = (2 * gib, 8 * gib)
+        cuda.memory_reserved.return_value = 5 * gib
+        cuda.get_device_name.return_value = 'Test GPU'
+        sd_cpp.report_vram(cuda, sd_cpp.NATIVE, warn)
+        warn.assert_not_called()
+        sd_cpp.report_vram(cuda, sd_cpp.SD_CPP, warn)
+        self.assertIn('Low VRAM', warn.call_args.args[0])
+        cuda.mem_get_info.side_effect = RuntimeError('No CUDA context')
+        sd_cpp.report_vram(cuda, sd_cpp.SD_CPP, warn)
+        warn.assert_called_once()
 
     def test_stop_timeout_and_failed_process_are_reaped(self):
         for cancel, timeout, script, error in (
@@ -170,7 +433,7 @@ class TestSDCpp(unittest.TestCase):
         env = dict(sd_cpp=sd_cpp, modules=SimpleNamespace(config=config), EMPTY_COMPOSITION=EMPTY_COMPOSITION)
         exec(compile(ast.Module(body=[cls], type_ignores=[]), '<task>', 'exec'), env)
         inputs = {n.id: False for n in ast.walk(controls) if isinstance(n, ast.Name)}
-        inputs.update(args_manager=args_manager, renderer=sd_cpp.SD_CPP, image_seed=42,
+        inputs.update(args_manager=args_manager, renderer=sd_cpp.SD_CPP, cpp_ucache=True, cpp_tiled_vae=True, image_seed=42,
                       style_selections=[], performance_selection=flags.Performance.SPEED.value,
                       lora_ctrls=[False, 'None', 1.] * config.default_max_lora_number,
                       ip_ctrls=[None, 1, 1, ''] * config.default_controlnet_image_count,
@@ -188,7 +451,41 @@ class TestSDCpp(unittest.TestCase):
                 task = env['AsyncTask'](values)
                 self.assertEqual(values, [])
                 self.assertEqual(task.renderer, expected)
+                self.assertEqual(task.cpp_ucache, expected in (sd_cpp.COMPARE, sd_cpp.SD_CPP))
+                self.assertEqual(task.cpp_tiled_vae, expected in (sd_cpp.COMPARE, sd_cpp.SD_CPP))
                 self.assertEqual(task.composition, EMPTY_COMPOSITION)
+
+    def test_previous_tab_supplies_missing_tiled_vae_before_gradio_validation(self):
+        source = (Path(__file__).resolve().parents[1] / 'webui.py').read_bytes()
+        cls = next(node for node in ast.parse(source).body
+                   if isinstance(node, ast.ClassDef) and node.name == 'FooocusBlocks')
+
+        class Blocks:
+            def preprocess_data(self, index, inputs, state):
+                return inputs
+
+        gr = SimpleNamespace(Blocks=Blocks, Error=ValueError, Warning=Mock())
+        env = dict(gr=gr, sd_cpp=sd_cpp, get_task=Mock(), cpp_tiled_vae=SimpleNamespace(_id=120),
+                   args_manager=SimpleNamespace(args=SimpleNamespace(sd_cpp='sd-cli')))
+        exec(compile(ast.Module(body=[cls], type_ignores=[]), '<blocks>', 'exec'), env)
+        root = env['FooocusBlocks']()
+        root.fns = [SimpleNamespace(fn=env['get_task'])]
+        root.dependencies = [{'inputs': list(range(173))}]
+        for mode in (sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE):
+            old = [None] * 118 + [mode, True, True, 'face'] + [''] * 49 + ['{"boxes":[]}']
+            upgraded = root.preprocess_data(0, old, {})
+            self.assertEqual(len(old), 172)
+            self.assertEqual(upgraded[118:121], [mode, mode != sd_cpp.COMPARE, False])
+            self.assertEqual(upgraded[121:], old[120:])
+            current = old[:120] + [True] + old[120:]
+            self.assertIs(root.preprocess_data(0, current, {}), current)
+            for invalid in (old[:-1], current[:-1]):
+                invalid[2] = 'private text'
+                with self.assertRaisesRegex(ValueError, 'Refresh') as error:
+                    root.preprocess_data(0, invalid, {})
+                self.assertNotIn('private text', str(error.exception))
+        root.fns[0].fn = Mock()
+        self.assertIs(root.preprocess_data(0, old, {}), old)
 
     def worker_fixture(self):
         path = Path(__file__).resolve().parents[1] / 'modules/async_worker.py'
@@ -198,7 +495,7 @@ class TestSDCpp(unittest.TestCase):
                                 'enhance_cpp', 'expand_cpp_prompts')]
         manager = SimpleNamespace(interrupt_processing_mutex=threading.Lock(), interrupt_current_processing=Mock())
         job = SimpleNamespace(
-            renderer=sd_cpp.NATIVE, last_stop=False, base_model_name=self.path.name,
+            renderer=sd_cpp.NATIVE, cpp_ucache=False, cpp_tiled_vae=False, last_stop=False, base_model_name=self.path.name,
             input_image_checkbox=False, enhance_checkbox=False, composition=None, uov_method='Disabled',
             mixing_image_prompt_and_inpaint=False, mixing_image_prompt_and_vary_upscale=False,
             current_tab='ip', cn_tasks={}, skipping_cn_preprocessor=False, debugging_cn_preprocessor=False,
@@ -264,6 +561,8 @@ class TestSDCpp(unittest.TestCase):
         def verify(command, directory, *_):
             work.append(directory)
             self.assertEqual(command[1:5], ['-M', 'dgl', '--script', 'ip.dgl'])
+            self.assertEqual(command[5:], ['--preview', 'on', '--preview-path', 'preview-%03d.png',
+                                            '--preview-interval', '1'])
             self.assertNotIn(prompt, ' '.join(command))
             code = (directory / 'ip.dgl').read_text(encoding='utf-8')
             self.assertEqual(code.count('ip_adapter::load('), 2)
@@ -976,15 +1275,134 @@ class TestSDCpp(unittest.TestCase):
 
     def test_preview_ignores_partial_png_and_duplicate_frame(self):
         from PIL import Image
-        preview = Mock()
-        path = self.root / 'preview.png'
+        path = self.root / 'preview-000.png'
         path.write_bytes(b'partial')
-        self.assertIsNone(sd_cpp._read_preview(path, None, preview, 1))
+        self.assertEqual(list(sd_cpp._read_previews(self.root, 0, 4)), [])
         Image.new('RGB', (1024, 512)).save(path)
-        stamp = sd_cpp._read_preview(path, None, preview, 2)
-        self.assertEqual(sd_cpp._read_preview(path, stamp, preview, 3), stamp)
-        preview.assert_called_once()
-        self.assertEqual(preview.call_args.args[1].shape, (384, 768, 3))
+        [(step, pixels)] = sd_cpp._read_previews(self.root, 0, 4)
+        self.assertEqual(step, 1)
+        self.assertEqual(pixels.shape, (384, 768, 3))
+        (self.root / 'preview-001.png').write_bytes(b'broken')
+        Image.new('L', (8, 8)).save(self.root / 'preview-003.png')
+        [(step, pixels)] = sd_cpp._read_previews(self.root, step, 4)
+        self.assertEqual(step, 4)
+        self.assertEqual(pixels.shape, (8, 8, 3))
+
+    def test_preview_drains_all_completed_frames_before_returning(self):
+        from PIL import Image
+        frames, progress = [], Mock()
+
+        def instant_cli(command, cwd, **kwargs):
+            self.assertEqual(command[-6:], ['--preview', 'proj', '--preview-path', 'preview-%03d.png',
+                                            '--preview-interval', '1'])
+            for index in reversed(range(4)):
+                Image.new('L', (8, 8), index).save(cwd / (command[-3] % index))
+            kwargs['stdout'].write(b'3/4 4/4')
+            kwargs['stdout'].flush()
+            Image.new('RGB', (64, 80)).save(cwd / 'image.png')
+            return Mock(returncode=0, **{'poll.return_value': 0})
+
+        with patch.object(subprocess, 'Popen', side_effect=instant_cli):
+            sd_cpp.render(sys.executable, self.request, lambda: False, progress,
+                          preview=lambda step, pixels: frames.append((step, pixels[0, 0, 0])))
+        self.assertEqual(frames, [(1, 0), (2, 1), (3, 2), (4, 3)])
+        progress.assert_not_called()
+
+    def test_preview_missing_preserves_progress_and_lora_warning(self):
+        progress, preview = Mock(), Mock()
+        warning = sd_cpp._run([sys.executable, '-c', "print('1/4 4/4 [W] incompatible LoRA tensors')",
+                               '--lora-model-dir', '.'], self.root, lambda: False, progress, 4, 15, preview=preview)
+        preview.assert_not_called()
+        self.assertEqual([call.args[0] for call in progress.call_args_list], [1, 4])
+        self.assertIn('LoRA', warning)
+        self.assertIn('previews', warning)
+
+    def test_cpp_times_come_from_cli_and_ignore_tile_rates_and_prompts(self):
+        import io
+        log = io.BytesIO(b'[I] encode_prompt completed in 1.25 s --- executor.cpp:22\n'
+                         b'[I] encode_prompt completed in 0.25 s --- executor.cpp:22\n'
+                         b'[I] sampling started: method=dpm++2m_sde_bt, steps=4\n'
+                         b'\r  |=>  | 1/4 - 2.45s/it'
+                         b'\r  |==> | 3/4 - 1.21s/it\r  |====| 4/4 -  2.00it/s\x1b[K\r\n'
+                         b'[I] sample completed in 5.12 s --- executor.cpp:22\n'
+                         b'\r  |====| 4/4 -  3.14s/it\x1b[K\r\n'
+                         b'[I] vae_decode completed in 10.02 s --- executor.cpp:22\n'
+                         b'[I] private prompt text\n')
+        times = {}
+        with patch('builtins.print') as output:
+            sd_cpp._report_timings(log, 4, times.__setitem__)
+        self.assertEqual(times, {'sd_cpp_encode_prompt': 1.5, 'sd_cpp_sample': 5.12, 'sd_cpp_vae_decode': 10.02})
+        self.assertIn('last sampling step~0.50s', output.call_args.args[1])
+        self.assertIn('first sampling step~2.45s', output.call_args.args[1])
+        self.assertIn('steps 2-4 avg~0.890s', output.call_args.args[1])
+        self.assertNotIn('private', str(output.call_args))
+
+    def test_ucache_reports_actual_reuse(self):
+        import io
+        for message, count in [('completed without skipping steps', '0'), ('skipped 8/30 steps', '8/30')]:
+            log = io.BytesIO(f'[I] UCache {message} --- sample-cache.cpp:380\n'.encode())
+            with patch('builtins.print') as output:
+                sd_cpp._report_timings(log, 30, None)
+            self.assertIn(f'UCache skipped {count} steps.', ' '.join(output.call_args.args))
+
+    def test_cpp_comparison_reports_only_confirmed_optimizations_and_converts_ms(self):
+        import io
+        for enabled in (False, True):
+            data = b'[I] encode_prompt completed in 750.00 ms --- executor.cpp:22\n'
+            if enabled:
+                data += (b'[I] using mmap for private path\n'
+                         b'[V] batching compatible positive and negative UNet branches --- predictor.cpp:546\n')
+            times = {}
+            with patch('builtins.print') as output:
+                sd_cpp._report_timings(io.BytesIO(data), 30, times.__setitem__, trace_cfg=True, mmap=True)
+            self.assertEqual(times, {'sd_cpp_encode_prompt': .75})
+            state = 'active' if enabled else 'not confirmed'
+            output.assert_any_call('[sd-cli] Batched CFG:', state, flush=True)
+            output.assert_any_call('[sd-cli] mmap:', state, flush=True)
+            self.assertNotIn('private', str(output.call_args_list))
+
+    def test_cpp_tiled_vae_is_optional_and_keeps_upscale_defaults(self):
+        for enabled in (False, True):
+            env, job, tasks = self.worker_fixture()
+            job.renderer, job.cpp_tiled_vae = sd_cpp.SD_CPP, enabled
+            with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+                env['run_generation'](job)
+            req = render.call_args.args[1]
+            self.assertEqual(req.vae_tiling, enabled)
+            self.assertEqual(tasks[0].get('cpp_tiled_vae', False), enabled)
+            self.assertEqual('--vae-tiling' in req.arguments(), enabled)
+            self.assertEqual('640x640' in req.arguments(), enabled)
+            self.assertIs(render.call_args.kwargs['record_stage'], env['performance_metrics'].record_stage)
+        edit = replace(req, init_image=np.zeros((80, 64, 3), np.uint8))
+        self.assertIn('--vae-tiling', edit.arguments())
+        self.assertNotIn('--vae-tile-size', edit.arguments())
+
+    def test_cpp_ucache_only_applies_to_opted_in_long_text_jobs(self):
+        for enabled, steps, active in ((False, 30, False), (True, 4, False), (True, 30, True)):
+            env, job, tasks = self.worker_fixture()
+            job.renderer, job.cpp_ucache, job.overwrite_step = sd_cpp.SD_CPP, enabled, steps
+            with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+                env['run_generation'](job)
+            req = render.call_args.args[1]
+            self.assertEqual(req.steps, steps)
+            self.assertEqual(req.ucache, active)
+            self.assertEqual(tasks[0].get('cpp_ucache', False), active)
+            self.assertEqual('--cache-mode' in req.arguments(), active)
+            if active:
+                self.assertIn('ucache', req.arguments())
+                self.assertIn('threshold=0.25,start=0.2,end=0.8', req.arguments())
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'UCache'):
+                    replace(req, init_image=np.zeros((80, 64, 3), np.uint8)).arguments()
+
+    def test_worker_preview_opt_out_and_filter_take_precedence(self):
+        for disable, censor, default in ((False, False, False), (True, False, False),
+                                         (False, True, False), (False, False, True)):
+            env, job, _ = self.worker_fixture()
+            job.disable_preview, job.black_out_nsfw = disable, censor
+            env['modules'].config.default_black_out_nsfw = default
+            with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+                env['render_cpp_pass'](job, 'sd-cli', self.request, None, 0, 100, 'test')
+            self.assertEqual(render.call_args.kwargs['preview'] is None, disable or censor or default)
 
     def test_skip_before_start_avoids_first_render(self):
         env, job, tasks = self.worker_fixture()
@@ -1013,6 +1431,19 @@ class TestSDCpp(unittest.TestCase):
         self.assertEqual(upscaler.perform_upscale.call_args.kwargs['model_filename'], str(model))
         self.assertEqual(env['save_and_log'].call_args.args[2][0].shape, (1024, 1024, 3))
         self.assertEqual(tasks[0]['sampling_steps'], 0)
+
+    def test_empty_cpp_prompt_skips_expansion_model(self):
+        env, job, tasks = self.worker_fixture()
+        for task in tasks:
+            task['task_prompt'] = ''
+        for name in ('config.json', 'positive.txt', 'pytorch_model.bin'):
+            (self.root / name).touch()
+        env['pipeline'].final_expansion = None
+        expansion = Mock()
+        with patch.dict(sys.modules, {'extras.expansion': expansion}):
+            env['expand_cpp_prompts'](job, tasks)
+        expansion.FooocusExpansion.assert_not_called()
+        job.warn.assert_not_called()
 
     def test_expansion_uses_local_files_and_seed(self):
         env, job, tasks = self.worker_fixture()
@@ -1058,9 +1489,30 @@ class TestSDCpp(unittest.TestCase):
         self.assertFalse(job.last_stop)
         self.assertTrue(job.interrupted)
 
+    def test_missing_base_model_stops_before_loading_or_rendering(self):
+        env, job, _ = self.worker_fixture()
+        job.base_model_name = None
+        for job.renderer in (sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE):
+            with self.assertRaisesRegex(sd_cpp.BackendError, 'Select a base model'):
+                env['run_generation'](job)
+        env['handler'].assert_not_called()
+        env['pipeline'].release_models.assert_not_called()
+
+    def test_compare_allows_explicit_ucache_on_cpp_pass_only(self):
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.cpp_ucache, job.overwrite_step = sd_cpp.COMPARE, True, 30
+        del tasks[1:]
+        env['handler'].side_effect = lambda task, **_: task.results.append('native.png')
+        with patch.object(sd_cpp, 'render', return_value='pixels') as render:
+            env['run_generation'](job)
+        env['handler'].assert_called_once()
+        self.assertIn('ucache', render.call_args.args[1].arguments())
+        env['performance_metrics'].record_counter.assert_called_once_with('cpp_ucache_enabled')
+
     def test_comparison_reuses_one_prompt_and_releases_native_model_before_cli(self):
         env, job, tasks = self.worker_fixture()
         job.renderer = sd_cpp.COMPARE
+        job.cpp_tiled_vae = True
         job.style_selections = ['Fooocus V2', 'Random Style']
         job.warn = Mock()
         del tasks[1:]
@@ -1082,6 +1534,10 @@ class TestSDCpp(unittest.TestCase):
 
         def cli(executable, request, *args, **kwargs):
             self.assertEqual((request.prompt, request.negative, request.seed), ('tree', 'fog', 42))
+            self.assertIn('--verbose', request.arguments())
+            self.assertIsNone(kwargs['preview'])
+            self.assertFalse(request.ucache)
+            self.assertTrue(request.vae_tiling)
             self.assertEqual(request.loras, ((path, .65),))
             events.append(job.renderer)
             return 'pixels'

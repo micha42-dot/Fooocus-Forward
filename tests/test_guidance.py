@@ -1,6 +1,11 @@
+import math
+import os
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 import torch
+from tests.test_worker_queue import load_function
 
 from ldm_patched.k_diffusion import sampling
 from modules.guidance import (
@@ -15,6 +20,26 @@ from modules.guidance import (
 
 
 class TestGuidance(unittest.TestCase):
+    def test_zero_sharpness_skips_filter_and_preserves_adaptive_cfg(self):
+        x, pos, neg = torch.randn(3, 1, 4, 8, 8)
+        settings = SimpleNamespace(guidance_mode='Standard', sharpness=0., adaptive_cfg=7.,
+                                   global_diffusion_progress=torch.tensor(.5), eps_record=None)
+        scope = dict(os=os, math=math, patch_settings={os.getpid(): settings},
+                     GUIDANCE_PAG='PAG', GUIDANCE_CFGPP='CFG++', GUIDANCE_APG='APG',
+                     calc_cond_uncond_batch=Mock(return_value=(pos, neg)), anisotropic=Mock())
+        cfg = load_function('modules/patch.py', 'compute_cfg', **scope)
+        sample = load_function('modules/patch.py', 'patched_sampling_function', compute_cfg=cfg, **scope)
+        for scale in (5., 9.):
+            expected = x - cfg(x - neg, x - pos, scale, .5)
+            self.assertTrue(torch.equal(sample(None, x, None, None, None, scale), expected))
+        blur = scope['anisotropic'].adaptive_anisotropic_filter
+        blur.assert_not_called()
+        settings.sharpness = 2.
+        blur.return_value = torch.zeros_like(x)
+        result = sample(None, x, None, None, None, 5.)
+        blur.assert_called_once()
+        self.assertTrue(torch.equal(result, x - cfg(x - neg, (x - pos) * .999, 5., .5)))
+
     def test_apg_removes_parallel_component(self):
         uncond = torch.tensor([[0.0, 1.0]])
         cond = torch.tensor([[1.0, 1.0]])

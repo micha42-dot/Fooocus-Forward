@@ -44,6 +44,8 @@ class AsyncTask:
 
         self.performance_loras = []
         self.renderer = sd_cpp.NATIVE
+        self.cpp_ucache = False
+        self.cpp_tiled_vae = False
         self.tiled_upscale_tile_count = 1
         self.composition = EMPTY_COMPOSITION
         self.composition_metadata = None
@@ -167,6 +169,8 @@ class AsyncTask:
         self.enhance_uov_prompt_type = args.pop()
         if args_manager.args.sd_cpp:
             self.renderer = args.pop()
+            self.cpp_ucache = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
+            self.cpp_tiled_vae = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
         self.enhance_ctrls = []
         for _ in range(modules.config.default_enhance_tabs):
             enhance_enabled = args.pop()
@@ -231,7 +235,6 @@ def worker(queue):
     import numpy as np
     import torch
     import time
-    import shared
     import random
     from PIL import Image
     import modules.default_pipeline as pipeline
@@ -279,16 +282,9 @@ def worker(queue):
     from modules.meta_parser import get_metadata_parser
 
     pid = os.getpid()
+    # Gradio prints the URLs when launch() finishes binding the server.
+    # The worker may start before its server_name and port exist.
     print(f'Started worker with PID {pid}')
-
-    try:
-        async_gradio_app = shared.gradio_root
-        flag = f'''App started successful. Use the app with {str(async_gradio_app.local_url)} or {str(async_gradio_app.server_name)}:{str(async_gradio_app.server_port)}'''
-        if async_gradio_app.share:
-            flag += f''' or {async_gradio_app.share_url}'''
-        print(flag)
-    except Exception as e:
-        print(e)
 
     def progressbar(async_task, number, text):
         print(f'[Fooocus] {text}')
@@ -719,6 +715,10 @@ def worker(queue):
             if task.get('renderer') == sd_cpp.SD_CPP:
                 d = [field for field in d if field[1] not in (
                     'sharpness', 'adm_guidance', 'adaptive_cfg', 'refiner_switch', 'refiner_swap_method')]
+                if task.get('cpp_ucache'):
+                    d.append(('CPP UCache', 'cpp_ucache', True))
+                if task.get('cpp_tiled_vae'):
+                    d.append(('CPP tiled VAE', 'cpp_tiled_vae', True))
                 if 'image_operation' in task:
                     d.append(('Image operation', 'image_operation', task['image_operation']))
                     if 'strength' in task:
@@ -1626,7 +1626,11 @@ def worker(queue):
             return bool(job.last_stop)
 
         def draw(current, tile=0):
+            started = time.perf_counter()
+            last_report = -1
+
             def progress(step, pixels=None):
+                nonlocal last_report
                 count = current.sampling_steps
                 total = edit.tile_count if edit else 1
                 percent = int(start + span * (tile + step / count) / total)
@@ -1634,16 +1638,25 @@ def worker(queue):
                 if edit and edit.outpaint_sides:
                     prefix = f'outpaint {tile + 1}/{total} ({current.width}x{current.height}), '
                 message = f'sd-cli {label}, {prefix}step {step}/{count}'
+                if step == count:
+                    message += ', finishing image'
+                    percent = min(percent, 99)
+                if step:
+                    message += f' ({time.perf_counter() - started:.1f}s elapsed)'
                 if pixels is None:
                     progressbar(job, percent, message)
                 else:
+                    if step > last_report:
+                        print(f'[Fooocus] {message}', flush=True)
                     job.yields.append(['preview', (percent, message, pixels)])
+                last_report = step
 
             progress(0)
             hide = job.disable_preview or job.black_out_nsfw or modules.config.default_black_out_nsfw
             renderer = args_manager.args.sd_cpp_inpaint if current.fooocus else cli
             return sd_cpp.render(renderer, current, cancelled, progress, preview=None if hide else progress,
-                                 on_start=performance_metrics.track_renderer, warn=job.warn)
+                                 on_start=performance_metrics.track_renderer, warn=job.warn,
+                                 record_stage=performance_metrics.record_stage)
 
         if cancelled():
             raise sd_cpp.Cancelled()
@@ -1664,6 +1677,8 @@ def worker(queue):
     def expand_cpp_prompts(job, tasks):
         from pathlib import Path
 
+        if not any(task['task_prompt'] for task in tasks):
+            return
         root = Path(modules.config.path_fooocus_expansion)
         if not ((root / 'positive.txt').is_file() and (root / 'config.json').is_file()
                 and any((root / name).is_file() for name in ('pytorch_model.bin', 'model.safetensors'))):
@@ -1809,10 +1824,18 @@ def worker(queue):
         model = sd_cpp.sdxl_checkpoint(async_task.base_model_name, modules.config.paths_checkpoints)
         width, height = map(int, async_task.aspect_ratios_selection.replace('×', ' ').split()[:2])
         steps, switch, width, height = apply_overrides(async_task, async_task.steps, height, width)
+        ucache = async_task.cpp_ucache
+        if ucache and (steps < 12 or async_task.input_image_checkbox or async_task.enhance_checkbox):
+            async_task.warn('CPP UCache skipped. Use text to image with at least 12 steps and no Enhance.')
+            ucache = False
+        tiled_vae = async_task.cpp_tiled_vae and not async_task.input_image_checkbox
+        if async_task.cpp_tiled_vae and not tiled_vae:
+            async_task.warn('CPP tiled VAE only applies to text to image. Input Image keeps its own decode settings.')
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
-            loras=adapters, vae=vae, image_prompts=image_prompts)
+            loras=adapters, vae=vae, image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
+            trace_cfg=compare)
             for t in tasks]
         if edit is not None and not edit.direct:
             requests = [edit.request(request) for request in requests]
@@ -1826,10 +1849,19 @@ def worker(queue):
         apply_patch_settings(async_task)
         inpaint_worker.current_task = None
         pipeline.release_models()
+        if not (edit and edit.direct) and not upload:
+            sd_cpp.report_vram(torch.cuda, sd_cpp.SD_CPP, async_task.warn)
         if compare:
             performance_metrics.begin_generation(async_task)
             cpp_started = time.perf_counter()
         performance_metrics.record_prompts(tasks)
+        if ucache:
+            performance_metrics.record_counter('cpp_ucache_enabled')
+            print('[sd-cli] UCache enabled. Batched CFG is disabled. Image details may change.', flush=True)
+        elif compare:
+            print('[sd-cli] UCache off for the CPP pass.', flush=True)
+        if tiled_vae:
+            performance_metrics.record_counter('cpp_tiled_vae_enabled')
         if upload:
             height, width = async_task.enhance_input_image.shape[:2]
             steps = 0
@@ -1862,6 +1894,10 @@ def worker(queue):
                     image = render_cpp_pass(async_task, cli, request, edit, start, span,
                                             f'image {index + 1}/{len(tasks)}')
                     task.update(sampling_steps=steps, renderer=sd_cpp.SD_CPP)
+                    if request.ucache:
+                        task['cpp_ucache'] = True
+                    if tiled_vae:
+                        task['cpp_tiled_vae'] = True
                     if edit is not None:
                         task['image_operation'] = edit.mode
                         if not edit.direct:
@@ -1911,6 +1947,8 @@ def worker(queue):
         validate_composition_mode(async_task.composition, api_mode=api_mode)
         base_model_family = model_families.FAMILY_UNKNOWN
         if not api_mode:
+            if args_manager.args.sd_cpp:
+                sd_cpp.report_vram(torch.cuda, sd_cpp.NATIVE, async_task.warn)
             base_model_family = model_families.detect_model_family(
                 async_task.base_model_name,
                 modules.config.paths_checkpoints,
@@ -2516,6 +2554,10 @@ def worker(queue):
     @torch.no_grad()
     @torch.inference_mode()
     def run_generation(job):
+        if not job.base_model_name:
+            raise sd_cpp.BackendError('Select a base model under Advanced > Models before generating.')
+        if job.renderer != sd_cpp.SD_CPP and job.sampler_name in sd_cpp.SAMPLERS and job.sampler_name not in flags.sampler_list:
+            raise sd_cpp.BackendError(f'Select stable-diffusion.cpp to use the CPP-only sampler {job.sampler_name}.')
         backend = {sd_cpp.NATIVE: handler, sd_cpp.SD_CPP: sd_cpp_handler,
                    sd_cpp.COMPARE: sd_cpp_handler}.get(job.renderer)
         if backend is None:

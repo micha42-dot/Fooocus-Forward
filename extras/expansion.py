@@ -38,26 +38,13 @@ class FooocusExpansion:
     def __init__(self):
         self.tokenizer = AutoTokenizer.from_pretrained(path_fooocus_expansion)
 
-        positive_words = open(os.path.join(path_fooocus_expansion, 'positive.txt'),
-                              encoding='utf-8').read().splitlines()
-        positive_words = ['Ġ' + x.lower() for x in positive_words if x != '']
-
-        self.logits_bias = torch.zeros((1, len(self.tokenizer.vocab)), dtype=torch.float32) + neg_inf
-
-        debug_list = []
-        for k, v in self.tokenizer.vocab.items():
-            if k in positive_words:
-                self.logits_bias[0, v] = 0
-                debug_list.append(k[1:])
-
-        print(f'Fooocus V2 Expansion: Vocab with {len(debug_list)} words.')
-
-        # debug_list = '\n'.join(sorted(debug_list))
-        # print(debug_list)
-
-        # t11 = self.tokenizer(',', return_tensors="np")
-        # t198 = self.tokenizer('\n', return_tensors="np")
-        # eos = self.tokenizer.eos_token_id
+        with open(os.path.join(path_fooocus_expansion, 'positive.txt'), encoding='utf-8') as source:
+            positive_words = {'Ġ' + word.lower() for word in source.read().splitlines() if word}
+        vocab = self.tokenizer.vocab
+        allowed = [index for word, index in vocab.items() if word in positive_words]
+        self.logits_bias = torch.full((1, len(vocab)), neg_inf, dtype=torch.float32)
+        self.logits_bias[0, allowed] = 0
+        print(f'Fooocus V2 Expansion: Vocab with {len(allowed)} words.')
 
         self.model = AutoModelForCausalLM.from_pretrained(path_fooocus_expansion)
         self.model.eval()

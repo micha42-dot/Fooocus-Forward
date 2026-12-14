@@ -97,6 +97,17 @@ class TestMetadataImport(unittest.TestCase):
                         controls = meta_parser.load_parameter_button_click(json.dumps(raw), False, '')
                         self.assertEqual(controls[23:26], [self.names[1], self.names[0], .63])
 
+    def test_empty_model_dropdown_preserves_all_dependent_controls(self):
+        source = Path(__file__).resolve().parents[1] / 'webui.py'
+        callback = next(n for n in ast.walk(ast.parse(source.read_bytes()))
+                        if isinstance(n, ast.FunctionDef) and n.name == 'base_model_changed')
+        scope = dict(gr=meta_parser.gr, model_families=Mock())
+        exec(compile(ast.Module(body=[callback], type_ignores=[]), str(source), 'exec'), scope)
+        for name in (None, ''):
+            updates = scope['base_model_changed'](name, self.names[1], 'square', 'Speed', reset_api_refiner=True)
+            self.assertEqual(updates, (meta_parser.gr.update(),) * 6)
+        scope['model_families'].detect_model_family.assert_not_called()
+
     def test_api_history_load_and_follow_up_callbacks_preserve_provider_model_and_refiner(self):
         source = Path(__file__).resolve().parents[1] / 'webui.py'
         tree = ast.parse(source.read_bytes())

@@ -10,6 +10,11 @@ from modules import model_families
 
 
 class TestModelFamilies(unittest.TestCase):
+    def test_empty_model_selection_and_missing_folders_are_unknown(self):
+        for name, folders in [(None, ['checkpoints']), ('', ['checkpoints']), ('base.safetensors', [])]:
+            with self.subTest(name=name, folders=folders):
+                self.assertEqual(model_families.detect_model_family(name, folders), model_families.FAMILY_UNKNOWN)
+
     def test_context_dimensions_identify_supported_families(self):
         self.assertEqual(
             model_families.family_from_context_dimensions({768}),

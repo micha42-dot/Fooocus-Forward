@@ -294,13 +294,15 @@ def patched_sampling_function(model, x, timestep, uncond, cond, cond_scale, mode
     positive_eps = x - positive_x0
     negative_eps = x - negative_x0
 
-    alpha = 0.001 * patch_settings[pid].sharpness * patch_settings[pid].global_diffusion_progress
+    # Read a GPU scalar only when sharpness or adaptive CFG needs it.
+    progress = float(settings.global_diffusion_progress) if settings.sharpness or cond_scale > settings.adaptive_cfg else 0.
+    alpha = 0.001 * settings.sharpness * progress
+    guided_eps = positive_eps
+    if alpha:
+        filtered = anisotropic.adaptive_anisotropic_filter(x=positive_eps, g=positive_x0)
+        guided_eps = filtered * alpha + positive_eps * (1.0 - alpha)
 
-    positive_eps_degraded = anisotropic.adaptive_anisotropic_filter(x=positive_eps, g=positive_x0)
-    positive_eps_degraded_weighted = positive_eps_degraded * alpha + positive_eps * (1.0 - alpha)
-
-    final_eps = compute_cfg(uncond=negative_eps, cond=positive_eps_degraded_weighted,
-                            cfg_scale=cond_scale, t=patch_settings[pid].global_diffusion_progress)
+    final_eps = compute_cfg(uncond=negative_eps, cond=guided_eps, cfg_scale=cond_scale, t=progress)
 
     if settings.guidance_mode == GUIDANCE_PAG and settings.pag_scale > 0.0:
         pag_model_options = make_pag_model_options(model_options)
@@ -442,7 +444,7 @@ def patched_cldm_forward(self, x, hint, timesteps, context, y=None, **kwargs):
 
 def patched_unet_forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
     self.current_step = 1.0 - timesteps.to(x) / 999.0
-    patch_settings[os.getpid()].global_diffusion_progress = float(self.current_step.detach().cpu().numpy().tolist()[0])
+    patch_settings[os.getpid()].global_diffusion_progress = self.current_step[0].detach()
 
     y = timed_adm(y, timesteps)
 

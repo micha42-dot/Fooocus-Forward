@@ -36,6 +36,42 @@ def get_task(*args):
 
     return worker.AsyncTask(args=args)
 
+
+def backend_sampling(backend, sampler, scheduler):
+    samplers, schedulers = flags.sampler_list, flags.scheduler_list
+    if backend == sd_cpp.SD_CPP:
+        samplers, schedulers = list(sd_cpp.SAMPLERS), list(sd_cpp.SCHEDULERS)
+    elif backend == sd_cpp.COMPARE:
+        samplers = [s for s in samplers if s in sd_cpp.SAMPLERS]
+        schedulers = [s for s in schedulers if s in sd_cpp.SCHEDULERS]
+    method = sampler if sampler in samplers else flags.factory_default_sampler
+    schedule = scheduler if scheduler in schedulers else flags.factory_default_scheduler
+    return samplers, schedulers, method, schedule
+
+
+class FooocusBlocks(gr.Blocks):
+    def preprocess_data(self, fn_index, inputs, state):
+        # A tab opened before the tiled VAE update sends one fewer field.
+        # Gradio validates length and preprocesses by position before get_task runs.
+        if self.fns[fn_index].fn is get_task:
+            expected = self.dependencies[fn_index]['inputs']
+            if len(inputs) != len(expected):
+                if args_manager.args.sd_cpp and len(inputs) == len(expected) - 1:
+                    slot = expected.index(cpp_tiled_vae._id)
+                    # Check the old boundary: renderer, UCache, Enhance enabled, mask prompt.
+                    if (inputs[slot - 2] in (sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE)
+                            and isinstance(inputs[slot - 1], bool) and isinstance(inputs[slot], bool)
+                            and isinstance(inputs[slot + 1], str) and isinstance(inputs[-1], str)):
+                        inputs = [*inputs[:slot], False, *inputs[slot:]]
+                        if inputs[slot - 2] == sd_cpp.COMPARE:
+                            inputs[slot - 1] = False  # UCache was hidden in this version of Compare.
+                        gr.Warning('Older Fooocus tab detected. Tiled VAE is off. Refresh to load the new controls.')
+                if len(inputs) != len(expected):
+                    # Gradio's default length error prints every submitted value, including prompts and API keys.
+                    raise gr.Error('Fooocus controls changed. Refresh this tab before generating again.')
+        return super().preprocess_data(fn_index, inputs, state)
+
+
 def generate_clicked(task: worker.AsyncTask):
     # outputs=[progress_html, progress_window, progress_gallery, gallery]
 
@@ -53,20 +89,22 @@ def generate_clicked(task: worker.AsyncTask):
     worker.async_tasks.submit(task)
 
     while not finished:
-        time.sleep(0.01)
-        if len(task.yields) > 0:
+        if not task.yields:
+            time.sleep(0.01)
+        if task.yields:
             flag, product = task.yields.pop(0)
             if flag in ('error', 'warning'):
                 gr.Warning(product)
             if flag == 'preview':
-
-                # help bad internet connection by skipping duplicated preview
-                if len(task.yields) > 0:  # if we have the next item
-                    if task.yields[0][0] == 'preview':   # if the next item is also a preview
-                        # print('Skipped one preview for better internet connection.')
-                        continue
-
                 percentage, title, image = product
+                # Native Fooocus only presents the newest pending preview.
+                # CPP can deliver several completed steps in one poll.
+                if task.yields and task.yields[0][0] == 'preview':
+                    if image is None or getattr(task, 'renderer', None) != sd_cpp.SD_CPP:
+                        continue
+                    if len(task.yields) >= 5 and all(
+                            event == 'preview' and data[2] is not None for event, data in task.yields[:5]):
+                        continue
                 if hasattr(task, 'comparison_times'):
                     second = bool(task.comparison_times)
                     percentage = int(percentage / 2) + (50 if second else 0)
@@ -163,7 +201,7 @@ title = fooocus_version.full_version
 if isinstance(args_manager.args.preset, str):
     title += ' ' + args_manager.args.preset
 
-shared.gradio_root = gr.Blocks(title=title).queue()
+shared.gradio_root = FooocusBlocks(title=title).queue()
 
 with shared.gradio_root:
     currentTask = gr.State(worker.AsyncTask(args=[]))
@@ -852,14 +890,32 @@ with shared.gradio_root:
                     if initial_sd1_mode:
                         initial_refiner_model = 'None'
                     initial_api_mode = initial_base_model == external_api.API_BASE_MODEL
+                    device = os.environ.get('FOOOCUS_CPP_DEVICE') if args_manager.args.sd_cpp else None
+                    start_cpp = device in ('cuda', 'vulkan')
+                    initial_renderer = sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE
+                    native_defaults = (modules.config.default_sampler, modules.config.default_scheduler)
+                    initial_samplers, initial_schedulers, initial_sampler, initial_scheduler = backend_sampling(
+                        initial_renderer, *native_defaults)
                     if args_manager.args.sd_cpp:
+                        device_info = f'CPP package: {device.upper()}. ' if start_cpp else ''
+                        if start_cpp and (initial_sampler, initial_scheduler) != native_defaults:
+                            print(f'[sd-cli] Unsupported startup selection. Using {initial_sampler} with {initial_scheduler}.')
                         renderer = gr.Radio(
                             label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE],
-                            value=sd_cpp.NATIVE,
-                            info='Experimental SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
+                            value=initial_renderer,
+                            info=device_info + 'Experimental SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
                                  'Enhance uses local SAM or SAM 3. Use Standard guidance and no refiner. '
-                                 'The Fooocus inpaint head, sharpness, adaptive CFG and ADM adjustments are inactive. '
-                                 'Compare uses text to image and the built-in VAE, without Fooocus V2 expansion.')
+                                 'Sharpness, adaptive CFG and ADM adjustments are inactive. '
+                                 'Compare uses text to image and the built-in VAE, without previews or Fooocus V2 expansion.')
+                        cpp_ucache = gr.Checkbox(
+                            label='CPP UCache', value=False, visible=start_cpp, interactive=True,
+                            info='Disables batched CFG. Can slow down sampling if few steps are skipped. Details may change. '
+                                 'Requires at least 12 steps with Input Image and Enhance off.')
+                        cpp_tiled_vae = gr.Checkbox(
+                            label='CPP tiled VAE', value=False, visible=start_cpp, interactive=True,
+                            info='Decode text-to-image results in overlapping tiles to reduce peak GPU memory. '
+                                 'Try this if the last step stalls. Colors and details may change slightly. '
+                                 'Only affects the CPP image, including in Compare.')
                     with gr.Row():
                         base_model = gr.Dropdown(
                             label='Base Model (SDXL, SD 1.4/1.5, or API)',
@@ -906,6 +962,9 @@ with shared.gradio_root:
 
                     def base_model_changed(base_name, refiner_name, current_aspect, current_performance,
                                            reset_api_refiner=False):
+                        # The searchable dropdown can briefly be empty while switching checkpoints.
+                        if not base_name:
+                            return tuple(gr.update() for _ in range(6))
                         family = model_families.detect_model_family(
                             base_name,
                             modules.config.paths_checkpoints,
@@ -1153,6 +1212,17 @@ with shared.gradio_root:
                     + '\n\n*Match specialized schedules such as LCM, TCD, Turbo, and Playground to a compatible '
                       'sampler and model. Fooocus performance presets may override this selection.*'
                 )
+                if args_manager.args.sd_cpp:
+                    sampler_info_text += (
+                        '\n\n**stable-diffusion.cpp** offers its own sampler list. '
+                        'The Fooocus default `dpmpp_2m_sde_gpu` uses DPM++ 2M SDE with Brownian tree noise. '
+                        'For masked edits, choose a sampler other than `ddim`. '
+                        'Switch back to Fooocus for UniPC or DPM++ 3M SDE.'
+                    )
+                    scheduler_info_text += (
+                        '\n\n**stable-diffusion.cpp** defaults to Karras. Turbo supports up to 10 schedule steps. '
+                        'The Playground v2.5 schedule requires Fooocus.'
+                    )
 
                 with gr.Row():
                     with gr.Column(scale=1, min_width=200):
@@ -1240,8 +1310,8 @@ with shared.gradio_root:
                         with gr.Row(equal_height=True):
                             sampler_name = gr.Dropdown(
                                 label='Sampler',
-                                choices=flags.sampler_list,
-                                value=modules.config.default_sampler,
+                                choices=initial_samplers,
+                                value=initial_sampler,
                                 scale=12)
                             sampler_info_button = gr.Button(
                                 value='i',
@@ -1256,8 +1326,8 @@ with shared.gradio_root:
                         with gr.Row(equal_height=True):
                             scheduler_name = gr.Dropdown(
                                 label='Scheduler',
-                                choices=flags.scheduler_list,
-                                value=modules.config.default_scheduler,
+                                choices=initial_schedulers,
+                                value=initial_scheduler,
                                 scale=12)
                             scheduler_info_button = gr.Button(
                                 value='i',
@@ -1269,6 +1339,29 @@ with shared.gradio_root:
                             scheduler_info_button,
                             scheduler_info_text)
 
+                        if args_manager.args.sd_cpp:
+                            sampling_history = gr.State((initial_renderer, {sd_cpp.NATIVE: native_defaults}))
+
+                            def change_sampling_backend(backend, sampler, scheduler, history):
+                                previous, saved = history
+                                saved = {**saved, previous: (sampler, scheduler)}
+                                show_cpp = backend in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
+                                selection = saved.get(backend, (sampler, scheduler))
+                                samplers, schedulers, method, schedule = backend_sampling(backend, *selection)
+                                if (method, schedule) != selection:
+                                    gr.Warning(f'This backend does not support the previous selection. '
+                                               f'Using {method} with {schedule}.')
+                                return (gr.update(choices=samplers, value=method),
+                                        gr.update(choices=schedulers, value=schedule),
+                                        gr.update(visible=show_cpp),
+                                        gr.update(visible=show_cpp),
+                                        (backend, saved))
+
+                            renderer.change(change_sampling_backend,
+                                            inputs=[renderer, sampler_name, scheduler_name, sampling_history],
+                                            outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
+                                            queue=False, show_progress=False)
+
                         def sampling_defaults_status(message, sampler, scheduler):
                             return (
                                 f'**{message}**  \n'
@@ -1276,6 +1369,10 @@ with shared.gradio_root:
                             )
 
                         def save_sampling_defaults_clicked(sampler, scheduler):
+                            if sampler in sd_cpp.SAMPLERS and sampler not in flags.sampler_list:
+                                return sampling_defaults_status(
+                                    'CPP-only samplers cannot be used as the Fooocus startup default.',
+                                    sampler, scheduler)
                             try:
                                 config_persistence.save_sampling_defaults(
                                     modules.config.config_path,
@@ -1462,7 +1559,7 @@ with shared.gradio_root:
                         inpaint_strength = gr.Slider(label='Inpaint Denoising Strength',
                                                      minimum=0.0, maximum=1.0, step=0.001, value=1.0,
                                                      info='Fooocus outpaint always uses full denoising. '
-                                                          'For sd-cli, the default 1.0 uses 0.70 for outpaint '
+                                                          'Only the basic sd-cli fallback maps 1.0 to 0.70 for outpaint '
                                                           'and 0.72 for inpaint with the initial image retained. '
                                                           'Lower values are passed through to sd-cli.')
                         inpaint_respective_field = gr.Slider(label='Inpaint Respective Field',
@@ -1709,7 +1806,7 @@ with shared.gradio_root:
                   enhance_input_image, enhance_checkbox, enhance_uov_method, enhance_uov_processing_order,
                   enhance_uov_prompt_type]
         if args_manager.args.sd_cpp:
-            ctrls += [renderer]
+            ctrls += [renderer, cpp_ucache, cpp_tiled_vae]
         # The composition editor updates the last input immediately before submission.
         ctrls += enhance_ctrls
         ctrls += [composition_data]

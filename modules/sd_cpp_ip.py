@@ -1,12 +1,12 @@
 """Local SDXL Image Prompt and FaceSwap via sd-cli's DGL IP-Adapter operators."""
 from dataclasses import dataclass
-import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from modules.sd_cpp import BackendError, Cancelled, SAMPLERS, SCHEDULERS
+from modules.sd_cpp import BackendError, Cancelled
+from modules.sd_cpp_sdxl import literal, sampling_lines, text_lines
 
 
 @dataclass(frozen=True)
@@ -111,14 +111,6 @@ class ImagePrompts:
         (directory / 'ip.dgl').write_text(script, encoding='utf-8')
 
     def program(self, req, adapters, preview):
-        # All external strings are DGL string literals, including multiline styles.
-        def literal(value):
-            return json.dumps(value, ensure_ascii=False, allow_nan=False)
-
-        model = literal(req.checkpoint.resolve().as_posix())
-        vae = literal((req.vae or req.checkpoint).resolve().as_posix())
-        dims = f'width = {req.width}, height = {req.height}'
-        prompt_args = f'{dims}, clip_skip = {req.clip_skip}'
         lines = ['# version: 0.0.0', 'fn main() {',
                  f'vision = load_vision_encoder({literal(self.vision.as_posix())})']
         ids = {key: i for i, key in enumerate(adapters)}
@@ -134,17 +126,8 @@ class ImagePrompts:
         for i, ref in enumerate(self.references):
             lines.append(f'vis{i} = encode_vision(vision, image::load("ref-{i}.png"), pooled = false, clip_skip = 2)')
             lines.append(f'tokens{i} = ip_adapter::project(adapter{ids[ref.adapter]}, vis{i})')
-        if req.loras:
-            paths = literal([path.as_posix() for path, _ in req.loras])
-            weights = literal([float(weight) for _, weight in req.loras])
-            lines.extend([f'loras = load_loras({paths})',
-                          f'text = apply_loras(load_text_encoder({model}), loras, weights = {weights}, require_match = false)',
-                          f'unet = apply_loras(load_unet({model}), loras, weights = {weights}, require_match = false)'])
-        else:
-            lines.extend([f'text = load_text_encoder({model})', f'unet = load_unet({model})'])
-        lines.extend([f'pos0 = encode_prompt(text, {literal(req.prompt)}, {prompt_args})',
-                      f'neg0 = encode_prompt(text, {literal(req.negative)}, {prompt_args})',
-                      'schedule = predictor(unet, pos0)'])
+        lines += text_lines(req)
+        lines.append('schedule = predictor(unet, pos0)')
         for i, ref in enumerate(self.references):
             n = ids[ref.adapter]
             negative = 'negative_image' if self.negative else f'empty{n}'
@@ -155,15 +138,5 @@ class ImagePrompts:
             lines.extend([f'pos{i+1} = ip_adapter::apply(pos{i}, adapter{n}, tokens{i}, {args})',
                           f'neg{i+1} = ip_adapter::apply(neg{i}, adapter{n}, {negative}, {args})'])
         count = len(self.references)
-        observer = ', observer = preview()' if preview else ''
-        lines.extend([f'guided = cfg(predictor(unet, pos{count}), predictor(unet, neg{count}), scale = {req.cfg})',
-                      f'vae = load_vae({vae}, conv_scale = 0.03125)',
-                      f'base = tensor::zeros(latent_shape(vae, {dims}))',
-                      f'sigmas = make_sigmas(guided, latent = base, scheduler = "{SCHEDULERS[req.scheduler]}", steps = {req.steps})',
-                      f'rng = make_rng("cuda", seed = {req.seed})',
-                      'start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])',
-                      f'latent = sample(start, sigmas, predict = guided, method = "{SAMPLERS[req.sampler]}", rng = rng{observer})',
-                      'pixels = vae_decode(vae, unet_to_vae_latents(vae, latent), tiling = tiling())',
-                      'saved = image::save("image.png", pixels)',
-                      'return {output_path = saved}', '}'])
+        lines += sampling_lines(req, count, preview, tiled=True)
         return '\n'.join(lines) + '\n'

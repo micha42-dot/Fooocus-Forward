@@ -51,6 +51,8 @@ and `.venv\Scripts\python.exe -m pip install packaging==24.1`. The Windows launc
 
 Start Fooocus Advanced with `run.bat`. On its first launch, Fooocus checks the bundled Python environment, installs missing dependencies, and may download the default model. Use `run_no_download.bat` to prevent all automatic model downloads; in that mode, place an SDXL checkpoint in `Fooocus/models/checkpoints` before starting.
 
+For local development builds with [experimental SDXL support in stable-diffusion.cpp](docs/local-backends.md), use `Start-CPP.bat` for CUDA 12. Vulkan is packaged separately. Both reuse your existing Fooocus Python environment.
+
 ### External API models
 
 Choose **Other via API** as the base model, select a provider and model, and enter the corresponding key in the **API** tab. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.

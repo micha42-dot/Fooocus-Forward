@@ -1,14 +1,15 @@
 # Local SDXL backend experiment
 
-The standard Fooocus renderer remains the default. Starting without `--sd-cpp`
-keeps the existing model preload and hides the selector. No new Python packages,
-model weights or binaries ship with this change.
+`run.bat` starts classic Fooocus. The Windows CPP starter selects CUDA by default.
+Starting without `--sd-cpp`
+keeps the existing model preload and hides the selector. The runtime ZIPs reuse the existing Python
+installation and model folders.
 
 ## Check a local executable
 
 Use the [tested upstream release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1243-999f489)
-and keep the extracted executable and its libraries together. Choose the CPU or
-Vulkan package for the first test. Verify the archive against the upstream
+and keep the extracted executable and its libraries together. Use CUDA 12 on
+NVIDIA. Vulkan is a separate optional package. Verify the archive against the upstream
 SHA-256 digest before running code. From the Fooocus repository root run
 
 ```powershell
@@ -69,6 +70,142 @@ Matching sampler names and seeds do not guarantee identical noise or pixels.
 Review prompt adherence, composition, artifacts and colors alongside timings.
 Record device, build, model hash and whether the OS file cache was warm.
 
+## Windows CPP packages
+
+Close other Fooocus processes and extract the package beside `run.bat` in
+a CPP-capable Fooocus Advanced installation. Both packages reuse the
+installed Python environment and local models and write to `Fooocus/outputs`.
+
+| Package | Launcher | Runtime | Separate settings |
+| --- | --- | --- | --- |
+| CUDA 12 (default) | `Start-CPP.bat` or `Start-CUDA.bat` | `cuda/` | `Test-Konfiguration-CUDA.txt` |
+| Vulkan (optional) | `Start-Vulkan.bat` | `vulkan/` | `Test-Konfiguration.txt` |
+
+Both starters open **stable-diffusion.cpp** directly. Under **Advanced → Models**,
+switch to **Fooocus** or **Compare SDXL (one pair)** as needed. Keep both
+runtime folders separate. The optional Vulkan build with `fooocus-cli.exe`
+supports the custom inpaint head and patch. The CUDA package uses upstream
+masked diffusion for these edits.
+
+Run `Start-CPP.bat --check` or `Start-Vulkan.bat --check` from a terminal for
+a device probe without loading models. The CUDA launcher checks for a CUDA
+device in both PyTorch and sd-cli before opening the UI. A failed CUDA probe
+stops startup. Check for `[CUDA] sd-cli: CUDA0` and the GPU name.
+
+### Measure CUDA performance
+
+Start with **CPP UCache** and **CPP tiled VAE** off. On this CLI version,
+UCache prevents the UNet from processing the positive and negative branches
+together. It can cost time even when zero steps are skipped. Compare mode
+reports `Batched CFG: active` when the CLI confirms batching. This requires
+compatible conditioning shapes and a supported model. The diagnostic only
+reports the status, without copying prompts or file paths into the console.
+
+The portable CUDA starter enables `--mmap` for standard text-to-image jobs.
+This lets Windows map weights from disk and reuse cached pages. The effect
+depends on available memory, storage and LoRAs. To isolate loading time,
+repeat with `Start-CPP.bat --no-mmap` and the same model, LoRAs, prompt, seed,
+steps and resolution. Compare the first step, sampling time and total time
+across several runs. Log labels are `cuda-mmap/native` and `cuda-mmap/cpp`
+by default, or `cuda/native` and `cuda/cpp` with the switch. Edits and Image
+Prompt keep their previous loading paths.
+
+For a separate CUDA convolution test, run `Start-CPP.bat --conv-off`. This
+sets `--conv-direct auto,diffusion=off` for standard text-to-image jobs.
+It selects the im2col path for the UNet and leaves VAE and attention settings
+alone. Memory use, speed and numerical results can vary. Compare the
+`cuda-mmap-conv-off` run against plain `Start-CPP.bat`, keeping the seed,
+prompts, LoRAs, sampler, steps and resolution fixed. Leave UCache and tiled
+VAE off. The console estimates average step time after the first step from
+the CLI sampling timer and its first iteration rate. Check total time too.
+
+### Optional CUDA batched CFG experiment
+
+Use `Start-CPP-Batch.bat` for a separate experiment with the same CUDA files.
+Use a nonempty negative prompt, default VAE, Karras, CFG above 1 and
+`dpmpp_2m_sde_gpu`, `dpmpp_2m` or `euler`. Keep UCache and tiled VAE off.
+Other settings, image edits and Image Prompt follow the existing paths.
+The benchmark label gains a `-batch` suffix. Look for `CFG tokens (+/-)`
+and `Batched CFG: active` to confirm actual batching.
+
+The DGL script repeats whole cross-attention sequences to their least common
+multiple, preserving the pooled vectors. It uses the same limit as Fooocus's
+`CONDCrossAttn.can_concat`. If either sequence needs more than four copies,
+the lengths remain unchanged. For example, 154 and 231 tokens become two
+sequences of 462 tokens. Batching uses more GPU memory and can change
+details or take longer. Compare against `Start-CPP.bat` with a fixed seed,
+identical settings and the same model and LoRAs.
+
+Run `python tools/sd_cpp/check_cfg.py path/to/sd-cli.exe` to compare the
+actual DGL output with native Fooocus for 36 pairs of CLIP sequence lengths.
+This test runs on the CPU and needs no model weights.
+
+### CUDA runtime
+
+The starter exposes the local PyTorch DLL directory to child processes.
+If the CUDA 12 libraries are missing or incompatible, extract the three
+DLLs in the [matching runtime ZIP](https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/cudart-sd-bin-win-cu12-x64.zip)
+beside `cuda/sd-cli.exe`. Its SHA-256 is
+`fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d`.
+Keep those files separate from the Python installation. The NVIDIA display
+driver must support CUDA 12. The launcher installs no software.
+
+### Build the local packages
+
+The default build takes the CUDA 12 archive from the
+[pinned release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1243-999f489)
+or the previously verified `SDXL-Test-CPP-CUDA12-999f489.zip`.
+The Vulkan build reuses only the Vulkan runtime from the original local
+test ZIP and optionally the verified inpaint companion. The script checks
+SHA-256 digests and includes the CLI, its DLLs and license files. Choose
+new output filenames.
+
+```powershell
+python tools/sd_cpp/package_windows.py sd-master-999f489-bin-win-cuda12-x64.zip CPP-CUDA12.zip
+python tools/sd_cpp/package_windows.py Fooocus-Advanced-0.9.4-SDXL-Test-Windows-x64.zip CPP-Vulkan.zip --backend vulkan --inpaint SDXL-Test-Fooocus-Inpaint-CPP.zip
+```
+
+## Portable defaults and sampler selection
+
+The portable launchers use the Fooocus SDXL defaults for both
+renderers. Speed runs 30 steps per image, with two 1152 × 896 images, CFG 4,
+CLIP skip 2, Fooocus Enhance and Fooocus Sharp. The launcher enables Fooocus V2
+and the 0.1 offset LoRA independently when their files are installed locally.
+The native sharpness slider starts at 2 and has no effect in sd-cli.
+The launcher writes its settings beside the BAT files and keeps
+sampler and scheduler choices saved with **Set as default**. Use **Reset to
+factory defaults** to restore `dpmpp_2m_sde_gpu` with Karras.
+
+Enable **Advanced → Models → Generation backend** to switch in one session.
+The CPP default maps to `dpm++2m_sde_bt` with Brownian tree noise. The pinned
+build exposes 21 distinct sampling methods. The additional `ddim` entry follows
+Fooocus's Euler path for unmasked images only. Use native Fooocus for masked
+DDIM, UniPC or DPM++ 3M SDE. The comparison selector lists shared choices.
+The UI remembers each renderer's last selection during the session.
+
+On an 8 GB card, close other Fooocus processes before testing. The console
+reports free CUDA memory when available. Check the sd-cli device log separately
+because Vulkan can select another adapter. Compare timings per image.
+
+The `[sd-cli] Timings` line reports the CLI timers for prompt encoding,
+sampling and VAE operations, when available. The final step estimate comes
+from the CLI's iteration rate during sampling. The elapsed time shown in the
+UI includes startup and can be affected by progress buffering. The phase
+timers are also stored as `sd_cpp_*` stages under the overall `sd_cpp` time.
+The first iteration can include loading weights. For reproducible tests,
+keep the checkpoint, LoRAs, seed and resolution fixed across runs.
+
+Refresh the browser after updating the portable files. The preceding UI
+without the tiled VAE checkbox still works for generation with that option
+off. Other unexpected input counts trigger a refresh message without
+printing the submitted prompts or credentials.
+
+For long VAE decode times, repeat a text-to-image run with the same seed
+and **CPP tiled VAE** enabled under **Models**. This optional setting uses
+640 × 640 tiles with 12.5% overlap on the CPP pass, including in Compare.
+It can lower peak memory but may add work or change fine details and color.
+The existing Input Image and upscale policies are unchanged.
+
 ## SDXL LoRAs
 
 Under **Models**, select a compatible SDXL `.safetensors` LoRA, tick **Enable**
@@ -76,7 +213,7 @@ and set its weight. Include any trigger words required by the adapter. Fooocus
 also resolves `<lora:folder/name:0.7>` on the first positive prompt line.
 The portable starter reads configured `path_loras` directories and
 `models/loras`. To override discovery, create `LoRA-Ordner.txt` beside
-`Start-Vulkan.bat` with one absolute LoRA directory per line and restart.
+`run.bat` with one absolute LoRA directory per line and restart.
 
 The renderer passes the selected files directly to sd-cli via
 `--lora-model-dir` and relative paths in its temporary prompt. Keep LoRAs
@@ -134,8 +271,21 @@ in the configured VAE folder must be a local `.safetensors` file.
   worker. No remote SAM 3 endpoint or automatic fallback is used by this path.
 - **Lightning** and **Extreme Speed** use the corresponding local SDXL LoRAs.
   Fooocus V2 expansion uses the local Fooocus expansion files when present.
-  Sampling previews use the CLI projection every second step. Comparison, the
-  preview opt-out and the NSFW filter disable these previews.
+- The CLI projects each denoised sampling step to RGB. These small previews
+  have less detail than the native Fooocus preview decoder. The worker reads
+  numbered frames from a private temporary directory, including the last
+  frames on exit. Slow clients may skip older frames. **Disable Preview**,
+  **Black Out NSFW** and comparison mode suppress live previews.
+- **stable-diffusion.cpp** and **Compare SDXL** both offer **CPP UCache**,
+  off by default. It reuses model predictions during the middle 20–80% of
+  sampling (threshold 0.25). This can save time and change details, even at
+  the same seed. It applies to text to image with at least 12 steps, Input
+  Image off and Enhance off. It leaves the step count and preview interval
+  unchanged. Compare timings with the same model, seed, sampler and settings
+  after a warm-up run. The performance log marks runs that requested caching
+  with the `cpp_ucache_enabled` counter. Compare applies this option only
+  to the CPP pass. Turn it off for an uncached baseline. The console reports
+  how many steps UCache actually skipped when the CLI provides that count.
 
 ### Image Prompt files
 
@@ -217,11 +367,11 @@ Git on PATH. Pass these local files to `tools/sd_cpp/build_windows.py` in order.
 4. A new short build directory such as `tmp/build1`
 
 The script checks SHA-256 digests and applies `tools/sd_cpp/fooocus-inpaint.patch`.
-Place the resulting `lib/fooocus-cli.exe` next to sd-cli.exe in each device
-folder. Keep the corresponding existing ggml DLLs. The same executable loads
+Place the resulting `lib/fooocus-cli.exe` next to sd-cli.exe in the CPU or
+Vulkan folder. Keep the corresponding existing ggml DLLs. The same executable loads
 the CPU or Vulkan backend dynamically. The regular sd-cli remains available.
 The portable launcher is maintained in `tools/sd_cpp/portable_start.py` and
-installed as `test_start.py` beside the BAT files.
+installed as `test_cuda.py` or `test_vulkan.py` beside the BAT files.
 
 To repeat the reduced SDXL test, use the existing Fooocus Python interpreter
 and run `python tools/sd_cpp/check_inpaint.py path/to/fooocus-cli.exe path/to/inpaint_v26.fooocus.patch`.

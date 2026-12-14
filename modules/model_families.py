@@ -115,6 +115,9 @@ def detect_checkpoint_family(checkpoint_path):
 
 
 def detect_model_family(model_name, checkpoint_paths):
+    if not model_name or not checkpoint_paths:
+        return FAMILY_UNKNOWN
+
     from modules.util import get_file_from_folder_list
 
     checkpoint_path = get_file_from_folder_list(model_name, checkpoint_paths)

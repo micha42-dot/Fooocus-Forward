@@ -8,6 +8,8 @@ def update(repo):
     if repo.head_is_detached or repo.head_is_unborn or repo.state() != pygit2.GIT_REPOSITORY_STATE_NONE:
         return 'Update skipped: no active branch or a Git operation is in progress.'
     branch = repo.head
+    if 'origin' not in repo.remotes.names():
+        return 'Update skipped: no origin remote configured.'
     repo.remotes['origin'].fetch()
     remote_commit = repo.revparse_single(f'refs/remotes/origin/{branch.shorthand}')
 

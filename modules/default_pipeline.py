@@ -64,7 +64,7 @@ def assert_model_integrity():
     if not isinstance(model_base.unet_with_lora.model, SDXL) and not is_sd15_base_model():
         error_message = (
             'The selected base model is not supported. '
-            'Fooocus Advanced currently supports SDXL and SD 1.4/1.5 base models.'
+            'Fooocus Forward currently supports SDXL and SD 1.4/1.5 base models.'
         )
 
     if error_message is not None:

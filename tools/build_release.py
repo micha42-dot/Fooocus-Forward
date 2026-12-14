@@ -45,8 +45,8 @@ exit /b %FOOOCUS_EXIT_CODE%
     return text.replace('\n', '\r\n').encode('ascii')
 
 
-def installation_notes(version):
-    text = rf'''Fooocus Advanced {version}
+def installation_notes(product, version):
+    text = rf'''{product} {version}
 
 1. Extract the ZIP and open the folder containing run.bat.
 2. Place your compatible python_embeded folder next to run.bat and Fooocus.
@@ -111,15 +111,16 @@ def main():
     with ZipFile(io.BytesIO(source_bytes)) as source:
         validate_payload(source)
         tree = ast.parse(source.read('fooocus_version.py'))
-        version = next(ast.literal_eval(node.value) for node in tree.body
-                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                       and node.targets[0].id == 'version')
-        stem = 'Fooocus-Advanced-' + version.replace(' ', '-')
-        folder = f'Fooocus Advanced {version}/'
-        info = {'product': 'Fooocus Advanced', 'version': version, 'commit': revision}
+        metadata = {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body
+                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in ('product_name', 'version')}
+        product, version = metadata['product_name'], metadata['version']
+        stem = f'{product} {version}'.replace(' ', '-')
+        folder = f'{product} {version}/'
+        info = {'product': product, 'version': version, 'commit': revision}
         build_info = (json.dumps(info, indent=2) + '\n').encode('utf-8')
         extras = {name: launcher(options) for name, options in LAUNCHERS.items()}
-        extras.update({'INSTALL.txt': installation_notes(version),
+        extras.update({'INSTALL.txt': installation_notes(product, version),
                        'RELEASE-NOTES.md': notes, 'BUILD-INFO.json': build_info})
         windows_buffer = io.BytesIO()
         with ZipFile(windows_buffer, 'w', compression=ZIP_DEFLATED, compresslevel=7) as windows:

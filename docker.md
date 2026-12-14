@@ -1,6 +1,6 @@
-# Fooocus Advanced on Docker
+# Fooocus Forward on Docker
 
-Fooocus Advanced uses NVIDIA CUDA 12.8.1 and PyTorch 2.10.0. The examples build your checkout locally using the same `edge` tag as the container workflow on `main`. [Dockerfile](Dockerfile) · [PyTorch requirements](requirements_docker.txt)
+Fooocus Forward uses NVIDIA CUDA 12.8.1 and PyTorch 2.10.0. The examples build your checkout locally with the tag `fooocus-forward:edge`. [Dockerfile](Dockerfile) · [PyTorch requirements](requirements_docker.txt)
 
 ## Requirements
 
@@ -30,7 +30,7 @@ Docker may otherwise reuse the old `pip install` layer. In particular, adding or
 Run both commands from the repository root.
 
 ```sh
-docker build -t ghcr.io/micha42-dot/fooocus_advanced:edge .
+docker build -t fooocus-forward:edge .
 docker run -p 7865:7865 -v fooocus-data:/content/data -it \
 --gpus all \
 -e CMDARGS=--listen \
@@ -47,14 +47,14 @@ docker run -p 7865:7865 -v fooocus-data:/content/data -it \
 -e path_clip_vision=/content/data/models/clip_vision/ \
 -e path_fooocus_expansion=/content/data/models/prompt_expansion/fooocus_expansion/ \
 -e path_outputs=/content/app/outputs/ \
-ghcr.io/micha42-dot/fooocus_advanced:edge
+fooocus-forward:edge
 ```
 ### Running with Podman
 
 Run both commands from the repository root.
 
 ```sh
-podman build -t ghcr.io/micha42-dot/fooocus_advanced:edge .
+podman build -t fooocus-forward:edge .
 podman run -p 7865:7865 -v fooocus-data:/content/data -it \
 --security-opt=no-new-privileges --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
 --security-opt label=type:nvidia_container_t --device=nvidia.com/gpu=all \
@@ -72,7 +72,7 @@ podman run -p 7865:7865 -v fooocus-data:/content/data -it \
 -e path_clip_vision=/content/data/models/clip_vision/ \
 -e path_fooocus_expansion=/content/data/models/prompt_expansion/fooocus_expansion/ \
 -e path_outputs=/content/app/outputs/ \
-ghcr.io/micha42-dot/fooocus_advanced:edge
+fooocus-forward:edge
 ```
 
 When you see the message  `Use the app with http://0.0.0.0:7865/` in the console, you can access the URL in your browser.

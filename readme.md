@@ -1,12 +1,8 @@
-## Fooocus Advanced
+## Fooocus Forward
 
-I consider Fooocus to be one of the most beautiful and elegant text-to-image tools, and I still regard SDXL as a relevant model family because it is fast and continues to be maintained by a vibrant community. I have therefore decided to continue maintaining Fooocus mashb1t's 1-Up Edition and keeping it alive, as far as I am able. Above all, so that others can build on it.
+Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.9.4 Experimental, based on mashb1t's Fooocus 1-Up Edition. It pairs the classic Fooocus workflow with an experimental [local SDXL backend](docs/local-backends.md). The Windows CPP launcher uses CUDA 12 by default. Vulkan is available separately.
 
-I'm cheekily calling it simply Fooocus Advanced.
-
-**Current experimental release: Fooocus Advanced 0.9.4**
-
-### New features
+### Features inherited from Fooocus Advanced
 
 - **Compose with Boxes** lets you draw boxes on the canvas and write a prompt in each one to guide where subjects appear in a single SDXL image.
 - **Tiled SDXL Detail Upscale 2.0** for high-resolution diffusion-based detail reconstruction with balanced tile planning, seam-aware blending, low-frequency color anchoring, stable regional seeds, and automatic batching.
@@ -26,12 +22,12 @@ I'm cheekily calling it simply Fooocus Advanced.
 
 ### Windows installation
 
-To install Fooocus Advanced, download two packages: **Fooocus Advanced** itself and [**Python Embedded**](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) , which contains the Python environment required to run Fooocus Advanced.
+For a source checkout, use your existing Fooocus Python environment. From the repository root, run `python launch.py --disable-model-download` with a local checkpoint. See [local backends](docs/local-backends.md) for the CPP launch options.
 
-Extract both packages into the same directory. The `python_embeded` folder from the Python Embedded package must be placed next to the BAT files and the `Fooocus` folder, not inside the `Fooocus` folder. The final folder structure should look like this:
+For a portable build, keep the existing Windows launchers and compatible `python_embeded` environment next to the `Fooocus` source folder. The [Python Embedded archive from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) is also compatible.
 
 ```text
-Fooocus Advanced/
+Fooocus Forward/
 |-- Fooocus/
 |   |-- launch.py
 |   |-- models/
@@ -49,7 +45,7 @@ Keep the folder names exactly as shown. The spelling `python_embeded` is intenti
 You can also use 64-bit Python 3.12. In the directory containing `run.bat`, run `py -3.12 -m venv .venv`
 and `.venv\Scripts\python.exe -m pip install packaging==24.1`. The Windows launchers can use this environment.
 
-Start Fooocus Advanced with `run.bat`. On its first launch, Fooocus checks the bundled Python environment, installs missing dependencies, and may download the default model. Use `run_no_download.bat` to prevent all automatic model downloads; in that mode, place an SDXL checkpoint in `Fooocus/models/checkpoints` before starting.
+Start Fooocus Forward with `run.bat`. On its first launch, Fooocus checks the bundled Python environment, installs missing dependencies, and may download the default model. Use `run_no_download.bat` to prevent all automatic model downloads; in that mode, place an SDXL checkpoint in `Fooocus/models/checkpoints` before starting.
 
 For local development builds with [experimental SDXL support in stable-diffusion.cpp](docs/local-backends.md), use `Start-CPP.bat` for CUDA 12. Vulkan is packaged separately. Both reuse your existing Fooocus Python environment.
 

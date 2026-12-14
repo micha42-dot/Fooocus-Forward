@@ -29,6 +29,10 @@ class TestUpdater(unittest.TestCase):
         parents = [] if self.remote.head_is_unborn else [self.remote.head.target]
         return self.remote.create_commit('HEAD', author, author, 'fixture', index.write_tree(), parents)
 
+    def test_standalone_checkout_without_origin(self):
+        self.assertIn('no origin', update(self.remote))
+        self.assertEqual(self.remote.head.target, self.first)
+
     def test_clean_fast_forward_keeps_untracked_user_files(self):
         target = self.commit({'app.py': 'new'})
         (self.checkout / 'custom.txt').write_text('mine')

@@ -904,7 +904,7 @@ with shared.gradio_root:
                             label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE],
                             value=initial_renderer,
                             info=device_info + 'Experimental SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
-                                 'Enhance uses local SAM or SAM 3. Use Standard guidance and no refiner. '
+                                 'Use Standard guidance. For text to image use SD 1.5 alone, or SDXL with a full SDXL or SD 1.5 checkpoint as refiner. LoRAs follow the compatible model. '
                                  'Sharpness, adaptive CFG and ADM adjustments are inactive. '
                                  'Compare uses text to image and the built-in VAE, without previews or Fooocus V2 expansion.')
                         cpp_ucache = gr.Checkbox(

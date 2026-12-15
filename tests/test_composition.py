@@ -127,7 +127,8 @@ class TestComposition(unittest.TestCase):
 
                 settings = {123: object()}
                 metrics = types.SimpleNamespace(begin_generation=Mock(), finish_generation=Mock())
-                namespace = dict(queue=queue, ldm_patched=types.SimpleNamespace(modules=types.SimpleNamespace(
+                namespace = dict(queue=queue, time=types.SimpleNamespace(perf_counter=lambda: 0),
+                                 ldm_patched=types.SimpleNamespace(modules=types.SimpleNamespace(
                                      model_management=types.SimpleNamespace(InterruptProcessingException=InterruptedError))),
                                  run_generation=handler, sd_cpp=sd_cpp, persist_last_enhancement=Mock(),
                                  performance_metrics=metrics, CompositionError=CompositionError,

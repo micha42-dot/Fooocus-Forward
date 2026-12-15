@@ -33,7 +33,7 @@ class TestReleaseAssets(unittest.TestCase):
                 with ZipFile(target) as result:
                     packaged[backend] = set(result.namelist())
                     names = ['Start-CPP.bat', 'Start-CUDA.bat'] if backend == 'cuda' else ['Start-Vulkan.bat']
-                    extra = {'Start-CPP-Batch.bat'} if backend == 'cuda' else set()
+                    extra = {'Start-CPP-Legacy.bat'} if backend == 'cuda' else set()
                     self.assertEqual(packaged[backend], {*names, *extra, f'test_{backend}.py', f'{backend}/sd-cli.exe',
                                                          f'{backend}/ggml-{backend}.dll',
                                                          f'{backend}/stable-diffusion.cpp.txt'})

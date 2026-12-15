@@ -8,8 +8,14 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def unet_loader(req, path):
+    options = ', attn_type = "int8"' if req.diffusion_attention == 'int8' else ''
+    return f'load_unet({literal(path.resolve().as_posix())}{options})'
+
+
 def text_lines(req):
     model = literal(req.checkpoint.resolve().as_posix())
+    unet = unet_loader(req, req.checkpoint)
     prompt_args = f'width = {req.width}, height = {req.height}, clip_skip = {req.clip_skip}'
     lines = []
     if req.loras:
@@ -17,15 +23,27 @@ def text_lines(req):
         weights = literal([float(weight) for _, weight in req.loras])
         lines.extend([f'loras = load_loras({paths})',
                       f'text = apply_loras(load_text_encoder({model}), loras, weights = {weights}, require_match = false)',
-                      f'unet = apply_loras(load_unet({model}), loras, weights = {weights}, require_match = false)'])
+                      f'unet = apply_loras({unet}, loras, weights = {weights}, require_match = false)'])
     else:
-        lines.extend([f'text = load_text_encoder({model})', f'unet = load_unet({model})'])
+        lines.extend([f'text = load_text_encoder({model})', f'unet = {unet}'])
     lines.extend([f'pos0 = encode_prompt(text, {literal(req.prompt)}, {prompt_args})',
                   f'neg0 = encode_prompt(text, {literal(req.negative)}, {prompt_args})'])
     return lines
 
 
-def sampling_lines(req, count, preview, *, tiled):
+def refiner_program(req, preview):
+    # Both full SDXL UNets use the base CLIP conditioning and VAE, like Classic.
+    lines = ['# version: 0.0.0', 'fn main() {', *text_lines(req)]
+    loader = unet_loader(req, req.xl_refiner)
+    if req.loras:
+        weights = literal([float(weight) for _, weight in req.loras])
+        loader = f'apply_loras({loader}, loras, weights = {weights}, require_match = false)'
+    lines.append(f'refiner = {loader}')
+    lines += sampling_lines(req, 0, preview, tiled=req.vae_tiling, switch=req.xl_switch)
+    return '\n'.join(lines) + '\n'
+
+
+def sampling_lines(req, count, preview, *, tiled, switch=None):
     vae = literal((req.vae or req.checkpoint).resolve().as_posix())
     dims = f'width = {req.width}, height = {req.height}'
     tiles = ', tiling = tiling()' if tiled else ''
@@ -35,14 +53,21 @@ def sampling_lines(req, count, preview, *, tiled):
     levels = custom_sigmas(req.scheduler, req.steps, req.sampler)
     schedule = (f'tensor::vector({literal(levels)}, dtype = "f32")' if levels is not None else
                 f'make_sigmas(guided, latent = base, scheduler = "{SCHEDULERS[req.scheduler]}", steps = {req.steps})')
-    return [
-        f'guided = cfg(predictor(unet, pos{count}), predictor(unet, neg{count}), scale = {req.cfg})',
+    # Build the sigma schedule from a single predictor even for a joint run.
+    predictor = 'guided'
+    lines = [f'guided = cfg(predictor(unet, pos{count}), predictor(unet, neg{count}), scale = {req.cfg})']
+    if switch is not None:
+        lines.extend([
+            f'late = cfg(predictor(refiner, pos{count}), predictor(refiner, neg{count}), scale = {req.cfg})',
+            f'joint = switch_predictor(guided, late, after_steps = {switch})'])
+        predictor = 'joint'
+    return lines + [
         f'vae = load_vae({vae}, conv_scale = 0.03125)',
         f'base = tensor::zeros(latent_shape(vae, {dims}))',
         f'sigmas = {schedule}',
         f'rng = make_rng("cuda", seed = {req.seed})',
         'start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])',
-        f'latent = sample(start, sigmas, predict = guided, method = "{SAMPLERS[req.sampler]}", rng = rng{eta}{noise}{observer})',
+        f'latent = sample(start, sigmas, predict = {predictor}, method = "{SAMPLERS[req.sampler]}", rng = rng{eta}{noise}{observer})',
         f'pixels = vae_decode(vae, unet_to_vae_latents(vae, latent){tiles})',
         'saved = image::save("image.png", pixels)',
         'return {output_path = saved}', '}'

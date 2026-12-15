@@ -1,4 +1,4 @@
-# Local SDXL backend experiment
+# Local SDXL and SD 1.5 backends
 
 `run.bat` starts classic Fooocus. The Windows CPP starter selects CUDA by default.
 Starting without `--sd-cpp`
@@ -23,6 +23,30 @@ checkpoint, use the Fooocus Python environment and a new output filename.
 ```powershell
 python tools/check_sd_cpp.py "C:\sd-cpp\sd-cli.exe" --model "models\checkpoints\model.safetensors" --out "sample.png"
 ```
+
+## SD 1.5 in the CPP backend
+
+Choose **stable-diffusion.cpp** and Standard guidance with Speed or Quality.
+Use complete local .safetensors checkpoints. Input Image, Enhance and Compare
+remain SDXL-only. The SDXL speed experiments stay off during SD 1.5 jobs.
+
+- For text to image select SD 1.5 under **Base Model** and leave **Refiner**
+  empty. Start at 512 x 512. Use SD 1.5 LoRAs only. The portable starter's
+  stock SDXL offset adapter and Fooocus V2 expansion are skipped.
+- For refinement choose SDXL under **Base Model** and SD 1.5 under **Refiner**.
+  Leave UCache off. Use Karras, normal, sgm_uniform or exponential. At 30
+  steps, **Refiner Switch At** 0.8 runs 24 base steps and 6 refiner steps.
+  An earlier switch gives SD 1.5 more influence. Both stages need a step.
+  LoRAs and an external VAE apply only to SDXL. The switch closes the SDXL
+  process before loading the refiner. Repeated images reload both models.
+
+CPP finishes the SDXL portion at zero sigma and passes the RGB result to
+the SD 1.5 VAE at the same resolution. The second pass uses the remaining
+sigmas scaled by 1.4 and increments the seed. The helper uses memory for
+the handoff. The CLI fallback uses a private temporary PNG. Only the final
+image is saved to outputs. Classic uses a latent interposer, adapted CLIP
+conditioning and noise statistics from the first stage. CPP encodes the
+resolved prompts with each checkpoint's own CLIP. Results can differ.
 
 ## Compare the two renderers
 
@@ -94,7 +118,7 @@ stops startup. Check for `[CUDA] sd-cli: CUDA0` and the GPU name.
 
 ### Reuse a loaded model
 
-For ordinary text-to-image jobs, Forward can keep one local CPP process and
+For text-to-image jobs, including UCache and tiled VAE, Forward can keep one local CPP process and
 its model context alive between images. The helper uses the shared library
 from build `999f489` beside `sd-cli`. It receives prompts and returns RGB
 pixels and previews through private pipes. No extra Python installation or
@@ -106,11 +130,31 @@ VAE and generate two images in one click. Look for `[CPP] Reusing model context.
 on the second image. Prompt, seed and sampler settings are sent for each
 image. Changing the checkpoint, VAE or LoRAs reloads the context. The process
 exits after 60 idle seconds, on cancellation or before a different backend
-needs the GPU. GPU prompt expansion may also release it between clicks.
+needs the GPU. On CUDA, Fooocus V2 prompt expansion can keep the CPP
+context between clicks when available memory covers the text model, a 30%
+margin and the inference reserve. If memory is tight, Forward releases the
+context. A CUDA out-of-memory error during expansion with a live context
+triggers one retry with the same seed after releasing CPP.
 
-Comparison runs always use the CLI for a cold start. Edits, Enhance, safety
-filtering and special CLI modes also use the existing paths. To measure a
-series without reuse, set `FOOOCUS_CPP_REUSE=0` before launching Forward.
+When the CPU copy of the Fooocus V2 expansion model is available, the helper
+session keeps it until the CPP process is released. Each prompt still expands
+with its own seed. Set `FOOOCUS_CPP_EXPANSION=0` to release this CPU copy
+between jobs while keeping prompt expansion enabled. Variation batches, Tiled
+Detail and standard masked edits can also share the CPP model. Each image or
+tile travels as lossless RGB followed by a single grayscale plane for a mask.
+The helper uses the same strength and schedule as the CLI. Fooocus head/patch
+edits, Image Prompt scripts, Enhance and safety filtering keep their existing paths.
+To disable reuse, set `FOOOCUS_CPP_REUSE=0` before launching Forward.
+
+Comparison runs always use the CLI for a cold start. The portable CUDA
+launcher now prints `[Compare]` counters for each pair by default. These
+include native UNet calls, CPP graph starts and reported weight uploads
+when available. The comparison log records `cpp_cfg_batch_confirmed` when
+the renderer reports joint CFG and `cpp_cfg_batch_unconfirmed` otherwise.
+The latter includes runs without verbose evidence. The KV launcher also
+records `cpp_kv_reused` when the cache reports hits. Debug logging to a temporary file can add overhead. Set
+`FOOOCUS_CPP_PROFILE=0` to benchmark without debug counters. Worker time
+covers both passes and setup. Total time also includes queuing and UI work.
 
 ### Measure CUDA performance
 
@@ -127,8 +171,9 @@ depends on available memory, storage and LoRAs. To isolate loading time,
 repeat with `Start-CPP.bat --no-mmap` and the same model, LoRAs, prompt, seed,
 steps and resolution. Compare the first step, sampling time and total time
 across several runs. Log labels are `cuda-mmap/native` and `cuda-mmap/cpp`
-by default, or `cuda/native` and `cuda/cpp` with the switch. Edits and Image
-Prompt keep their previous loading paths.
+by default, or `cuda/native` and `cuda/cpp` with the switch. Reused variation
+and Tiled Detail contexts honor the same setting. CLI edits and Image Prompt
+keep their previous loading paths.
 
 For a separate CUDA convolution test, run `Start-CPP.bat --conv-off`. This
 sets `--conv-direct auto,diffusion=off` for standard text-to-image jobs.
@@ -139,9 +184,407 @@ prompts, LoRAs, sampler, steps and resolution fixed. Leave UCache and tiled
 VAE off. The console estimates average step time after the first step from
 the CLI sampling timer and its first iteration rate. Check total time too.
 
+### Profile a reused CUDA model
+
+Run `Start-CPP.bat` with the CUDA package and select
+**stable-diffusion.cpp**. Generate two text-to-image results in one click
+with UCache, tiled VAE, Input Image and Enhance off. The shared-library
+path also requires an unfiltered job. For a second test with Fooocus V2,
+generate one more image within 60 seconds of completion. Check for
+`[CPP] Reusing model context.` and compare the first step, the mean of
+steps 2 through N and total time with unchanged settings.
+
+For the profile lines and the `-profile` run label, set the measurement
+environment before launching (a command prompt keeps both for the
+session):
+
+```text
+set FOOOCUS_CPP_PROFILE=1
+set GGML_CUDA_GRAPH_DEBUG=1
+```
+
+`FOOOCUS_CPP_PROFILE=1` adds `-profile` to the run
+label. The helper reports selected engine counters when available, including
+CFG batching, CLIP cache hits and weight uploads. Missing log events are
+inconclusive. Weight types describe checkpoint storage. Confirming Tensor
+Core use requires GPU hardware counters. The new diagnostics omit prompts.
+With one NVML device, the profiler samples device-wide GPU utilization,
+free memory and PCIe rates every 200 ms between the first and final steps.
+Other applications can affect these readings.
+
+For each image the profiler also prints one `transfers` line per job phase
+that moved weights: model load, prompt encoding, the first UNet call, later
+steps and VAE decoding. Each phase reports staged MiB, evictions, segments
+and workspace size where the engine reported them. A phase without reported
+counters stays absent instead of showing zero. Compare the first order of a
+launcher start with later orders: cold and warm runs attribute different
+amounts to the load and first-step phases, while later steps should stay
+stable. Segments and evictions in the later-steps phase indicate that the
+compute buffer plus resident weights exceed free VRAM during sampling.
+
+For kernel and transfer durations, optionally capture the CPP helper with
+CUDA tracing enabled in NVIDIA Nsight Systems. Export and inspect the capture
+locally. Durations are summed across the capture and may overlap.
+
+```text
+nsys export --type sqlite --output capture.sqlite capture.nsys-rep
+python tools/sd_cpp/cuda_trace.py capture.sqlite
+```
+
+### Evaluate launcher benchmarks
+
+The portable launchers start Fooocus with `--performance-log`, which appends
+one JSON line per order to `Fooocus/outputs/vergleich.jsonl`. The report
+tool reads that file, groups contiguous records per run label into launcher
+starts and reports the first order (cold, model load) separately from later
+orders (warm, reused context). It prints per-stage medians such as
+`sd_cpp_sample`, `sd_cpp_first_step` and `sd_cpp_step_mean`, a warm-only
+speedup, a fairness check over model, steps, CFG, sampler and resolution,
+and a repeat check that flags whether the same seed and workload produced
+identical image hashes across orders.
+
+```text
+python tools/performance_report.py Fooocus/outputs/vergleich.jsonl --baseline cuda-mmap-spectrum-light-profile --candidate cuda-mmap-int8-spectrum-light-profile
+```
+
+Keep the same model, LoRAs, prompt, fixed start seed and seed sequence across
+launchers, and restart the app for every variant. Cancelled or failed orders
+are excluded from the statistics. Fairness warnings mean the numbers are not
+comparable as they stand.
+
+If a run prints `[CPP stall] Ns without host progress`, the wall clock was
+paused on the host pipe while the engine kept sampling cleanly. The engine
+phase timers (`sample`, `steps 2-30 avg`) remain valid for the benchmark;
+ignore the polluted `Total time` of such a run. The marker names the gap
+length so stalls from antivirus scans, open Explorer windows on the outputs
+folder or background disk activity become measurable and attributable.
+
+### SDXL speed standard (SageAttention + Spectrum Light)
+
+**Der Standard: `Start-CPP.bat` startet direkt mit SageAttention + Spectrum Light.** Der Starter setzt `FOOOCUS_CPP_SPEED=sage-spectrum`, aber nur, wenn die Variable noch nicht definiert ist — wer sie selbst setzt, gewinnt. Gemessen auf der RTX 4060: 25,45 s warm (0,717 s/Schritt) gegen ~22,9 s Classic und ~34,7 s für den unmodifizierten CPP-Pfad. Die Engine behält die volle CFG-Führung. DPM++ 2M SDE oder Euler mit mindestens 12 Steps, UCache und tiled VAE aus.
+
+**Die verbleibenden Starter** (gemessen auf der RTX 4060, warm, 1152×896, 30 Steps, 2 LoRAs; Classic-Referenz ≈ 22–23 s):
+
+| Starter | Wirkung | Gemessen | Qualität |
+|---|---|---|---|
+| `Start-CPP.bat` | **Standard**: `sage-spectrum` als Default | 25,45 s warm (0,717 s/Schritt) | „ziemlich gut", modellabhängig |
+| `Start-CPP-Legacy.bat` | unmodifizierter Pfad, keine Speed-Experimente (`FOOOCUS_CPP_SPEED=none`) | ~34,7 s | gut (Engine-Referenz, Wiederherstellung) |
+
+**Wichtig: Die Qualität ist modellabhängig.** Beide Bausteine sind verlustbehaftete Näherungen (quantisierte Attention, vorhergesagte Schritte), und manche Modelle vertragen sie schlecht. Pro Modell einmal die Detail-Leiter laufen lassen (siehe „Diagnose fine-detail differences"): Sie rendert die Varianten seitenweise bei gleichem Seed — Standard (Referenz, ~34,7 s), Spectrum (28,66 s), Sage (29,4 s), Sage+Spectrum (25,45 s), INT8 (26,41 s), INT8+Spectrum — und zeigt sofort, welcher Baustein bei diesem Modell Qualität kostet. Fällt der Standard bei einem Modell durch, bleibt `Start-CPP-Legacy.bat`.
+
+Regeln für jede Messung: Backend **stable-diffusion.cpp** wählen, **2 Bilder** generieren, UCache und tiled VAE aus. **Compare SDXL misst immer den Standard-Pfad** — die Speed-Experimente sind dort bewusst aus. Nach jedem Lauf prüfen: Startbanner nennt den Modus, Profilzeilen bestätigen ihn (`sage=True`/`int8=True`, `Spectrum forecasts=5/30`).
+
+**Die übrigen Experimente sind Umgebungsvariablen.** Die früheren Einzel-Starter (Sage, Spectrum, Int8, Int8-Spectrum, Spectrum Medium/Bold, Speed, Conv-Off, VAE-Conv-Off, Linear-I8, I8-All, UNet-Q8, Unbatch-Kombinationen, 1247, KV, Graphs, Batch) sind entfallen; die Engine-Pfade laufen weiter über `FOOOCUS_CPP_*`. In einer Eingabeaufforderung vor dem Start setzen, dann `Start-CPP.bat` aufrufen:
+
+```text
+set FOOOCUS_CPP_SPEED=sage        (nur SageAttention)
+set FOOOCUS_CPP_SPEED=spectrum   (nur Spectrum Light)
+set FOOOCUS_CPP_SPEED=int8       (All-INT8-Attention)
+set FOOOCUS_CPP_SPEED=cfg60      (normale CFG nur in den ersten 60 %)
+set FOOOCUS_CPP_SPECTRUM=medium  (breiteres Forecast-Fenster)
+set FOOOCUS_CPP_UNBATCH=1        (CFG-Zweige getrennt)
+set FOOOCUS_CPP_QUANT=q8_0       (UNet-Gewichte quantisiert — LoRA-Strafe!)
+set FOOOCUS_CPP_LINEAR=i8        (INT8-GEMM, braucht q8_0-Gewichte)
+set FOOOCUS_CPP_CONV_DIRECT=off      (Diffusion auf im2col)
+set FOOOCUS_CPP_CONV_DIRECT=vae-off  (VAE-Decode auf im2col)
+set FOOOCUS_CPP_RUNTIME=cuda-1247    (offizielle 1247-Laufzeit)
+set FOOOCUS_CPP_KV=1             (KV-Cache-Paket)
+set FOOOCUS_CPP_GRAPHS=1         (Graphs-Build)
+set FOOOCUS_CPP_BATCH_CFG=1      (Batched CFG)
+set FOOOCUS_CPP_DETAIL_TEST=1    (Detail-Leiter, dazu FOOOCUS_CPP_SPEED=none)
+set FOOOCUS_CPP_PROFILE=1        (Mess-Zeilen und -profile-Label)
+set GGML_CUDA_GRAPH_DEBUG=1      (Engine-Profilzeilen)
+```
+
+Wer eine der Variablen dauerhaft will, ohne sie vor jedem Start zu tippen,
+kann sie in Windows als Benutzervariable setzen; `Start-CPP.bat` überschreibt
+nur `FOOOCUS_CPP_SPEED`, und auch das nur, wenn sie undefiniert ist.
+
+Technischer Hintergrund der beiden Standard-Bausteine:
+
+- **Spectrum Light** nutzt das optionale `spectrum-light`-Profil für Text-Jobs
+  mit Euler, Euler ancestral, DPM++ 2M oder DPM++ 2M SDE ab 12 Steps. Nur das
+  mittlere Drittel erlaubt Forecasts; ein festes Fenster von zwei verhindert
+  aufeinanderfolgende Forecasts. Bei 30 Steps sind die üblichen Forecast-
+  Positionen 11, 13, 15, 17 und 19 (`Spectrum forecasts=5/30`). Jeder Forecast
+  spart eine volle gebatchte UNet-Auswertung — und kann Qualität kosten.
+- **SageAttention** ([Upstream-Guide](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/docs/guides/sage_attention.md))
+  behält die volle CFG-Führung und fordert quantisierte Attention nur für die
+  Diffusion. GPUs unter SM80 behalten die automatische Attention; der Default
+  fällt dort auf Spectrum Light allein zurück. `sage` nutzt die automatische
+  Kernel-Auswahl, die auf SM89 mit einem CUDA-12.4+-Build die FP8-PV-Kernel
+  (SageAttention 2/2++) wählt und nie All-INT8; `int8` erzwingt den
+  All-INT8-Kernel (INT8-QK^T und unsigned×signed PV) und zeigte auf der
+  RTX 4060 Hauttexturverlust. Achte auf `sage=True` beim Modell-Laden.
+  Nicht unterstützte Layer können auf FlashAttention zurückfallen; auf kurzen
+  Sequenzen kann die Attention-Quantisierung mehr kosten als sie bringt.
+- **cfg60** nutzt normale CFG für die ersten 60 % der Steps (aufgerundet),
+  danach nur positive Konditionierung. Benötigt CFG über 1, mindestens 20
+  Steps und Euler, Euler ancestral, DPM++ 2M oder DPM++ 2M SDE. Feindetail
+  und Negative-Prompt-Befolgung können sich ändern — nicht Teil des Standards.
+
+Compare, image edits, Enhance and other jobs outside the regular model reuse
+path keep their existing settings. These experiments leave the local weights
+and the Fooocus UI unchanged.
+
+### Diagnose fine-detail differences against Fooocus Classic
+
+Classic applies two sampling-time modifications the CPP renderer does not:
+the anisotropic sharpness filter (`modules/patch.py`, `modules/anisotropic.py`)
+blends up to `0.001 x sharpness x progress` of a joint bilateral filtered
+positive prediction into the guidance, and `timed_adm` masks the ADM part of
+the SDXL embedding during the first `adm_scaler_end` fraction of steps. At
+CFG 4 with Adaptive CFG 7 the adaptive CFG mimic stays inactive.
+
+`FOOOCUS_CPP_DETAIL_TEST=1` activates the ladder. Set it together with
+`FOOOCUS_CPP_SPEED=none` before `Start-CPP.bat`; a command prompt keeps
+both for the session. Select
+**Compare SDXL (one pair)** as the generation backend and generate with a
+fixed seed, a fully written prompt without Fooocus V2 expansion, the same
+model, LoRAs, VAE, sampler, CFG and resolution. The comparison saves PNGs
+of Classic with Image Sharpness 2 and 0 plus the CPP speed ladder at one
+seed: standard, Spectrum Light, SageAttention, SageAttention + Spectrum
+Light, INT8 and INT8 + Spectrum Light (the Sage variants need SM80 and are
+skipped below). When
+`cuda/forward-detail.dll` from `build_windows.py --detail` is installed, two
+further variants run the Classic sharpness filter inside the CPP sampler
+(`forward-detail.patch`, mathematically equivalent to Classic's filter);
+without that DLL the six speed variants still run and the console says so.
+Read the ladder left to right: the first variant that visibly loses detail
+names the component that costs quality on this model, and the step before
+it is the fastest acceptable fallback.
+
+The two filter passes run on a separate Flash Attention host. Compare them
+with each other. INT8 runs on the stock CUDA library. A filter pass never
+uses INT8. The log checks filter use, INT8 activation and Spectrum forecasts.
+The first image of each context includes startup time.
+
+An optional texture report can help locate differences.
+
+```text
+python tools/detail_report.py classic-sharpness2.png cpp-spectrum.png --crop 384,256,384,384
+```
+
+The tool compares texture statistics per tile instead of pixels, because
+same-seed images from different backends are not aligned. It reports
+high-pass energy, edge strength and coherence. Coherence separates
+structured detail such as pores from incoherent grain. `--crop` restricts
+both images to a face region; the listed tiles give the coordinates for a
+100% zoom. Compare Classic sharpness 2 with each CPP variant, and Classic
+sharpness 2 with Classic sharpness 0 to see the filter's own contribution.
+
+### Spectrum forecast profiles
+
+The default `spectrum-light` stays the untouched reference (five of 30
+forecast steps). Two opt-in profiles widen the forecast region without ever
+chaining forecasts (the window stays at two, so a real evaluation always
+follows each forecast). They are environment values now — set
+`FOOOCUS_CPP_SPECTRUM` before `Start-CPP.bat`:
+
+| Profile (`FOOOCUS_CPP_SPECTRUM`) | Forecasts of 30 | Warmup | Exact tail |
+| --- | ---: | ---: | ---: |
+| `light` (default) | 5 | 10 | final third |
+| `medium` | 7 | 8 | final quarter |
+| `bold` | 9 | 8 | final sixth |
+
+Each extra forecast skips one full batched UNet evaluation (~0.8 s warm
+on the RTX 4060). Medium and Bold read the same steps, model and seed;
+compare their PNGs against Light at 100% zoom before adopting one. The
+profile also applies to the INT8+Spectrum and Sage+Spectrum speed
+combinations. Bold eats into the detail-critical
+tail: judge skin texture carefully.
+
+### Warm context idle timeout
+
+The reused model context is released after 60 idle seconds. Any non-CPP
+task (Classic, Compare, image edits) releases it immediately, so the
+hold only affects pauses inside the CPP backend. Set
+`FOOOCUS_CPP_IDLE` (15 to 900 seconds) to keep the warm context alive
+across pauses; `test_cuda.py` validates the value and prints the chosen
+timeout. The default stays 60.
+
+### Separate CFG branches (unbatched)
+
+The engine batches compatible CFG branches into one UNet call by
+default. Two same-day measurements on the RTX 4060 with SDXL at
+1152 x 896 show the opposite on this GPU: the batched call measured
+about 13 percent slower per step than two separate calls
+(1.028 s/step batched versus 0.894 s/step unbatched, identical model,
+LoRAs and resolution). The order of operations changes, the math does
+not: there is no quality trade-off.
+
+Set `FOOOCUS_CPP_UNBATCH=1` to opt out
+(CLI `--batched-cfg off`) — in a command prompt before `Start-CPP.bat`.
+The log marks the run with
+`[CPP speed] Separate CFG branches` and the label `-unbatch`; the
+profile line `CFG batch: confirmed` disappears. Combine it freely with
+every speed mode, UNet quantization or the convolution A/B. Note the
+same-day measurement: unbatching helped the plain standard path, but
+cost about one second on the Sage+Spectrum stack — the engine batches
+only compatible branches by itself.
+
+### Experimental UNet weight quantization
+
+**Measured on the RTX 4060 and rejected for LoRA workflows:** the q8_0
+conversion worked (no load staging, a single eviction warm), but with
+active LoRAs the engine cannot merge them into quantized weights and
+switches to `lora_mode=forward`, applying every LoRA as a runtime delta
+in each step. Result: 1.71-1.72 s per step versus 1.03 s for F16 with
+merged LoRAs — about 67 percent slower. The Python layer warns about
+this combination. `FOOOCUS_CPP_QUANT=q8_0` remains for
+LoRA-free experiments, where the MMQ kernels may still win.
+
+Technical background: the pinned engine converts matching tensors to
+another ggml weight type at load time (`--tensor-type-rules`).
+`FOOOCUS_CPP_QUANT=q8_0` quantizes only the diffusion UNet to `q8_0` via
+`^model\.diffusion_model\.=q8_0`: CLIP, the VAE and small
+precision-sensitive tensors keep their stored type. The conversion
+repeats on every cold context. Quantized UNet weights are also the
+prerequisite for the INT8 linear path, which `sd_ggml_requantize_i8_block()`
+only enables on quantized types — but with LoRAs active that combination
+inherits the same forward-mode penalty.
+
+### Experimental INT8 linear layers
+
+The pinned engine can run the diffusion linear layers with runtime
+quantized activations (`--linear-type diffusion=i8`): weights and
+activations rotate through a normalized Hadamard matrix before the
+INT32-accumulated GEMM. **The path requires quantized UNet weights** —
+`sd_ggml_requantize_i8_block()` only maps Q4/Q5/Q6/Q8/K-quants, so on F16
+weights the engine silently keeps the plain GEMM (the log warns
+`needs quantized weights`). Pair it with the UNet quantization above.
+
+Pair it with the UNet quantization above: `FOOOCUS_CPP_LINEAR=i8`
+enables the INT8 linear path on top of `FOOOCUS_CPP_QUANT=q8_0` —
+compare the two values separately to isolate the linear effect. Setting
+both plus `FOOOCUS_CPP_SPEED=int8-spectrum` reproduces the former
+I8-All combination. The label carries `-linear-i8`. Judge skin texture
+at a fixed seed before adopting it.
+
+### Experimental convolution A/B for Windows
+
+`FOOOCUS_CPP_CONV_DIRECT=off` (set before `Start-CPP.bat`) forces the
+diffusion UNet onto the im2col
+convolution path (CLI `--conv-direct
+auto,diffusion=off`). The automatic CUDA probe selects the direct
+kernels on this GPU; the upstream performance guide explicitly
+recommends comparing both paths because either can win depending on
+architecture and shapes. Batched CFG, speed modes and the profile
+instrumentation stay on. The log marks the run with
+`[CPP conv] Diffusion convolution forced to off` and the benchmark label
+`-conv-off`.
+
+`FOOOCUS_CPP_CONV_DIRECT=vae-off` runs the same A/B for the VAE only
+(`FOOOCUS_CPP_CONV_DIRECT=vae-off`, CLI `--conv-direct auto,vae=off`).
+On CUDA the automatic probe enables the direct convolution for every
+module without timing it, and the direct VAE decode allocates a
+3.7 GiB workspace — on an 8 GiB card the profile counted 9-10 eviction
+events during decode. The im2col path needs a smaller workspace and may
+decode faster despite the transform overhead. Diffusion keeps the
+automatic selection, sampling stays untouched; only the decode can
+change (and only in the last digits of the pixel values). Compare
+`vae_decode` of the second image against `Start-CPP.bat`; the label is
+`-conv-vae-off`.
+
+Run `Start-CPP.bat` twice with identical settings
+and two images each — once with `FOOOCUS_CPP_CONV_DIRECT=off` set in the
+prompt, once without; compare `steps 2-30 avg` and `sample` for the second
+image. `FOOOCUS_CPP_CONV_DIRECT=on` forces the direct kernels explicitly
+for the reverse arm. A fresh prompt restores the automatic selection.
+
+### Optional official master-1247 runtime
+
+`Fooocus-Forward-CPP-1247.zip` installs the official upstream release
+`master-1247-bb5af6a` (SHA-256 `e230487167ff7accbfdbe93dd905f5ffe2dda1b5d20151802b16c18d75fd8a32`)
+as a parallel `cuda-1247` folder. The installed `cuda` folder stays
+untouched. Four upstream commits follow the pinned `master-1243-999f489`:
+an F16/BF16 alignment fix, pinned host memory reclamation and pageable
+weight-upload staging, plus documentation and an FFmpeg fix. The bundled
+ggml (and therefore the CUDA kernels) is identical to the pin, so steady
+sampling speed should not change; the staging path of the first image
+may improve.
+
+Set `FOOOCUS_CPP_RUNTIME=cuda-1247` before `Start-CPP.bat` to select the
+folder. The log marks the run with `[CPP runtime] Using the pinned official
+build in cuda-1247` and the benchmark label `-cuda-1247`. Compare with
+`Start-CPP.bat` and identical settings, two images each. The value must
+name a `cuda*` folder next to the launcher and cannot be combined with
+the Graphs build.
+
+### Experimental CUDA Graphs build for Windows
+
+**One-time build environment (~6 GB, administrator rights), not present by
+default:** install the [Visual Studio 2022 Build
+Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with the "Desktop
+development with C++" workload (MSVC v143 and Windows 11 SDK) and the
+[CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12.8.0-download-archive)
+(express install is sufficient). Open an "x64 Native Tools Command Prompt
+for VS 2022" and confirm `cl`, `cmake --version`, `ninja --version` and
+`nvcc --version` all respond. No Visual Studio IDE is required.
+
+Use an x64 Visual Studio developer prompt with CMake, Ninja, CUDA 12.8
+and an existing portable CUDA installation. Obtain the
+[pinned ggml ZIP](https://codeload.github.com/leejet/ggml/zip/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3)
+as `ggml.zip` and the original Forward CUDA package. Check both hashes and
+tool availability first. Replace the example portable path as needed.
+
+```text
+python tools/sd_cpp/build_cuda_graphs.py ggml.zip SDXL-Test-CPP-CUDA12-999f489.zip C:\Forward --check
+```
+
+Omit `--check` to build the ggml CUDA backend with Graphs enabled.
+Use `--arch 89` for a local Ada-only build. Omit it for all supported SMs.
+The default parallelism is capped at four CPU jobs. Use `--jobs 2` to limit RAM use.
+The script probes the candidate before placing it in a new `cuda-graphs`
+folder. After a successful build, start `Start-CPP.bat` with
+`FOOOCUS_CPP_GRAPHS=1` set in the prompt and compare against a run
+without the variable, identical
+settings. The original `cuda` directory stays intact. A successful device
+probe alone does not establish a speedup or graph reuse.
+
+### Experimental SDXL text projection cache
+
+Extract the Windows KV add-on beside `run.bat`. Set `FOOOCUS_CPP_KV=1`
+before `Start-CPP.bat` on a
+single NVIDIA GPU (SM75 or newer) with the pinned CUDA 12 runtime. The launcher
+checks both executables for CUDA0. The regular starter keeps the stock CLI
+and DLL. The add-on uses the installed ggml CUDA kernels. It explicitly enables
+Flash Attention and direct convolution because its host build lacks the CUDA
+architecture probe. It does not include SageAttention or the inpaint companion.
+
+Select **Compare SDXL (one pair)** or plain CPP text generation. Keep tiled VAE
+and UCache off. Use the same model, LoRAs, seed, prompt, sampler and resolution
+with both launchers. Compare the sample time and the mean after step one.
+`[CPP KV] Reused projections` counts K and V graph operations replaced with
+saved tensors. Version 2 also reports tokens and reused projections per slot.
+Slots follow arrival order. A standard 70-block SDXL UNet with two distinct
+fixed contexts and 30 separate CFG passes per branch can reuse 4,060 projections
+per slot after the initial pass. Skips report the token budget or slot limit.
+Zero indicates no observed reuse. All denoising steps and both CFG branches
+still run. Look for the `cuda-mmap-kv2` label in comparison logs.
+
+The patch caches the projections of unchanged SDXL text embeddings only.
+It compares shape and every byte and stores up to two contexts, with a combined
+limit of 770 tokens including the batch dimension. It reuses the FP16 buffers
+already prepared for Flash Attention. Manual attention keeps its original path.
+For SDXL base the cached data can occupy about 245 MiB plus temporary allocations.
+At 154 + 385 tokens the cached data alone uses about 171 MiB. This can slow
+down a GPU under memory pressure. Dynamic LoRA adapters bypass the cache.
+Merged LoRAs belong to the same model runner and can use it. Ending that
+runner releases its device cache. Revert by restarting with `Start-CPP.bat`.
+
+To rebuild, follow the Windows companion instructions below and add `--kv`
+to `build_windows.py`. Copy the matching CPU ggml plugin next to the new
+binaries to run `python tools/sd_cpp/check_kv.py path/to/forward-kv.exe`.
+This test compares reduced random UNet outputs with caching off and on
+using the same executable. Add `--benchmark` for four 30-step CPU runs
+with the DPM++ 2M SDE Brownian tree sampler and 154/385-token contexts.
+This synthetic test cannot predict CUDA speed or full SDXL output quality.
+
 ### Optional CUDA batched CFG experiment
 
-Use `Start-CPP-Batch.bat` for a separate experiment with the same CUDA files.
+Set `FOOOCUS_CPP_BATCH_CFG=1` before `Start-CPP.bat` for a separate
+experiment with the same CUDA files.
 Use a nonempty negative prompt, default VAE, Karras, CFG above 1 and
 `dpmpp_2m_sde_gpu`, `dpmpp_2m` or `euler`. Keep UCache and tiled VAE off.
 Other settings, image edits and Image Prompt follow the existing paths.
@@ -296,6 +739,9 @@ in the configured VAE folder must be a local `.safetensors` file.
   numbered frames from a private temporary directory, including the last
   frames on exit. Slow clients may skip older frames. **Disable Preview**,
   **Black Out NSFW** and comparison mode suppress live previews.
+  By default SDXL sends a projected preview every step at 1/8 width and height.
+  Set `FOOOCUS_CPP_PREVIEW_INTERVAL=2` or `3` for fewer frames. Progress still
+  updates every step. DGL scripts and the Fooocus edit companion keep interval 1.
 - **stable-diffusion.cpp** and **Compare SDXL** both offer **CPP UCache**,
   off by default. It reuses model predictions during the middle 20–80% of
   sampling (threshold 0.25). This can save time and change details, even at
@@ -305,7 +751,9 @@ in the configured VAE folder must be a local `.safetensors` file.
   after a warm-up run. The performance log marks runs that requested caching
   with the `cpp_ucache_enabled` counter. Compare applies this option only
   to the CPP pass. Turn it off for an uncached baseline. The console reports
-  how many steps UCache actually skipped when the CLI provides that count.
+  how many steps UCache actually skipped when the runtime provides that count.
+  Forward uses a conservative reuse threshold of 0.25 (upstream default 1.0)
+  and limits reuse to the 20–80% window in both the CLI and the DLL.
 
 ### Image Prompt files
 
@@ -419,10 +867,9 @@ Importing image metadata never selects an executable.
 - Check repeated Fooocus → sd-cli → Fooocus transitions, cancellation, failure
   recovery, cold and warm timings and peak memory with real checkpoints before
   changing the default. Keep the native path for all existing advanced workflows.
-- Keep other model families on hold while SDXL features are being ported.
-  Check real inpaint edges, outpaint seams, LoRAs, VAE color and Enhance results
+- Check real inpaint edges, outpaint seams, LoRAs, VAE color and Enhance results
   on CPU and Vulkan with installed weights.
 - Use native Fooocus for mixed Image Prompt edits, PyraCanny, CPDS, regional
-  boxes, refiner switches, non-SAM Enhance detectors, Hyper-SD, FreeU, DeepCache,
+  boxes, SDXL refiners, non-SAM Enhance detectors, Hyper-SD, FreeU, DeepCache,
   ToMeSD and alternative guidance. The current CLI interface does not expose
   all the required conditioning, scheduling and model hooks.

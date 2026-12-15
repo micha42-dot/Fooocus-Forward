@@ -1,5 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
+if not defined FOOOCUS_CPP_SPEED set "FOOOCUS_CPP_SPEED=sage-spectrum"
 pushd "%~dp0" || exit /b 1
 set "BACKEND=cuda"
 set "OPTION="
@@ -28,6 +29,10 @@ if not defined PY (
     exit /b 1
 )
 echo Python: "%PY%"
+if "%FOOOCUS_CPP_SPEED%"=="sage-spectrum" (
+    echo [CPP speed] Default: SageAttention and Spectrum Light. Use DPM++ 2M SDE or Euler with at least 12 steps.
+    echo [CPP speed] Image details may change. Start-CPP-Legacy.bat runs the unmodified standard path.
+)
 "%PY%" -B -s "test_%BACKEND%.py" %BACKEND% %OPTION%
 set "RC=%ERRORLEVEL%"
 popd

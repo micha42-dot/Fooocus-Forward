@@ -715,6 +715,11 @@ def worker(queue):
             if task.get('renderer') == sd_cpp.SD_CPP:
                 d = [field for field in d if field[1] not in (
                     'sharpness', 'adm_guidance', 'adaptive_cfg', 'refiner_switch', 'refiner_swap_method')]
+                if 'cpp_switch' in task:
+                    d.append(('Refiner Switch', 'refiner_switch', task['cpp_switch'] / sampling_steps))
+                    d.append(('CPP refiner', 'cpp_refiner', f"{task['cpp_refiner']} at step {task['cpp_switch']}"))
+                if task.get('cpp_speed'):
+                    d.append(('CPP speed', 'cpp_speed', task['cpp_speed']))
                 if task.get('cpp_ucache'):
                     d.append(('CPP UCache', 'cpp_ucache', True))
                 if task.get('cpp_tiled_vae'):
@@ -723,6 +728,8 @@ def worker(queue):
                     d.append(('Image operation', 'image_operation', task['image_operation']))
                     if 'strength' in task:
                         d.append(('Denoising strength', 'denoising_strength', task['strength']))
+            if task.get('detail_label'):
+                d.append(('Detail comparison', 'detail_label', task['detail_label']))
             if task.get('renderer'):
                 d.append(('Generation backend', 'renderer', task['renderer']))
             metadata_parser = None
@@ -1544,14 +1551,21 @@ def worker(queue):
         job.comparison_id = uuid.uuid4().hex
         job.comparison_times = []
         job.renderer = sd_cpp.NATIVE
-        job.sharpness = 0
-        job.adm_scaler_positive = job.adm_scaler_negative = 1.
-        job.adm_scaler_end = 0.
-        job.adaptive_cfg = job.cfg_scale
+        if getattr(job, 'detail_test', False):
+            from modules.sd_cpp_detail import classic_pair
+            prepared = classic_pair(prepared)
+            job.image_number = 2
+            job.sharpness = 2
+        else:
+            job.sharpness = 0
+            job.adm_scaler_positive = job.adm_scaler_negative = 1.
+            job.adm_scaler_end = 0.
+            job.adaptive_cfg = job.cfg_scale
         job.disable_preview = True
         job.uov_method = job.uov_method.casefold()
         tasks, _, _ = prepared
-        tasks[0]['renderer'] = sd_cpp.NATIVE
+        for task in tasks:
+            task['renderer'] = sd_cpp.NATIVE
 
         # Both timings should include loading the model, even after a regular Fooocus run.
         inpaint_worker.current_task = None
@@ -1656,7 +1670,8 @@ def worker(queue):
             renderer = args_manager.args.sd_cpp_inpaint if current.fooocus else cli
             return sd_cpp.render(renderer, current, cancelled, progress, preview=None if hide else progress,
                                  on_start=performance_metrics.track_renderer, warn=job.warn,
-                                 record_stage=performance_metrics.record_stage)
+                                 record_stage=performance_metrics.record_stage,
+                                 record_counter=performance_metrics.record_counter)
 
         if cancelled():
             raise sd_cpp.Cancelled()
@@ -1671,6 +1686,8 @@ def worker(queue):
         if cancelled():
             raise sd_cpp.Cancelled()
         if modules.config.default_black_out_nsfw or job.black_out_nsfw:
+            if request.test_speed is not None:
+                sd_cpp.session.release()
             image = default_censor([image])[0]
         return image
 
@@ -1686,16 +1703,31 @@ def worker(queue):
             job.cpp_expansion = False
             return
         from extras.expansion import FooocusExpansion
-        if (sd_cpp.session.process is not None
-                and ldm_patched.modules.model_management.text_encoder_device().type != 'cpu'):
-            sd_cpp.session.release()
-        model = pipeline.final_expansion or FooocusExpansion()
+        model = pipeline.final_expansion or sd_cpp.session.take_expansion()
+        if model is None:
+            model = FooocusExpansion()
+        else:
+            print('[CPP] Reusing Fooocus V2 expansion model.', flush=True)
+        if sd_cpp.session.process is not None:
+            sd_cpp.session.before_expansion(model.patcher, ldm_patched.modules.model_management)
         for task in tasks:
             if job.last_stop == 'stop':
                 break
             if task['task_prompt']:
-                task['expansion'] = model(task['task_prompt'], task['task_seed'])
+                for attempt in range(2):
+                    try:
+                        task['expansion'] = model(task['task_prompt'], task['task_seed'])
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        if attempt or sd_cpp.session.process is None:
+                            raise
+                        # Retry after freeing both the CPP context and the exception traceback.
+                        sd_cpp.session.release()
                 task['positive'].append(task['expansion'])
+        if model.patcher.offload_device.type == 'cpu':
+            # logits_bias is held outside the model managed by Fooocus.
+            model.logits_bias = model.logits_bias.cpu()
+            return model
 
     def enhance_cpp(job, cli, request, source, image, stages, start, span):
         from dataclasses import replace
@@ -1756,10 +1788,14 @@ def worker(queue):
                         or async_task.vae_name != flags.default_vae):
             raise sd_cpp.BackendError('Comparison requires text to image with the built-in VAE.')
         if (async_task.base_model_name == external_api.API_BASE_MODEL
-                or parse_composition(async_task.composition)['enabled']
-                or async_task.refiner_model_name != 'None'):
-            raise sd_cpp.BackendError(
-                'Use a local SDXL model. Disable boxes and the refiner.')
+                or parse_composition(async_task.composition)['enabled']):
+            raise sd_cpp.BackendError('Use a local model and disable boxes.')
+        from modules import sd_cpp_sd1
+        model, sd1, refiner = sd_cpp_sd1.checkpoints(async_task, modules.config.paths_checkpoints, compare)
+        if (sd1 or refiner) and Performance.has_restricted_features(async_task.performance_selection):
+            raise sd_cpp.BackendError('Use Speed, Quality or Quality 10 with SD 1.5 or a CPP refiner.')
+        import os
+        detail = compare and os.environ.get('FOOOCUS_CPP_DETAIL_TEST') == '1'
         if (async_task.performance_selection in (Performance.LIGHTNING, Performance.EXTREME_SPEED) and not compare):
             mode = async_task.performance_selection
             async_task.performance_loras = [(mode.lora_filename(), 1.)]
@@ -1774,11 +1810,11 @@ def worker(queue):
                 'Select Standard guidance. Disable FreeU, DeepCache and ToMeSD.')
         if async_task.translate_prompts:
             raise sd_cpp.BackendError('Disable online translation for the local sd-cli test.')
-        async_task.cpp_expansion = fooocus_expansion in async_task.style_selections and not compare
+        async_task.cpp_expansion = fooocus_expansion in async_task.style_selections and not (compare or sd1)
         if fooocus_expansion in async_task.style_selections:
             async_task.style_selections.remove(fooocus_expansion)
-            if compare:
-                async_task.warn('Fooocus V2 prompt expansion is skipped during comparison.')
+            if compare or sd1:
+                async_task.warn('Fooocus V2 prompt expansion is skipped for Compare and SD 1.5 base models.')
         if compare:
             async_task.image_number = 1
         vae = None
@@ -1816,15 +1852,27 @@ def worker(queue):
             async_task, async_task.prompt, async_task.negative_prompt, async_task.image_number,
             async_task.disable_seed_increment, bool(async_task.style_selections) and not image_only)
         tasks, loras, _ = prepared
+        if sd1:
+            # The portable launcher enables the SDXL offset LoRA by default.
+            compatible = [(name, weight) for name, weight in loras
+                          if os.path.basename(name).lower() != 'sd_xl_offset_example-lora_1.0.safetensors']
+            if len(compatible) != len(loras):
+                async_task.warn('Skipped the SDXL offset LoRA for the SD 1.5 base.')
+            loras = compatible
         if image_only:
             for task in tasks:
                 task['styles'] = []
+        expansion = None
         if async_task.cpp_expansion and not upload and (edit is None or not edit.direct):
-            expand_cpp_prompts(async_task, tasks)
+            expansion = expand_cpp_prompts(async_task, tasks)
         if '<lora:' in async_task.prompt:
             sd_cpp.check_inline_loras(async_task.prompt, modules.config.lora_filenames, loras)
         adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
-        model = sd_cpp.sdxl_checkpoint(async_task.base_model_name, modules.config.paths_checkpoints)
+        refiner_loras = ()
+        if adapters:
+            from modules.sd_cpp_loras import route
+            loras, adapters, refiner_loras = route(loras, adapters, sd1, refiner, async_task.warn)
+            prepared = tasks, loras, prepared[2]
         width, height = map(int, async_task.aspect_ratios_selection.replace('×', ' ').split()[:2])
         steps, switch, width, height = apply_overrides(async_task, async_task.steps, height, width)
         ucache = async_task.cpp_ucache
@@ -1834,15 +1882,41 @@ def worker(queue):
         tiled_vae = async_task.cpp_tiled_vae and not async_task.input_image_checkbox
         if async_task.cpp_tiled_vae and not tiled_vae:
             async_task.warn('CPP tiled VAE only applies to text to image. Input Image keeps its own decode settings.')
+        # The stock DLL accepts grayscale masks. Fooocus head/patch needs its own companion.
+        reuse_edit = (edit is not None and not edit.direct and not edit.fooocus
+                      and (edit.mask is not None or edit.tiled or (not edit.upscale and len(tasks) > 1)))
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
             loras=adapters, vae=vae, image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
-            trace_cfg=compare, reuse=not (compare or async_task.input_image_checkbox or async_task.enhance_checkbox
-                                         or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
+            sd1=sd1, trace_cfg=compare, reuse=(not async_task.input_image_checkbox or reuse_edit) and not (
+                compare or async_task.enhance_checkbox or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
             for t in tasks]
         if edit is not None and not edit.direct:
             requests = [edit.request(request) for request in requests]
+        tails = []
+        if refiner:
+            from dataclasses import replace
+            if refiner.sd1:
+                pairs = [sd_cpp_sd1.split(req, refiner.path, switch, refiner_loras) for req in requests]
+                requests, tails = zip(*pairs)
+                for tail in tails:
+                    tail.arguments()
+                bridge = 'SD 1.5 via RGB'
+            else:
+                requests = [replace(req, xl_refiner=refiner.path, xl_switch=switch) for req in requests]
+                bridge = 'SDXL joint'
+                if os.environ.get('FOOOCUS_CPP_SPEED') in ('spectrum', 'int8-spectrum', 'sage-spectrum'):
+                    async_task.warn('Spectrum Light needs one denoiser. Disabled for the joint SDXL refiner.')
+            print(f'[CPP] SDXL {switch} steps -> {bridge} {steps - switch} steps. '
+                  f'LoRAs base={len(adapters)}, refiner={len(refiner_loras)}.', flush=True)
+        if detail:
+            from modules.sd_cpp_detail import variants
+            capability = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+            tasks, requests = variants(cli, requests[0], tasks[0], capability)
+            async_task.detail_test = True
+            async_task.output_format = 'png'
+            async_task.generate_image_grid = False
         if not upload and (edit is None or not edit.direct):
             for request in requests:
                 request.arguments()  # Validate the batch before releasing the active model.
@@ -1853,9 +1927,13 @@ def worker(queue):
         apply_patch_settings(async_task)
         inpaint_worker.current_task = None
         pipeline.release_models()
+        if expansion is not None and (not requests or not requests[0].reuse or expansion.patcher.current_device.type != 'cpu'):
+            expansion = None
         if not (edit and edit.direct) and not upload and sd_cpp.session.process is None:
             sd_cpp.report_vram(torch.cuda, sd_cpp.SD_CPP, async_task.warn)
         if compare:
+            if detail:
+                async_task.image_number = len(tasks)
             performance_metrics.begin_generation(async_task)
             cpp_started = time.perf_counter()
         performance_metrics.record_prompts(tasks)
@@ -1869,6 +1947,9 @@ def worker(queue):
         if upload:
             height, width = async_task.enhance_input_image.shape[:2]
             steps = 0
+        if refiner:
+            performance_metrics.update_workload(refiner_swap='CPP ' + bridge, refiner_steps=steps - switch,
+                                                base_loras=len(adapters), refiner_loras=len(refiner_loras))
         if stages:
             performance_metrics.update_workload(enhance_stages=len(stages))
         if edit is not None:
@@ -1883,6 +1964,25 @@ def worker(queue):
         performance_metrics.update_workload(resolution=f'{width}x{height}', steps=steps, switch=switch,
                                             loras=[[str(name), float(weight)] for name, weight in loras])
         manager = ldm_patched.modules.model_management
+        bridged = {}
+        if tails:
+            # Render every SDXL pass first, then every SD 1.5 pass. Each phase
+            # keeps one warm context instead of reloading both models for every
+            # image of the order. A stop during the bases is reported by the
+            # main loop like any other cancellation.
+            covered = 100 * switch / steps
+            stopped = False
+            for index, request in enumerate(requests):
+                label = f'image {index + 1}/{len(requests)} SDXL'
+                try:
+                    bridged[index] = render_cpp_pass(async_task, cli, request, None,
+                                                    covered * index / len(requests),
+                                                    covered / len(requests), label)
+                except sd_cpp.Cancelled:
+                    stopped = True
+                    break
+            if not stopped:
+                sd_cpp.session.release()
         for index, (task, request) in enumerate(zip(tasks, requests)):
             started = time.perf_counter()
             span = 100 / len(tasks) / (len(stages) + int(not upload))
@@ -1895,9 +1995,25 @@ def worker(queue):
                     yield_result(async_task, image, 0, async_task.black_out_nsfw, True,
                                  async_task.disable_intermediate_results)
                 else:
-                    image = render_cpp_pass(async_task, cli, request, edit, start, span,
-                                            f'image {index + 1}/{len(tasks)}')
+                    label = task.get('detail_label', f'image {index + 1}/{len(tasks)}')
+                    if tails:
+                        # The SDXL passes above already filled the first
+                        # switch/steps fraction of the progress bar.
+                        if index not in bridged:
+                            raise sd_cpp.Cancelled()
+                        covered = 100 * switch / steps
+                        tail_start = covered + (100 - covered) * index / len(tasks)
+                        tail = replace(tails[index], init_image=bridged[index])
+                        image = render_cpp_pass(async_task, cli, tail, None, tail_start,
+                                                (100 - covered) / len(tasks), label + ' SD 1.5')
+                    else:
+                        image = render_cpp_pass(async_task, cli, request, edit, start, span, label)
+                    if refiner:
+                        task.update(cpp_switch=switch, cpp_refiner=bridge)
                     task.update(sampling_steps=steps, renderer=sd_cpp.SD_CPP)
+                    if request.speed_mode:
+                        task['cpp_speed'] = (f'CFG through step {request.cfg_cutoff}/{steps}, then CFG 1'
+                                             if request.cfg_cutoff else sd_cpp.SPEED_LABELS[request.speed_mode])
                     if request.ucache:
                         task['cpp_ucache'] = True
                     if tiled_vae:
@@ -1911,7 +2027,9 @@ def worker(queue):
                     log_options = {'persist_image': False} if stages and async_task.save_final_enhanced_image_only else {}
                     paths = save_and_log(async_task, height, [image], task, bool(task.get('expansion')),
                                          width, loras, **log_options)
-                    if compare:
+                    if detail:
+                        print(f'[Detail] {label} {time.perf_counter() - started:.2f}s', flush=True)
+                    elif compare:
                         async_task.comparison_times.append((sd_cpp.SD_CPP, time.perf_counter() - cpp_started))
                     start += span
                     yield_result(async_task, paths, int(start), async_task.black_out_nsfw, False,
@@ -1930,6 +2048,8 @@ def worker(queue):
                 continue
             finally:
                 performance_metrics.record_stage('sd_cpp', time.perf_counter() - started)
+        if expansion is not None:
+            sd_cpp.session.keep_expansion(expansion)
 
     def handler(async_task: AsyncTask, prepared_prompts=None):
         preparation_start_time = time.perf_counter()
@@ -2267,6 +2387,9 @@ def worker(queue):
         persist_image = not async_task.should_enhance or not async_task.save_final_enhanced_image_only
 
         for current_task_id, task in enumerate(tasks):
+            if 'detail_sharpness' in task:
+                async_task.sharpness = patch_settings[pid].sharpness = task['detail_sharpness']
+                progressbar(async_task, current_progress, task['detail_label'])
             progressbar(async_task, current_progress, f'Preparing task {current_task_id + 1}/{async_task.image_number} ...')
             execution_start_time = time.perf_counter()
 
@@ -2583,6 +2706,7 @@ def worker(queue):
 
     while True:
         task = queue.take()
+        worker_start = time.perf_counter()
         status = 'complete'
         if task.renderer != sd_cpp.COMPARE:
             performance_metrics.begin_generation(task)
@@ -2618,6 +2742,12 @@ def worker(queue):
         finally:
             if status == 'complete' and (task.interrupted or task.last_stop):
                 status = 'cancelled'
+            pair = getattr(task, 'comparison_times', ())
+            if len(pair) == 2:
+                elapsed = time.perf_counter() - worker_start
+                native, cpp = pair[0][1], pair[1][1]
+                print(f'[Compare] Worker={elapsed:.2f}s, Fooocus={native:.2f}s, CPP={cpp:.2f}s, '
+                      f'setup and switching={elapsed - native - cpp:.2f}s', flush=True)
             queue.finish(task)
             performance_metrics.finish_generation(status)
             if pid in modules.patch.patch_settings:

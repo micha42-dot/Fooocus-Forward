@@ -1,0 +1,104 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -342,6 +342,7 @@
+         set(BUILD_SHARED_LIBS OFF)
+     endif()
+     add_library(${SD_LIB} SHARED ${SD_LIB_SOURCES})
++    set_target_properties(${SD_LIB} PROPERTIES PREFIX "" OUTPUT_NAME "forward-detail")
+     add_definitions(-DSD_BUILD_SHARED_LIB)
+     target_compile_definitions(${SD_LIB} PRIVATE -DSD_BUILD_DLL)
+     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+--- a/src/dgl/ops/predictor.cpp
++++ b/src/dgl/ops/predictor.cpp
+@@ -1,6 +1,11 @@
+ #include "dgl/ops/predictor.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#include "core/parallel.h"
+ 
+ #include "dgl/models/animatediff.h"
+ #include "dgl/models/circular_axes.h"
+@@ -13,6 +18,53 @@
+ #include "runtime/sample-cache.h"
+ 
+ namespace sd::dgl::ops {
++    // Classic Fooocus joint bilateral filter on the positive residual (C,H,W).
++    // Only the difference of the normalized guidance enters the range kernel.
++    static void forward_detail(float* cfg, const float* x, const float* pos,
++                               int w, int h, float gain) {
++        const int n = w * h;
++        double mean = 0, variance = 0;
++        for (int i = 0; i < 4*n; ++i)
++            mean += pos[i];
++        mean /= 4*n;
++        std::vector<float> eps(4*n);
++        for (int i = 0; i < 4*n; ++i) {
++            variance += (pos[i] - mean) * (pos[i] - mean);
++            eps[i] = x[i] - pos[i];
++        }
++        const float inv = 1.f / (std::sqrt(variance / (4*n - 1)) + 1e-5);
++        auto reflect = [](int i, int size) {
++            return i < 0 ? -i : (i >= size ? 2*size - 2 - i : i);
++        };
++        std::vector<int> columns(w+12);
++        for (int i = -6; i < w+6; ++i)
++            columns[i+6] = reflect(i, w);
++        sd::parallel_for(0, h, 2, [&](int64_t first, int64_t last) {
++            for (int y = first; y < last; ++y) {
++                for (int col = 0; col < w; ++col) {
++                    const int p = y*w + col;
++                    float total = 0, sum[4] = {};
++                    for (int dy = -6; dy <= 6; ++dy) {
++                        const int row = w * reflect(y+dy, h);
++                        for (int dx = -6; dx <= 6; ++dx) {
++                            const int q = row + columns[col+dx+6];
++                            float d = 0;
++                            for (int c = 0; c < 4; ++c)
++                                d += std::abs(pos[q+c*n] - pos[p+c*n]);
++                            d *= inv;
++                            const float a = std::exp(-(dx*dx + dy*dy + d*d) / 18.f);
++                            total += a;
++                            for (int c = 0; c < 4; ++c)
++                                sum[c] += a * eps[q+c*n];
++                        }
++                    }
++                    for (int c = 0; c < 4; ++c)
++                        cfg[p+c*n] += gain * (eps[p+c*n] - sum[c] / total);
++                }
++            }
++        });
++    }
++
+     float GuidanceBranches::scale_at(int step) const {
+         const auto index = static_cast<size_t>(step - 1);
+         return index < scale_schedule.size() ? scale_schedule[index] : scale;
+@@ -587,6 +639,25 @@
+             if (scale == 1.f)
+                 return {{}, pos};
+             const auto& neg = denoised(*branches.negative);
++            const char* detail = std::getenv("FOOOCUS_CPP_DETAIL");
++            if (detail && std::strcmp(detail, "2") == 0 && x_.dim() == 4 &&
++                x_.shape()[3] == 1 && x_.shape()[2] == 4 && x_.shape()[0] > 6 && x_.shape()[1] > 6) {
++                const auto* a = std::get_if<ModelPredictor>(&active_branch(*branches.positive).node);
++                const auto* b = std::get_if<ModelPredictor>(&active_branch(*branches.negative).node);
++                if (a && b && &a->dit() == &b->dit() && a->dit().version() == VERSION_SDXL &&
++                    !a->controls && !b->controls && !a->ip_adapters && !b->ip_adapters &&
++                    !a->model->motion && !b->model->motion && a->references.empty() && b->references.empty() &&
++                    a->condition.c_concat.empty() && b->condition.c_concat.empty()) {
++                    const float t = execution_.resources_->parameterization.timestep(sigma_);
++                    const float alpha = 0.002f * std::clamp(1.f - t / 999.f, 0.f, 1.f);
++                    if (alpha > 0) {
++                        auto result = neg + (pos - neg) * scale;
++                        forward_detail(result.data(), x_.data(), pos.data(), x_.shape()[0], x_.shape()[1], scale * alpha);
++                        LOG_INFO("Forward detail applied");
++                        return {{}, std::move(result)};
++                    }
++                }
++            }
+             return {{}, neg + (pos - neg) * scale};
+         }
+ 

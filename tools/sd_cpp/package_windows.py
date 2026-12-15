@@ -30,8 +30,7 @@ def launchers(backend='cuda'):
     files = {f'test_{backend}.py': (HERE / 'portable_start.py').read_bytes()}
     if backend == 'cuda':
         files['Start-CPP.bat'] = files['Start-CUDA.bat'] = bat
-        batch = (HERE / 'Start-CPP-Batch.bat').read_text(encoding='ascii')
-        files['Start-CPP-Batch.bat'] = batch.replace('\n', '\r\n').encode('ascii')
+        files['Start-CPP-Legacy.bat'] = (HERE / 'Start-CPP-Legacy.bat').read_text('ascii').replace('\n', '\r\n').encode('ascii')
     else:
         files['Start-Vulkan.bat'] = bat
     return files

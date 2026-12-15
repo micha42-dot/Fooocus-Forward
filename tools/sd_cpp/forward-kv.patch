@@ -1,0 +1,192 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -342,6 +342,7 @@
+         set(BUILD_SHARED_LIBS OFF)
+     endif()
+     add_library(${SD_LIB} SHARED ${SD_LIB_SOURCES})
++    set_target_properties(${SD_LIB} PROPERTIES PREFIX "" OUTPUT_NAME "forward-kv")
+     add_definitions(-DSD_BUILD_SHARED_LIB)
+     target_compile_definitions(${SD_LIB} PRIVATE -DSD_BUILD_DLL)
+     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -75,6 +75,8 @@
+ };
+ 
+ struct GGMLRunnerContext {
++    int forward_text_hits = 0;
++    int forward_text_slot = -1;  // Local to the active SDXL UNet runner.
+     ggml_backend_t backend                                           = nullptr;
+     ggml_context* ggml_ctx                                           = nullptr;
+     ggml_cgraph* graph                                               = nullptr;
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <functional>
++#include <string>
+ #include <vector>
+ 
+ #include "core/ggml_extensions.h"
+@@ -207,7 +208,8 @@
+                                     SDAttentionType attn_type   = SDAttentionType::DEFAULT,
+                                     float kv_scale              = 1.0f,
+                                     bool* used_flash_attn       = nullptr,
+-                                    int64_t sparse_exact_prefix = -1);
++                                    int64_t sparse_exact_prefix = -1,
++                                    const std::string* text_key = nullptr);
+ 
+ struct GGMLAttentionTile {
+     ggml_tensor* input;  // contiguous rows of inputs[input_index]
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -726,7 +726,8 @@
+                                     SDAttentionType attn_type,
+                                     float kv_scale,
+                                     bool* used_flash_attn,
+-                                    int64_t sparse_exact_prefix) {
++                                    int64_t sparse_exact_prefix,
++                                    const std::string* text_key) {
+     auto ctx     = runner_ctx->ggml_ctx;
+     auto backend = runner_ctx->backend;
+     if (runner_ctx->attn_scale > 0.f) {
+@@ -809,8 +810,17 @@
+         if (!ggml_backend_supports_op(backend, v_f16)) {
+             v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, v_in), GGML_TYPE_F16);
+         }
+-        v_in = v_f16;
+-        v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
++        // Cache only the exact F16 buffers consumed by Flash Attention. On a
++        // hit the fresh projection and cast nodes are unreachable from out,
++        // so ggml doesn't execute them. Preserve the FP32 manual fallback.
++        ggml_tensor* saved_k = text_key ? runner_ctx->load_cache_tensor(*text_key + ".k") : nullptr;
++        ggml_tensor* saved_v = text_key ? runner_ctx->load_cache_tensor(*text_key + ".v") : nullptr;
++        const bool reuse = saved_k && saved_v;
++        if (reuse) {
++            k_in  = saved_k;
++            v_f16 = saved_v;
++        }
++        v_in = ggml_reshape_3d(ctx, v_f16, v_f16->ne[0], L_k, n_kv_head * N);
+ 
+         if (mask_in != nullptr) {
+             // ggml_flash_attn_ext expects the mask as a contiguous F16 tensor shaped
+@@ -828,9 +838,21 @@
+             mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
+         }
+ 
+-        auto out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++        // A shorter, newly cached branch can follow an over-budget branch.
++        // ggml's allocator checks sizes and node counts but not changes to
++        // GGML_TENSOR_FLAG_OUTPUT. Give capture graphs a distinct topology
++        // with a zero-copy view so their live outputs cannot be overwritten.
++        auto flash_k = text_key && !reuse ? ggml_reshape_3d(ctx, k_in, k_in->ne[0], k_in->ne[1], k_in->ne[2]) : k_in;
++        auto out = ggml_flash_attn_ext(ctx, q_in, flash_k, v_in, mask_in, scale / kv_scale, 0, 0);
+         if (!ggml_backend_supports_op(backend, out)) {
+             return nullptr;
++        }
++        if (reuse) {
++            runner_ctx->forward_text_hits += 2;
++        } else if (text_key) {
++            // Persist the cast itself, not its view (which would copy via host).
++            runner_ctx->persist_cache_tensor(*text_key + ".k", k_in);
++            runner_ctx->persist_cache_tensor(*text_key + ".v", v_f16);
+         }
+         ggml_prec_set_acc(out, GGML_PREC_F32);
+         if (kv_scale != 1.0f) {
+--- a/src/model/common/block.hpp
++++ b/src/model/common/block.hpp
+@@ -378,7 +378,14 @@
+         if (xtra_dim) {
+             context->ne[0] = 320;  // reset dim to orig
+         }
+-        x = ggml_ext_attention_ext(ctx, q, k, v, n_head, nullptr, false, ctx->attn_type);  // [N, n_token, inner_dim]
++        // Only attn2 projects fixed text. Self-attention changes at each step.
++        std::string key;
++        if (ctx->forward_text_slot >= 0 && enable_ip && !has_ip && !xtra_dim &&
++            context_dim == 2048 && d_head == 64 && !layer_name.empty()) {
++            key = "kv" + std::to_string(ctx->forward_text_slot) + "." + layer_name;
++        }
++        x = ggml_ext_attention_ext(ctx, q, k, v, n_head, nullptr, false, ctx->attn_type,
++                                   1.f, nullptr, -1, key.empty() ? nullptr : &key);
+ 
+         if (has_ip && ctx->ip_context != nullptr && ctx->ip_scale != 0.0f) {
+             auto to_k_ip = std::dynamic_pointer_cast<Linear>(blocks["to_k_ip"]);
+--- a/src/model/diffusion/unet.hpp
++++ b/src/model/diffusion/unet.hpp
+@@ -2,6 +2,8 @@
+ #define __SD_MODEL_DIFFUSION_UNET_HPP__
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <vector>
+ #include "core/ggml_tensor_utils.h"
+ 
+@@ -761,6 +763,44 @@
+     UNetConfig config;
+     UnetModelBlock unet;
+ 
++    // Two entries cover separate positive and negative passes. A joint pass
++    // uses one entry. RunnerCache owns all device storage until runner_end().
++    std::vector<sd::Tensor<float>> forward_text;
++    int forward_slot(const sd::Tensor<float>& text, int64_t batch) {
++        if (!has_cache_tensors()) {
++            forward_text.clear();
++        }
++        const char* setting = std::getenv("FOOOCUS_CPP_KV");
++        if (!setting || std::strcmp(setting, "1") != 0 ||
++            config.version != VERSION_SDXL || config.context_dim != 2048 ||
++            config.model_channels > 320 || config.enable_animatediff || weight_adapter ||
++            requantize_to_i8 || text.dim() < 2 || text.dim() > 3 || text.shape()[0] != 2048 ||
++            text.shape()[1] < 1 || batch < 1 || batch > 2 ||
++            (text.dim() == 3 ? text.shape()[2] : 1) != batch) {
++            return -1;
++        }
++        // Never identify a prompt by data pointer, seed, length or a partial hash.
++        int64_t tokens = text.numel() / 2048;
++        for (size_t i = 0; i < forward_text.size(); ++i) {
++            const auto& saved = forward_text[i];
++            if (saved.shape() == text.shape() &&
++                std::memcmp(saved.data(), text.data(), text.numel() * sizeof(float)) == 0) {
++                return static_cast<int>(i);
++            }
++            tokens += saved.numel() / 2048;
++        }
++        // SDXL base has ten 640-wide and sixty 1280-wide cross-attention
++        // layers. 770 tokens at two FP16 projections cost at most 245 MiB.
++        if (forward_text.size() >= 2 || tokens > 770) {
++            LOG_INFO("Forward KV skip: tokens=%lld, reason=%s", (long long)(text.numel() / 2048),
++                     tokens > 770 ? "budget" : "slots");
++            return -1;
++        }
++        LOG_INFO("Forward KV store: slot=%d, tokens=%lld", (int)forward_text.size(), (long long)(text.numel() / 2048));
++        forward_text.emplace_back(text);
++        return static_cast<int>(forward_text.size()) - 1;
++    }
++
+     UNetModelRunner(ggml_backend_t backend,
+                     const String2TensorStorage& tensor_storage_map,
+                     const std::string prefix,
+@@ -816,6 +856,10 @@
+         runner_ctx.ip_context      = ip_context;
+         runner_ctx.ip_scale        = ip_scale;
+         runner_ctx.attn2_processor = attn2_processor;
++        if (runner_ctx.attn_type == SDAttentionType::FLASH && !attn2_processor && !block_processor &&
++            !ip_context && !c_concat && controls.empty()) {
++            runner_ctx.forward_text_slot = forward_slot(context_tensor, x->ne[3]);
++        }
+ 
+         ggml_tensor* out = unet.forward(&runner_ctx,
+                                         x,
+@@ -829,7 +873,9 @@
+                                         block_processor);
+ 
+         ggml_build_forward_expand(gf, out);
+-
++        if (runner_ctx.forward_text_hits) {
++            LOG_INFO("Forward KV hit: slot=%d, projections=%d", runner_ctx.forward_text_slot, runner_ctx.forward_text_hits);
++        }
+         return gf;
+     }
+ 

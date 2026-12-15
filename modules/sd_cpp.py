@@ -23,6 +23,10 @@ NATIVE = 'Fooocus'
 SD_CPP = 'stable-diffusion.cpp'
 COMPARE = 'Compare SDXL (one pair)'
 
+# Shared by the CLI and C API. Use conservative UCache settings on SDXL.
+UCACHE_THRESHOLD, UCACHE_START, UCACHE_END = .25, .2, .8
+VAE_TILE_SIZE, VAE_TILE_OVERLAP = 640, .125
+
 SAMPLERS = {
     'euler': 'euler', 'euler_ancestral': 'euler_a', 'heun': 'heun',
     'dpm_2': 'dpm2', 'dpmpp_2s_ancestral': 'dpm++2s_a',
@@ -48,6 +52,23 @@ class BackendError(Exception):
 
 class Cancelled(Exception):
     pass
+
+
+# Human-readable labels for every speed mode that keeps full CFG guidance.
+# cfg60 reports through cfg_cutoff instead and needs no label here.
+SPEED_LABELS = {
+    'int8': 'INT8',
+    'sage': 'SageAttention',
+    'spectrum': 'Spectrum Light',
+    'int8-spectrum': 'INT8 + Spectrum Light',
+    'sage-spectrum': 'SageAttention + Spectrum Light',
+}
+
+
+def compare_diagnostics():
+    # The portable CUDA launcher pins a CLI with the required debug format.
+    enabled = os.environ.get('FOOOCUS_CPP_PROFILE')
+    return enabled == '1' or (enabled is None and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda')
 
 
 def custom_sigmas(scheduler, steps, sampler):
@@ -104,12 +125,19 @@ def executable(path):
 
 
 def sdxl_checkpoint(name, folders):
-    """Only allow full SDXL base checkpoints in configured model folders."""
+    model, sd1 = local_checkpoint(name, folders)
+    if sd1:
+        raise BackendError('Select an SDXL base checkpoint.')
+    return model
+
+
+def local_checkpoint(name, folders, *, encoder=False):
+    """Inspect only the header. Require a consistent UNet width and matching CLIP weights."""
     from safetensors import safe_open
     from modules.model_families import _is_unet_cross_attention_key
 
-    if not name or Path(name).is_absolute() or Path(name).suffix.lower() != '.safetensors':
-        raise BackendError('Select a full SDXL .safetensors checkpoint for stable-diffusion.cpp.')
+    if not name or Path(name).anchor or '..' in Path(name).parts or Path(name).suffix.lower() != '.safetensors':
+        raise BackendError('Select a full SDXL or SD 1.5 .safetensors checkpoint for stable-diffusion.cpp.')
     for folder in folders:
         root = Path(folder).resolve()
         model = (root / name).resolve()
@@ -120,15 +148,24 @@ def sdxl_checkpoint(name, folders):
         try:
             with safe_open(str(model), framework='pt', device='cpu') as weights:
                 keys = weights.keys()
-                if (any(k.startswith('first_stage_model.decoder.') for k in keys)
-                        and all(any(k.startswith(f'conditioner.embedders.{i}.') for k in keys) for i in (0, 1))
-                        and any(_is_unet_cross_attention_key(k) and weights.get_slice(k).get_shape()[-1] == 2048
-                                for k in keys)):
-                    return model
+                dims = {weights.get_slice(k).get_shape()[-1] for k in keys if _is_unet_cross_attention_key(k)}
+                sd1 = dims == {768} and any(k.startswith('cond_stage_model.transformer.') for k in keys)
+                xl = dims == {2048} and all(any(k.startswith(f'conditioner.embedders.{i}.') for k in keys)
+                                            for i in (0, 1))
+                if encoder and dims == {1280}:
+                    raise BackendError('The dedicated SDXL Refiner needs Fooocus Classic. In CPP select a full SDXL checkpoint.')
+                if ((sd1 or xl) and any(k.startswith('first_stage_model.decoder.') for k in keys)
+                        and (not encoder or any(k.startswith('first_stage_model.encoder.') for k in keys))):
+                    if os.environ.get('FOOOCUS_CPP_PROFILE') == '1':
+                        from modules.sd_cpp_profile import report_weights
+                        report_weights(weights, keys)
+                    return model, sd1
+        except BackendError:
+            raise
         except Exception as exc:
             raise BackendError('Cannot read the selected checkpoint header.') from exc
         break
-    raise BackendError('Select an installed SDXL base checkpoint with both text encoders and a VAE.')
+    raise BackendError('Select a full SDXL or SD 1.5 checkpoint with matching text encoder(s) and a VAE.')
 
 
 def resolve_vae(name, folder):
@@ -138,7 +175,7 @@ def resolve_vae(name, folder):
     path = (root / name).resolve()
     if (Path(name).anchor or not path.is_relative_to(root) or not path.is_file()
             or path.suffix.lower() != '.safetensors'):
-        raise BackendError('Select an installed SDXL .safetensors VAE from the VAE folder.')
+        raise BackendError('Select an installed .safetensors VAE from the VAE folder.')
     try:
         with safe_open(str(path), framework='pt', device='cpu') as weights:
             keys = weights.keys()
@@ -170,7 +207,7 @@ def resolve_loras(loras, folders):
         relative = Path(name)
         if (relative.anchor or '..' in relative.parts or relative.suffix.lower() != '.safetensors'
                 or any(c in name for c in '<>:|\r\n\0')):
-            raise BackendError('Select local SDXL LoRAs in .safetensors format.')
+            raise BackendError('Select local LoRAs in .safetensors format.')
         if not math.isfinite(strength) or abs(strength) > 10:
             raise BackendError('Use a LoRA weight between -10 and 10.')
         for folder in folders:
@@ -217,10 +254,73 @@ class RenderRequest:
     ucache: bool = False
     trace_cfg: bool = False
     reuse: bool = False
+    test_speed: str | None = None
+    detail: int | None = None
+    sd1: bool = False
+    split_sigmas: tuple = ()
+    xl_refiner: Path | None = None
+    xl_switch: int = 0
 
     @property
     def sampling_steps(self):
         return self.steps
+
+    @property
+    def plain_text(self):
+        return (self.init_image is None and self.mask is None and not self.fooocus and not self.image_prompts
+                and not self.ucache and not self.vae_tiling)
+
+    @property
+    def can_reuse(self):
+        return (self.reuse and not self.xl_refiner and not self.trace_cfg and not self.fooocus and not self.image_prompts
+                and not self.batch_cfg and not self.conv_off)
+
+    @property
+    def conv_off(self):
+        return (os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None
+                and not self.image_prompts and os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1' and not self.batch_cfg)
+
+    @property
+    def conv_direct(self):
+        # Optional A/B of the convolution path (direct vs im2col), independent
+        # of batching and speed modes. The engine's automatic CUDA probe stays
+        # the default. 'vae-off' only switches the VAE decode convolutions: the
+        # CUDA auto probe enables implicit GEMM unconditionally, and the direct
+        # VAE path allocates a 3.7 GiB decode workspace on an 8 GiB card.
+        mode = os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
+        return mode if mode in ('on', 'off', 'vae-off') else None
+
+    @property
+    def unbatch_cfg(self):
+        # The engine batches compatible CFG branches by default. On the RTX 4060 with
+        # SDXL shapes the batched UNet path measured slower than two separate calls,
+        # so opting out is a pure speed lever without a quality trade-off.
+        return os.environ.get('FOOOCUS_CPP_UNBATCH') == '1'
+
+    @property
+    def linear_i8(self):
+        # Optional runtime INT8 quantization of the diffusion linear layers: weights and
+        # activations rotate through a Hadamard matrix before the INT32-accumulated GEMM.
+        # Orthogonal to the attention and spectrum experiments; image details may change.
+        return 'i8' if os.environ.get('FOOOCUS_CPP_LINEAR') == 'i8' else None
+
+    @property
+    def unet_quant(self):
+        # Optional load-time UNet-only weight quantization. The tensor rule leaves CLIP,
+        # VAE and small precision-sensitive tensors untouched; conversion repeats on
+        # every cold context. Quality changes, so this stays strictly opt-in.
+        type = os.environ.get('FOOOCUS_CPP_QUANT')
+        return type if type in ('q8_0', 'q6_K', 'q5_K', 'q4_K') else None
+
+    def unet_quant_rules(self):
+        return f'^model\\.diffusion_model\\.={self.unet_quant}' if self.unet_quant else None
+
+    @property
+    def preview_interval(self):
+        interval = os.environ.get('FOOOCUS_CPP_PREVIEW_INTERVAL')
+        if interval in ('2', '3') and not (self.image_prompts or self.batch_cfg or self.fooocus):
+            return min(int(interval), self.steps)
+        return 1
 
     @property
     def batch_cfg(self):
@@ -228,11 +328,97 @@ class RenderRequest:
         # edits, alternate VAEs, caching and special CFG/low-step samplers.
         return (os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
                 and os.environ.get('FOOOCUS_CPP_BATCH_CFG') == '1'
-                and self.init_image is None and not self.image_prompts
-                and not self.ucache and not self.vae_tiling and not self.vae
+                and not self.sd1 and not self.split_sigmas and not self.xl_refiner and self.plain_text and not self.vae
                 and self.cfg > 1 and bool(self.negative.strip())
                 and self.sampler in ('dpmpp_2m_sde_gpu', 'dpmpp_2m', 'euler')
                 and self.scheduler == 'karras')
+
+    @property
+    def speed_mode(self):
+        # The portable experiments are limited to ordinary CUDA text jobs.
+        if (os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda' or not self.reuse or self.trace_cfg
+                or self.sd1 or not self.plain_text
+                or self.batch_cfg or os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1'):
+            return None
+        mode = self.test_speed if self.test_speed is not None else os.environ.get('FOOOCUS_CPP_SPEED')
+        # A joint SDXL run contains two denoisers. Spectrum must stay off.
+        if self.xl_refiner:
+            if mode in ('int8', 'int8-spectrum'):
+                return 'int8'
+            return 'sage' if mode in ('sage', 'sage-spectrum') else None
+        if self.split_sigmas and mode not in ('int8', 'sage', 'spectrum', 'int8-spectrum', 'sage-spectrum'):
+            return None
+        # Spectrum requires a single schedule and does not support CFG++.
+        if mode in ('spectrum', 'int8-spectrum', 'sage-spectrum') and self.steps >= 12 and self.sampler in (
+                'euler', 'euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde', 'dpmpp_2m_sde_gpu'):
+            return mode
+        if self.split_sigmas and mode == 'int8-spectrum':
+            return 'int8'
+        if self.split_sigmas and mode == 'sage-spectrum':
+            return 'sage'
+        if mode in ('sage', 'int8'):
+            return mode
+        if (mode == 'cfg60' and self.steps >= 20 and 1 < self.cfg <= 1000
+                and self.sampler in ('dpmpp_2m_sde_gpu', 'dpmpp_2m_sde', 'dpmpp_2m', 'euler', 'euler_ancestral')):
+            return mode
+        return None
+
+    @property
+    def diffusion_attention(self):
+        mode = self.speed_mode
+        if mode in ('int8', 'int8-spectrum'):
+            return 'int8'
+        return 'sage' if mode in ('sage', 'sage-spectrum') else None
+
+    @property
+    def spectrum_enabled(self):
+        return self.speed_mode in ('spectrum', 'int8-spectrum', 'sage-spectrum')
+
+    def spectrum_options(self):
+        # Keep the first and last thirds exact. A fixed window of two
+        # prevents chains of forecasts between real model evaluations.
+        profile = os.environ.get('FOOOCUS_CPP_SPECTRUM')
+        if profile == 'medium':
+            # Seven of 30 forecasts: the head keeps one extra exact pair,
+            # the tail stays exact for the final quarter.
+            return dict(warmup=(self.steps + 2) // 4, window=2, flex=0.0, stop=0.75)
+        if profile == 'bold':
+            # Nine of 30 forecasts: same head and window, the tail stays
+            # exact only for the final sixth. Judge skin texture carefully.
+            return dict(warmup=(self.steps + 2) // 4, window=2, flex=0.0, stop=0.85)
+        return dict(warmup=(self.steps + 2) // 3, window=2, flex=0.0, stop=0.666667)
+
+    @property
+    def cfg_cutoff(self):
+        # Round up, keeping at least 60% of steps under full guidance.
+        return (3 * self.steps + 4) // 5 if self.speed_mode == 'cfg60' else None
+
+    @property
+    def kv_enabled(self):
+        return (os.environ.get('FOOOCUS_CPP_KV') == '1' and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
+                and not self.sd1 and not self.split_sigmas and not self.xl_refiner and (self.trace_cfg or self.reuse) and self.plain_text and not self.batch_cfg and self.speed_mode is None
+                and os.environ.get('FOOOCUS_CPP_CONV_OFF') != '1')
+
+    def schedule(self):
+        """Share the exact denoising schedule between the helper and CLI fallback."""
+        if self.init_image is None or self.strength == 1:
+            return self.steps, 1.
+        if not 0 < self.strength <= 1:
+            raise BackendError('Choose a denoising strength above zero and at most one.')
+        if self.strength < self.steps / 10000:
+            raise BackendError('Increase strength to keep the schedule within 10000 steps.')
+        # CPP keeps floor(schedule_steps * strength) + 1. Aim mid-bin.
+        count = int(self.steps / self.strength)
+        return count, (self.steps - .5) / count if count > self.steps else 1.
+
+    def sample_args(self):
+        args = []
+        if self.sampler == 'dpmpp_2m_sde_gpu' and not self.batch_cfg:
+            args.append('brownian_tree_rng=cuda')
+        cutoff = self.cfg_cutoff
+        if cutoff:
+            args.append(f'guidance_schedule={self.cfg:.9g}x{cutoff}+1x{self.steps - cutoff}')
+        return ','.join(args)
 
     def lora_directory(self):
         # A Windows drive letter contains a colon, which would split sd-cli's tag.
@@ -268,18 +454,30 @@ class RenderRequest:
         if self.init_image is None and not self.image_prompts and not self.prompt.strip():
             raise BackendError('Enter a prompt for stable-diffusion.cpp.')
         extra = []
-        if self.trace_cfg or self.batch_cfg:
+        if self.trace_cfg and compare_diagnostics():
+            extra.extend(['--log-level', 'debug'])
+        elif self.trace_cfg or self.batch_cfg:
             extra.append('--verbose')
         # Portable CUDA only. Leave editing, Image Prompt and standalone CLIs unchanged.
         if os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None and not self.image_prompts:
             if os.environ.get('FOOOCUS_CPP_MMAP') == '1':
                 extra.append('--mmap')
-            if os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1' and not self.batch_cfg:
-                extra.extend(['--conv-direct', 'auto,diffusion=off'])
+            if conv_mode := ('off' if self.conv_off else self.conv_direct):
+                if conv_mode == 'vae-off':
+                    extra.extend(['--conv-direct', 'auto,vae=off'])
+                else:
+                    extra.extend(['--conv-direct', f'auto,diffusion={conv_mode}'])
+        if self.linear_i8:
+            extra.extend(['--linear-type', 'diffusion=i8'])
+        if self.unbatch_cfg:
+            extra.extend(['--batched-cfg', 'off'])
+        if rules := self.unet_quant_rules():
+            extra.extend(['--tensor-type-rules', rules])
         if self.ucache:
             if self.init_image is not None or self.image_prompts or self.steps < 12:
                 raise BackendError('CPP UCache requires text to image with at least 12 steps.')
-            extra.extend(['--cache-mode', 'ucache', '--cache-option', 'threshold=0.25,start=0.2,end=0.8'])
+            extra.extend(['--cache-mode', 'ucache', '--cache-option',
+                          f'threshold={UCACHE_THRESHOLD},start={UCACHE_START},end={UCACHE_END}'])
         if self.vae:
             extra.extend(['--vae', str(self.vae)])
         if self.vae_tiling:
@@ -287,21 +485,13 @@ class RenderRequest:
             if self.init_image is None:
                 # Four overlapping tiles cover the standard 1152 x 896 canvas.
                 # Keep the existing, smaller upscale tiles for image edits.
-                extra.extend(['--vae-tile-size', '640x640', '--vae-tile-overlap', '0.125'])
+                extra.extend(['--vae-tile-size', f'{VAE_TILE_SIZE}x{VAE_TILE_SIZE}',
+                              '--vae-tile-overlap', str(VAE_TILE_OVERLAP)])
         size = (self.height, self.width)
-        schedule_steps = self.steps
+        schedule_steps, fraction = self.schedule()
         if self.init_image is not None:
             if self.init_image.dtype != np.uint8 or self.init_image.shape != (*size, 3):
                 raise BackendError('Invalid sd-cli input image.')
-            if not 0 < self.strength <= 1:
-                raise BackendError('Choose a denoising strength above zero and at most one.')
-            # Fooocus takes the last N steps from a longer schedule. The pinned
-            # CLI retains floor(schedule_steps * strength) + 1. Aim mid-bin.
-            if self.strength < 1:
-                if self.strength < self.steps / 10000:
-                    raise BackendError('Increase strength to keep the schedule within 10000 steps.')
-                schedule_steps = int(self.steps / self.strength)
-            fraction = (self.steps - .5) / schedule_steps if schedule_steps > self.steps else 1.
             extra.extend(['--init-img', 'init.png', '--strength', str(fraction)])
         elif self.strength != 1:
             raise BackendError('Denoising strength requires an input image.')
@@ -315,11 +505,23 @@ class RenderRequest:
                 raise BackendError('Fooocus inpaint requires a mask.')
             # The edit companion matches this entire option, not individual keys.
             extra.extend(['--extra-sample-args', 'fooocus=' + self.fooocus.mode])
-        elif self.sampler == 'dpmpp_2m_sde_gpu' and not self.batch_cfg:
-            extra.extend(['--extra-sample-args', 'brownian_tree_rng=cuda'])
+        elif sample_args := self.sample_args():
+            extra.extend(['--extra-sample-args', sample_args])
+        if attention := self.diffusion_attention:
+            extra.extend(['--attn-type', 'diffusion=' + attention])
+        if self.spectrum_enabled:
+            options = ','.join(f'{k}={v}' for k, v in self.spectrum_options().items())
+            extra.extend(['--cache-mode', 'spectrum', '--cache-option', options])
         if any(re.search(r'<\s*lora\s*:', p, re.I) for p in (self.prompt, self.negative)):
             raise BackendError('Select LoRAs in Models or use <lora:name:weight> on the first positive prompt line.')
-        sigmas = custom_sigmas(self.scheduler, schedule_steps, self.sampler)
+        sigmas = self.split_sigmas or custom_sigmas(self.scheduler, schedule_steps, self.sampler)
+        if self.xl_refiner:
+            if (self.sd1 or self.init_image is not None or self.image_prompts or self.ucache
+                    or self.split_sigmas or self.test_speed is not None):
+                raise BackendError('Use SDXL text to image without UCache for a joint SDXL refiner.')
+            if not 1 <= self.xl_switch < self.steps:
+                raise BackendError('Choose a refiner switch that leaves at least one step for each SDXL model.')
+            return ['-M', 'dgl', '--script', 'refiner.dgl'] + (['--mmap'] if '--mmap' in extra else [])
         if self.image_prompts:
             if self.init_image is not None:
                 raise BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
@@ -346,13 +548,20 @@ class RenderRequest:
 PREVIEW_PATTERN = 'preview-%03d.png'
 
 
-def _report_timings(reader, steps, record_stage, *, trace_cfg=False, mmap=False):
+def _report_timings(reader, steps, record_stage, *, trace_cfg=False, mmap=False, profile=False, record_counter=None):
     """Use the CLI's own timers, independent of buffered progress and previews."""
     reader.seek(0)
     totals = {}
     step_times = {}
     in_sample = False
     batched = mapped = False
+    from modules.sd_cpp_helper import collect_kv, report_kv, collect_spectrum, report_spectrum
+    kv_stats = {}
+    spectrum_stats = {}
+    trace = None
+    if profile:
+        from modules.sd_cpp_profile import CppTrace
+        trace = CppTrace()
     rate = re.compile(rb'\|\s*(1|%d)/%d\s*-\s*(\d{1,6}\.\d+)(s/it|it/s)' % (steps, steps))
     for line in reader:
         if b'[V] batching compatible positive and negative UNet branches' in line:
@@ -361,6 +570,12 @@ def _report_timings(reader, steps, record_stage, *, trace_cfg=False, mmap=False)
             mapped = True
         if b'[I] sampling started:' in line:
             in_sample = True
+        if in_sample and b'[I] Forward KV ' in line:
+            collect_kv(kv_stats, line[line.index(b'[I] Forward KV ') + 4:])
+        if trace is not None:
+            trace.observe(line, in_sample)
+        if b'[I] Spectrum ' in line:
+            collect_spectrum(spectrum_stats, line[line.index(b'[I] Spectrum ') + 4:])
         if b'[I] UCache completed without skipping steps' in line:
             print('[sd-cli] UCache skipped 0 steps.', flush=True)
         elif b'[I] UCache skipped' in line:
@@ -378,7 +593,17 @@ def _report_timings(reader, steps, record_stage, *, trace_cfg=False, mmap=False)
                 value = float(match[2])
                 if value > 0:
                     step_times[int(match[1])] = value if match[3] == b's/it' else 1. / value
+    if trace is not None:
+        trace.report()
+    if spectrum_stats:
+        report_spectrum(spectrum_stats)
+    if kv_stats or (trace_cfg and os.environ.get('FOOOCUS_CPP_KV') == '1'):
+        report_kv(kv_stats)
     if trace_cfg:
+        if record_counter:
+            record_counter('cpp_cfg_batch_confirmed' if batched else 'cpp_cfg_batch_unconfirmed')
+            if kv_stats.get('kv_reused'):
+                record_counter('cpp_kv_reused', kv_stats['kv_reused'])
         print('[sd-cli] Batched CFG:', 'active' if batched else 'not confirmed', flush=True)
     if mmap:
         print('[sd-cli] mmap:', 'active' if mapped else 'not confirmed', flush=True)
@@ -414,9 +639,14 @@ def _read_previews(directory, after, steps, *, finished=True):
         yield index + 1, pixels
 
 
-def _run(command, directory, cancelled, progress, steps, timeout, on_start=None, preview=None, record_stage=None):
+def _run(command, directory, cancelled, progress, steps, timeout, on_start=None, preview=None, record_stage=None,
+         profile=False, preview_interval=1, record_counter=None):
     # A file keeps verbose CLI output from filling a pipe while the worker checks Stop/Skip.
     log = directory / 'render.log'
+    frame_count = steps // preview_interval
+    # Debug logs also contain segment numbers like 2/30.
+    progress_pattern = (rb'\|\s*(\d{1,4})\s*/\s*(\d{1,4})\s*-' if profile
+                        else rb'\b(\d{1,4})\s*/\s*(\d{1,4})\b')
     with log.open('wb') as output, log.open('rb') as reader:
         process = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT,
@@ -438,13 +668,13 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                     raise BackendError('stable-diffusion.cpp timed out.')
                 chunk = reader.read(65536)
                 # Drain the final frames even if the CLI exited between polls.
-                if (preview is not None and last_frame < steps
+                if (preview is not None and last_frame < frame_count
                         and (chunk or finished or (directory / (PREVIEW_PATTERN % last_frame)).is_file())):
-                    for step, pixels in _read_previews(directory, last_frame, steps, finished=finished):
+                    for step, pixels in _read_previews(directory, last_frame, frame_count, finished=finished):
                         if cancelled():
                             raise Cancelled()
                         last_frame = step
-                        last_step = max(last_step, step)
+                        last_step = max(last_step, step * preview_interval)
                         preview(last_step, pixels)
                 if chunk:
                     data = tail + chunk
@@ -458,7 +688,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                   'flash attention:', match[2].decode('ascii'), flush=True)
                             reported_device = True
                     tail = data[-64:]
-                    for current, total in re.findall(rb'\b(\d{1,4})\s*/\s*(\d{1,4})\b', data):
+                    for current, total in re.findall(progress_pattern, data):
                         if int(total) == steps and last_step < int(current) <= steps:
                             last_step = int(current)
                             progress(last_step)
@@ -488,7 +718,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                 if re.search(rb'\[(?:W|E)\].*(?:can not found lora|invalid lora path|failed to load lora)', line, re.I):
                     raise BackendError('sd-cli could not load a selected LoRA. Check the file and refresh the list.')
                 if b'incompatible LoRA tensors' in line or re.search(rb'Only \(\d+ / \d+\) LoRA tensors', line):
-                    lora_warning = 'sd-cli skipped some LoRA weights. Check that the LoRA matches your SDXL model.'
+                    lora_warning = 'sd-cli skipped some LoRA weights. Check that the LoRA matches your model.'
         if ('--extra-sample-args' in command
                 and command[command.index('--extra-sample-args') + 1].startswith('fooocus=')):
             reader.seek(0)
@@ -513,41 +743,109 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                 raise BackendError(f'CPP batched CFG test failed (exit {process.returncode}). '
                                    'Restart with Start-CPP.bat to use the standard CUDA path.')
         if process.returncode:
+            if 'refiner.dgl' in command:
+                raise BackendError(f'CPP SDXL refiner failed (exit {process.returncode}). '
+                                   'Check that both checkpoints are full SDXL models and the LoRAs match.')
             if '--script' in command:
                 raise BackendError(f'CPP Image Prompt failed (exit {process.returncode}). '
                                    'Check SDXL Plus adapters, CLIP Vision, model and available memory.')
             raise BackendError(f'sd-cli exited with code {process.returncode}. Check the model, device and CLI version.')
-        _report_timings(reader, steps, record_stage, trace_cfg='--verbose' in command, mmap='--mmap' in command)
+        _report_timings(reader, steps, record_stage, trace_cfg=profile or '--verbose' in command,
+                        mmap='--mmap' in command, profile=profile, record_counter=record_counter)
         if preview is not None and not last_frame:
             return (lora_warning + ' ' if lora_warning else '') + 'No sampling previews received. Check the sd-cli version.'
         return lora_warning
 
 
-def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=print, preview=None, record_stage=None):
-    """Use a compatible local runtime for text jobs, or the isolated CLI path."""
+def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=print, preview=None, record_stage=None,
+           record_counter=None):
+    """Reuse a local context for supported jobs, with isolated CLI fallback."""
     cli = executable(cli)
     command = [str(cli), *request.arguments()]
+    if request.cfg_cutoff:
+        print(f'[CPP speed] CFG {request.cfg:g} for steps 1-{request.cfg_cutoff}, '
+              f'positive only for {request.cfg_cutoff + 1}-{request.steps}.', flush=True)
+    if attention := request.diffusion_attention:
+        print(f'[CPP speed] {attention} attention requested for diffusion. Full CFG retained.', flush=True)
+    if request.conv_direct:
+        if request.conv_direct == 'vae-off':
+            print('[CPP conv] VAE convolution forced to the im2col path. '
+                  'Diffusion keeps the automatic selection.', flush=True)
+        else:
+            print(f'[CPP conv] Diffusion convolution forced to {request.conv_direct}. '
+                  'Compare with the automatic selection.', flush=True)
+    if request.unbatch_cfg:
+        print('[CPP speed] Separate CFG branches: engine batching disabled. '
+              'Compare with the batched default.', flush=True)
+    if request.linear_i8 and not request.unet_quant:
+        # sd_ggml_requantize_i8_block() only maps quantized weight types; F16 stays a no-op.
+        print('[CPP speed] INT8 linear layers need quantized weights. Set FOOOCUS_CPP_QUANT '
+              '(q8_0 recommended) or this stays inactive.', flush=True)
+    elif request.linear_i8:
+        print(f'[CPP speed] INT8 linear layers active on {request.unet_quant} diffusion weights. '
+              'Image details may change.', flush=True)
+    if request.unet_quant:
+        print(f'[CPP quant] UNet weights convert to {request.unet_quant} at load. '
+              'CLIP and VAE stay unchanged. Image details may change.', flush=True)
+        if request.loras:
+            print('[CPP quant] LoRAs cannot merge into quantized weights: the engine applies '
+                  'them per step (forward mode). This measured about 67 percent slower per '
+                  'step than F16 with merged LoRAs.', flush=True)
+    if request.spectrum_enabled:
+        print('[CPP speed] Spectrum requested for alternating steps in the middle third. Image details may change.', flush=True)
+    elif os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
+        if request.trace_cfg:
+            # Compare keeps the standard path so both engines run the same recipe.
+            # The detail starter renders the speed variants side by side instead.
+            print('[CPP speed] Compare pass keeps the standard path - the selected speed '
+                  'mode was NOT measured. For a speed measurement select '
+                  'stable-diffusion.cpp as backend and generate 2 images.', flush=True)
+        else:
+            print('[CPP speed] Inactive for these settings. Using the regular generation path.', flush=True)
     if preview is not None:
         command.extend(['--preview', 'on' if '--script' in command else 'proj',
-                        '--preview-path', PREVIEW_PATTERN, '--preview-interval', '1'])
+                        '--preview-path', PREVIEW_PATTERN, '--preview-interval', str(request.preview_interval)])
     if cancelled():
         raise Cancelled()
     try:
         library = library_for(cli) if request.reuse else None
-        if (library and request.init_image is None and not request.image_prompts
-                and not request.ucache and not request.vae_tiling and not request.trace_cfg
-                and '--conv-direct' not in command and '--script' not in command):
-            image = session.render(library, request, '--mmap' in command, cancelled, progress, timeout,
+        if request.detail is not None:
+            library = cli.with_name('forward-detail.dll')
+            if (request.detail not in (0, 2) or request.test_speed != '' or not request.plain_text
+                    or request.sd1 or request.split_sigmas or not library.is_file()):
+                raise BackendError('Invalid detail comparison or missing cuda/forward-detail.dll.')
+        elif request.kv_enabled:
+            if request.trace_cfg:
+                command[0] = str(executable(cli.with_name('forward-kv.exe')))
+                command.extend(['--attn-type', 'flash', '--conv-direct', 'on'])
+            elif library is not None:
+                library = cli.with_name('forward-kv.dll')
+                if not library.is_file():
+                    raise BackendError('Missing cuda/forward-kv.dll. Install the KV package or use Start-CPP.bat.')
+            else:
+                warn('CPP KV requires the local runtime. Using regular sd-cli.')
+        elif os.environ.get('FOOOCUS_CPP_KV') == '1':
+            print('[CPP KV] Inactive for these settings.', flush=True)
+        if library and request.can_reuse:
+            mmap = '--mmap' in command or (request.init_image is not None
+                                          and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
+                                          and os.environ.get('FOOOCUS_CPP_MMAP') == '1')
+            image = session.render(library, request, mmap, cancelled, progress, timeout,
                                    on_start, warn, preview, record_stage)
             if image is not None:
                 return image
         session.release()
+        if request.test_speed is not None:
+            raise BackendError('Detail comparison requires the selected DLL. No CLI substitution was made.')
         with tempfile.TemporaryDirectory(prefix='fooocus-sdcpp-') as name:
             directory = Path(name)
             if request.image_prompts:
                 request.image_prompts.write(directory, request, cancelled, preview is not None)
                 if cancelled():
                     raise Cancelled()
+            elif request.xl_refiner:
+                from modules.sd_cpp_sdxl import refiner_program
+                (directory / 'refiner.dgl').write_text(refiner_program(request, preview is not None), encoding='utf-8')
             elif request.batch_cfg:
                 from modules.sd_cpp_sdxl import batch_program
                 (directory / 'cfg.dgl').write_text(batch_program(request, preview is not None), encoding='utf-8')
@@ -567,7 +865,8 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                 if cancelled():
                     raise Cancelled()
             warning = _run(command, directory, cancelled, progress, request.sampling_steps, timeout, on_start,
-                           preview, record_stage)
+                           preview, record_stage, request.trace_cfg and compare_diagnostics(), request.preview_interval,
+                           record_counter)
             if warning:
                 warn(warning)
             with Image.open(directory / 'image.png', formats=['PNG']) as image:

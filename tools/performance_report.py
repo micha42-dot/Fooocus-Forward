@@ -37,6 +37,83 @@ def summarize(records):
     }
 
 
+def launcher_blocks(records):
+    """Contiguous records with one label were written by one launcher start."""
+    blocks = []
+    for record in records:
+        if blocks and blocks[-1][0] == record.get('label'):
+            blocks[-1][1].append(record)
+        else:
+            blocks.append((record.get('label'), [record]))
+    return blocks
+
+
+def split_cold_warm(records):
+    """The first order after each launcher start is cold; later orders are warm."""
+    cold, warm = [], []
+    for _, block in launcher_blocks(records):
+        for position, record in enumerate(block):
+            (cold if position == 0 else warm).append(record)
+    return cold, warm
+
+
+def stage_medians(runs):
+    """Median recorded seconds per stage over complete runs, e.g. sd_cpp_sample."""
+    values = defaultdict(list)
+    for run in runs:
+        if run.get('status') != 'complete':
+            continue
+        for stage, seconds in (run.get('stages') or {}).items():
+            if isinstance(seconds, (int, float)) and seconds >= 0:
+                values[stage].append(float(seconds))
+    return {stage: statistics.median(times) for stage, times in sorted(values.items())}
+
+
+FAIRNESS_KEYS = ('model', 'refiner', 'steps', 'sampler', 'scheduler', 'cfg',
+                 'resolution', 'images', 'vae', 'loras')
+
+
+def fairness_warnings(labels_runs):
+    """Compare fixed workload fields within each label and across the compared labels."""
+    warnings = []
+    for key in FAIRNESS_KEYS:
+        across = {}
+        mixed = []
+        for label, runs in labels_runs.items():
+            values = sorted({json.dumps(run.get('workload', {}).get(key), sort_keys=True)
+                             for run in runs
+                             if run.get('status') == 'complete' and run.get('workload')})
+            if len(values) > 1:
+                mixed.append(str(label))
+            if values:
+                across[label] = values
+        if mixed:
+            warnings.append(f'{", ".join(mixed)}: {key} varies within the label')
+        distinct = {tuple(values) for values in across.values()}
+        if len(across) > 1 and len(distinct) > 1:
+            summary = ', '.join(f'{label}={"|".join(values)}' for label, values in sorted(across.items()))
+            warnings.append(f'{key} differs across labels: {summary}')
+    return warnings
+
+
+def repeat_notes(runs):
+    """Repeating one workload should reproduce identical images within the label."""
+    notes = []
+    groups = defaultdict(list)
+    for run in runs:
+        if run.get('status') == 'complete' and run.get('workload'):
+            groups[workload_key(run)].append(run)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        seeds = sorted({str(run['workload'].get('seed')) for run in group})
+        digests = {tuple(image.get('sha256') for image in run.get('images', []))
+                   for run in group}
+        state = 'identical images' if len(digests) == 1 else 'IMAGES DIFFER'
+        notes.append(f'seed {"|".join(seeds)}: {len(group)} orders, {state}')
+    return sorted(notes)
+
+
 def compare_images(reference_path, candidate_path):
     if not os.path.isfile(reference_path) or not os.path.isfile(candidate_path):
         return None
@@ -124,8 +201,17 @@ def main():
     parser.add_argument('--candidate', required=True, help='Candidate run label.')
     args = parser.parse_args()
 
+    records = load_records(args.log)
+    labels = {
+        args.baseline: [record for record in records if record.get('label') == args.baseline],
+        args.candidate: [record for record in records if record.get('label') == args.candidate],
+    }
+    for label, runs in labels.items():
+        if not runs:
+            raise SystemExit(f'No records for label {label!r} in {args.log}.')
+
     baseline, candidate, speedup, image_scores = compare(
-        load_records(args.log), args.baseline, args.candidate)
+        records, args.baseline, args.candidate)
     print(f'Baseline:  {baseline}')
     print(f'Candidate: {candidate}')
     print(f'Speedup:   {speedup:.3f}x (median across matched workloads)' if speedup is not None
@@ -133,6 +219,25 @@ def main():
     if image_scores:
         print(f'Image MAE: {statistics.median(score["mae"] for score in image_scores):.4f}')
         print(f'Image PSNR: {statistics.median(score["psnr"] for score in image_scores):.2f} dB')
+
+    # Launcher starts write contiguous blocks: the first order loads the model,
+    # later orders reuse it. Report both separately.
+    warm_all = []
+    for label, runs in labels.items():
+        cold, warm = split_cold_warm(runs)
+        warm_all.extend(warm)
+        print(f'--- {label} ---')
+        print(f'cold: {summarize(cold)}')
+        warm_summary = summarize(warm)
+        warm_summary['stage_medians'] = stage_medians(warm)
+        print(f'warm: {warm_summary}')
+        for note in repeat_notes(runs):
+            print(f'repeat: {note}')
+    _, _, warm_speedup, _ = compare(warm_all, args.baseline, args.candidate)
+    print(f'Speedup warm: {warm_speedup:.3f}x' if warm_speedup is not None
+          else 'Speedup warm: unavailable (no matched warm workloads)')
+    for warning in fairness_warnings(labels):
+        print(f'WARNING fairness: {warning}')
 
 
 if __name__ == '__main__':

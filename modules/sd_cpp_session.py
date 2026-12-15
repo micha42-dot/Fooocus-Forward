@@ -12,7 +12,15 @@ import time
 import numpy as np
 
 
-IDLE_SECONDS = 60
+def _idle_seconds(default=60):
+    """Hold the warm context across pauses. Non-CPP tasks release it explicitly."""
+    raw = (os.environ.get('FOOOCUS_CPP_IDLE') or '').strip()
+    if not raw.isdigit():
+        return default
+    return min(900, max(15, int(raw)))
+
+
+IDLE_SECONDS = _idle_seconds()
 HELPER = Path(__file__).with_name('sd_cpp_helper.py').resolve()
 
 
@@ -35,31 +43,74 @@ def identity(path):
 
 
 def prepare(library, req, preview, mmap):
-    from modules.sd_cpp import SAMPLERS, SCHEDULERS, custom_sigmas
+    from modules.sd_cpp import (SAMPLERS, SCHEDULERS, UCACHE_THRESHOLD, UCACHE_START, UCACHE_END,
+                                VAE_TILE_SIZE, VAE_TILE_OVERLAP, custom_sigmas)
 
     context = {'model_path': str(req.checkpoint.resolve()), 'run_once': False, 'enable_mmap': mmap}
     if req.vae:
         context['vae_path'] = str(req.vae.resolve())
+    schedule_steps, fraction = req.schedule()
     image = {'width': req.width, 'height': req.height, 'seed': req.seed, 'clip_skip': req.clip_skip,
              'prompt': req.prompt, 'negative_prompt': req.negative, 'sample.method': SAMPLERS[req.sampler],
-             'sample.steps': req.steps, 'sample.guidance.txt_cfg': float(req.cfg)}
+             'sample.steps': schedule_steps, 'sample.guidance.txt_cfg': float(req.cfg)}
+    if req.init_image is not None:
+        image['strength'] = fraction
+    if req.ucache:
+        image.update({'cache.mode': 'ucache', 'cache.reuse_threshold': UCACHE_THRESHOLD,
+                      'cache.start_percent': UCACHE_START, 'cache.end_percent': UCACHE_END})
+    if req.vae_tiling:
+        image['vae_tiling.enabled'] = True
+        if req.init_image is None:
+            image.update({'vae_tiling.tile_size_w': VAE_TILE_SIZE, 'vae_tiling.tile_size_h': VAE_TILE_SIZE,
+                          'vae_tiling.target_overlap': VAE_TILE_OVERLAP})
     if req.loras:
         image['loras'] = [(str(path.resolve()), weight) for path, weight in req.loras]
-    if req.sampler == 'dpmpp_2m_sde_gpu':
-        image['sample.args'] = 'brownian_tree_rng=cuda'
+    if library.name in ('forward-kv.dll', 'forward-detail.dll'):
+        # The host library uses the stock CUDA plugin, but has no CUDA driver
+        # probe compiled in. Match automatic SM75+ choices on this launcher.
+        context.update(attn_type='flash', conv_direct_mode='on')
+    elif attention := req.diffusion_attention:
+        context['attn_type'] = 'diffusion=' + attention
+    if req.conv_direct and library.name not in ('forward-kv.dll', 'forward-detail.dll'):
+        # Explicit A/B override; the probe-free kv/detail hosts keep their fixed mode.
+        if req.conv_direct == 'vae-off':
+            # VAE-only assignment: diffusion keeps the automatic CUDA selection.
+            context['conv_direct_mode'] = 'auto,vae=off'
+        else:
+            context['conv_direct_mode'] = 'auto,diffusion=' + req.conv_direct
+    if req.linear_i8:
+        # Runtime INT8 GEMMs for the diffusion projections; the host parses the
+        # assignment and enables the Hadamard-rotated requantization path.
+        context['linear_type'] = 'diffusion=i8'
+    if rules := req.unet_quant_rules():
+        # Load-time UNet-only weight quantization; text encoders and VAE keep F16.
+        context['tensor_type_rules'] = rules
+    if req.unbatch_cfg:
+        # Two separate UNet calls beat the batched branch pair on consumer GPUs.
+        context['batched_cfg'] = False
+    if req.spectrum_enabled:
+        settings = req.spectrum_options()
+        image.update({'cache.mode': 'spectrum', 'cache.spectrum_warmup_steps': settings['warmup'],
+                      'cache.spectrum_window_size': settings['window'], 'cache.spectrum_flex_window': settings['flex'],
+                      'cache.spectrum_stop_percent': settings['stop']})
+    if sample_args := req.sample_args():
+        image['sample.args'] = sample_args
     if req.sampler == 'tcd':
         image['sample.eta'] = .3
-    levels = custom_sigmas(req.scheduler, req.steps, req.sampler)
+    levels = req.split_sigmas or custom_sigmas(req.scheduler, schedule_steps, req.sampler)
     if levels is None:
         image['sample.scheduler'] = SCHEDULERS[req.scheduler]
     else:
         image['sample.sigmas'] = levels
     key = (identity(library), identity(req.checkpoint), identity(req.vae) if req.vae else None,
-           tuple((identity(path), weight) for path, weight in req.loras), mmap)
-    return key, dict(context=context, image=image, preview=preview)
+           tuple((identity(path), weight) for path, weight in req.loras), mmap, context.get('attn_type'),
+           context.get('conv_direct_mode'), context.get('linear_type'), context.get('tensor_type_rules'),
+           context.get('batched_cfg'), req.detail, req.test_speed is not None)
+    return key, dict(context=context, image=image, preview=req.preview_interval if preview else 0,
+                     masked=req.mask is not None)
 
 
-def exchange(process, payload, first, events):
+def exchange(process, payload, first, events, source=None, mask=None):
     """Keep waiting, reading and large prompt writes cancellable by the worker."""
     try:
         if first:
@@ -68,18 +119,39 @@ def exchange(process, payload, first, events):
                 raise ValueError()
             events.put(('ready', devices, None))
         process.stdin.write(payload)
+        if source is not None:
+            # Raw RGB follows the JSON header. Keep the write cancellable.
+            process.stdin.write(memoryview(np.ascontiguousarray(source)).cast('B'))
+        if mask is not None:
+            process.stdin.write(memoryview(np.ascontiguousarray(mask)).cast('B'))
         process.stdin.flush()
+        last = time.monotonic()
         while True:
             kind, info, w, h = json.loads(process.stdout.readline(4096))
+            arrived = time.monotonic()
+            if arrived - last > 10.0:
+                # Wall-clock gap on the host pipe while the engine keeps sampling:
+                # reader starvation, a blocked pipe or preview handling paused.
+                # The engine's own phase timers stay clean; only the benchmark
+                # wall clock and the progress display absorb the delay.
+                print(f'[CPP stall] {arrived - last:.1f}s without host progress before event '
+                      f'"{kind} {info}". Engine timers keep counting; check antivirus, '
+                      'open Explorer windows on outputs and background disk activity.',
+                      flush=True)
+            last = arrived
             if kind not in ('step', 'image') or not (0 <= w <= 4096 and 0 <= h <= 4096):
                 raise ValueError()
             pixels = None
             if w and h:
                 raw = process.stdout.read(w*h*3)
-                pixels = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
+                pixels = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
+                # Preview arrays own a reference to raw. Final images must remain writable.
+                if kind == 'image':
+                    pixels = pixels.copy()
             events.put((kind, info, pixels))
             if kind == 'image':
                 return
+            last = time.monotonic()
     except Exception:
         events.put(('failed', None, None))
 
@@ -88,10 +160,25 @@ class Session:
     def __init__(self):
         self.lock = threading.Lock()
         self.process = self.key = self.timer = None
+        self._expansion = None
         self.failed_key = None
         self.retry_after = 0
 
+    def take_expansion(self):
+        with self.lock:
+            model, self._expansion = self._expansion, None
+            return model
+
+    def keep_expansion(self, model):
+        # The CPU copy lives only as long as the current CPP model. Never
+        # retain GPU weights, generated prompts or the previous job's seed.
+        with self.lock:
+            if (self.process is not None and os.environ.get('FOOOCUS_CPP_EXPANSION') != '0'
+                    and model.patcher.current_device.type == 'cpu'):
+                self._expansion = model
+
     def _close(self):
+        self._expansion = None
         if self.timer:
             self.timer.cancel()
             self.timer = None
@@ -122,6 +209,21 @@ class Session:
             if child and child.poll() is None:
                 child.kill()
 
+    def before_expansion(self, patcher, manager):
+        """Keep warm CPP weights if the text model and inference reserve both fit."""
+        device = patcher.load_device
+        if self.process is None or device.type == 'cpu':
+            return
+        if device.type == 'cuda' and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda':
+            try:
+                # Match load_models_gpu's margin. The CUDA driver sees our separate CPP process.
+                required = patcher.model_size() * 1.3 + manager.minimum_inference_memory()
+                if manager.get_free_memory(device) > required:
+                    return
+            except (RuntimeError, OSError):
+                pass
+        self.release()
+
     def release(self):
         with self.lock:
             self._close()
@@ -147,12 +249,17 @@ class Session:
             first = self.process is None
             started = time.monotonic()
             payload = json.dumps(job, allow_nan=False).encode() + b'\n'
+            profile = None
+            if os.environ.get('FOOOCUS_CPP_PROFILE') == '1':
+                from modules.sd_cpp_profile import Profile
+                profile = Profile()
             try:
                 if first:
                     try:
                         self.process = subprocess.Popen(
                             [sys.executable, '-I', '-S', '-B', str(HELPER), str(library)], cwd=library.parent,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=dict(os.environ, FOOOCUS_CPP_DETAIL=str(req.detail or 0)),
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                     except OSError as exc:
                         raise RuntimeUnavailable('Cannot start helper') from exc
@@ -160,7 +267,8 @@ class Session:
                 if on_start:
                     on_start(self.process)
                 events = queue.SimpleQueue()
-                threading.Thread(target=exchange, args=(self.process, payload, first, events), daemon=True).start()
+                threading.Thread(target=exchange, args=(self.process, payload, first, events, req.init_image, req.mask),
+                                 daemon=True).start()
                 print('[CPP] Starting local runtime.' if first else '[CPP] Reusing model context.', flush=True)
                 frames = 0
                 while True:
@@ -182,6 +290,8 @@ class Session:
                                 raise RuntimeUnavailable('GPU backend unavailable')
                         print('[CPP] Available devices:', ', '.join(info), flush=True)
                     elif kind == 'step':
+                        if profile:
+                            profile.step(info, req.steps)
                         if preview and pixels is not None:
                             preview(info, pixels)
                             frames += 1
@@ -198,11 +308,45 @@ class Session:
                             warn('CPP did not return sampling previews.')
                         elapsed = time.monotonic() - started
                         times = [f'total={elapsed:.2f}s']
-                        for phase in ('encode_prompt', 'sample', 'vae_decode', 'first'):
+                        for phase in ('encode_prompt', 'vae_encode', 'sample', 'vae_decode', 'first'):
                             if phase in info:
                                 times.append(f'{phase}={info[phase]:.2f}s')
                                 if record_stage and phase != 'first':
                                     record_stage('sd_cpp_' + phase, info[phase])
+                        if 'first' in info and record_stage:
+                            record_stage('sd_cpp_first_step', info['first'])
+                        if 'step_mean' in info:
+                            times.append(f"steps 2-{req.steps} avg={info['step_mean']:.3f}s")
+                            if record_stage:
+                                record_stage('sd_cpp_step_mean', info['step_mean'])
+                        if req.cfg_cutoff:
+                            if not info.get('schedule_confirmed'):
+                                warn('CPP did not confirm the requested CFG schedule. Check the installed runtime.')
+                            if 'guided_mean' in info and 'positive_mean' in info:
+                                print(f"[CPP speed] CFG schedule confirmed={bool(info.get('schedule_confirmed'))}, "
+                                      f"steps 2-{req.cfg_cutoff} avg={info['guided_mean']:.3f}s, "
+                                      f"steps {req.cfg_cutoff + 1}-{req.steps} avg={info['positive_mean']:.3f}s",
+                                      flush=True)
+                        if req.test_speed is not None:
+                            if req.detail is not None:
+                                hits = info.get('detail_hits', 0)
+                                print(f'[Detail] Filter applications={hits}', flush=True)
+                                if bool(hits) != bool(req.detail):
+                                    raise BackendError('The CPP detail filter did not match the selected variant.')
+                            if first and req.diffusion_attention == 'int8' and not info.get('int8'):
+                                raise BackendError('INT8 was not confirmed by the CUDA runtime.')
+                            if req.spectrum_enabled and not info.get('spectrum_skipped'):
+                                raise BackendError('The runtime did not confirm any Spectrum forecasts.')
+                        if req.spectrum_enabled:
+                            from modules.sd_cpp_helper import report_spectrum
+                            report_spectrum(info)
+                        if req.ucache and 'ucache_skipped' in info:
+                            print(f"[CPP] UCache skipped {info['ucache_skipped']}/{req.steps} steps.", flush=True)
+                        if library.name == 'forward-kv.dll':
+                            from modules.sd_cpp_helper import report_kv
+                            report_kv(info)
+                        if profile:
+                            profile.report(info, req)
                         print('[CPP] Timings:', ', '.join(times), flush=True)
                         self.timer = threading.Timer(IDLE_SECONDS, self._expire)
                         self.timer.daemon = True
@@ -214,11 +358,16 @@ class Session:
                     raise Cancelled()
                 self.failed_key = key
                 self.retry_after = time.monotonic() + 300
+                if req.test_speed is not None:
+                    raise BackendError(f'Detail comparison stopped ({exc}). Check the CUDA package.') from exc
                 warn(f'CPP model reuse unavailable ({exc}). Retrying with sd-cli.')
                 return None
             except BaseException:
                 self._close()
                 raise
+            finally:
+                if profile:
+                    profile.close()
 
 
 session = Session()

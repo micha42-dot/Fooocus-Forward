@@ -346,6 +346,13 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
         if refiner_cache not in caches:
             caches.append(refiner_cache)
 
+    trace = None
+    metrics = modules.performance_metrics.current_metrics()
+    if metrics is not None and 'comparison_id' in metrics.record:
+        from modules.sd_cpp import compare_diagnostics
+        if compare_diagnostics():
+            from modules.sd_cpp_profile import trace_native
+            trace = trace_native(model, metrics)
     try:
         samples = ldm_patched.modules.sample.sample(model,
                                                     noise, steps, cfg, sampler_name, scheduler,
@@ -361,6 +368,8 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
         out["samples"] = samples
     finally:
         modules.sample_hijack.current_refiner = None
+        if trace is not None:
+            trace.close()
         for cache in caches:
             if cache is None:
                 continue

@@ -27,7 +27,15 @@ if mode == 'check':
     codes = [subprocess.call([sys.executable, '-B', '-s', str(Path(__file__).resolve()), device, '--check'])
              for device in installed]
     raise SystemExit(int(any(codes)))
-cli = test / mode / 'sd-cli.exe'
+graphs = mode == 'cuda' and os.environ.get('FOOOCUS_CPP_GRAPHS') == '1'
+runtime = os.environ.get('FOOOCUS_CPP_RUNTIME') if mode == 'cuda' else None
+if runtime:
+    import re
+    if not re.fullmatch(r'cuda[\w\-]*', runtime):
+        raise SystemExit('FOOOCUS_CPP_RUNTIME erwartet einen CUDA-Ordnernamen wie cuda-1247.')
+    if graphs:
+        raise SystemExit('FOOOCUS_CPP_RUNTIME und der Graphs-Build schliessen sich aus.')
+cli = test / (runtime or ('cuda-graphs' if graphs else mode)) / 'sd-cli.exe'
 if not cli.is_file():
     raise SystemExit(f'Datei fehlt: {cli}. Das {mode.upper()}-Paket neben run.bat entpacken.')
 os.chdir(app)
@@ -86,6 +94,15 @@ def check_device(cli, mode, hint):
 
 if mode == 'cuda' or options.check:
     check_device(cli, mode, prepare_cuda(cli) if mode == 'cuda' else 'Treiber und Paket pruefen.')
+kv = mode == 'cuda' and os.environ.get('FOOOCUS_CPP_KV') == '1'
+if kv:
+    import torch
+    if torch.cuda.get_device_capability(0) < (7, 5) or torch.cuda.device_count() != 1:
+        raise SystemExit('Der KV-Test braucht eine einzelne NVIDIA-GPU ab SM75. Bitte Start-CPP.bat verwenden.')
+    if graphs or options.conv_off or not (cli.parent / 'forward-kv.dll').is_file():
+        raise SystemExit('KV-Test braucht cuda/forward-kv.dll und den normalen CUDA-Ordner.')
+    check_device(cli.with_name('forward-kv.exe'), mode, 'KV-Testpaket neben run.bat entpacken.')
+    print('[CPP KV] SDXL text cache enabled. Compare SDXL or generate text images with UCache and tiled VAE off.')
 if options.check:
     raise SystemExit(0)
 
@@ -94,6 +111,69 @@ os.environ['FOOOCUS_CPP_DEVICE'] = mode
 os.environ['FOOOCUS_CPP_MMAP'] = '1' if use_mmap else '0'
 os.environ['FOOOCUS_CPP_CONV_OFF'] = '1' if options.conv_off else '0'
 label = 'cuda-mmap' if use_mmap else mode
+if graphs:
+    label += '-graphs'
+if runtime:
+    label += '-' + runtime
+    print(f'[CPP runtime] Using the pinned official build in {runtime}. Compare with Start-CPP.bat.')
+if kv:
+    label += '-kv2'
+speed = os.environ.get('FOOOCUS_CPP_SPEED') if mode == 'cuda' else None
+if speed in ('sage', 'sage-spectrum', 'int8', 'int8-spectrum'):
+    import torch
+    required = (8, 0) if speed in ('sage', 'sage-spectrum') else (7, 5)
+    if any(torch.cuda.get_device_capability(i) < required for i in range(torch.cuda.device_count())):
+        print(f'[CPP speed] {speed} needs SM{required[0]}{required[1]} or newer. Using automatic attention.')
+        if speed in ('int8-spectrum', 'sage-spectrum'):
+            speed = os.environ['FOOOCUS_CPP_SPEED'] = 'spectrum'
+            print('[CPP speed] Using Spectrum Light alone.')
+        else:
+            os.environ.pop('FOOOCUS_CPP_SPEED', None)
+            speed = None
+if speed in ('cfg60', 'sage', 'sage-spectrum', 'int8', 'spectrum', 'int8-spectrum'):
+    label += '-' + speed.replace('spectrum', 'spectrum-' + (os.environ.get('FOOOCUS_CPP_SPECTRUM') or 'light'))
+    print('[CPP speed] Experimental:', speed, '- image details can change.')
+    print('[CPP speed] IMPORTANT: Compare SDXL ignores speed experiments. Select '
+          'stable-diffusion.cpp as generation backend and generate 2 images.')
+spectrum_profile = os.environ.get('FOOOCUS_CPP_SPECTRUM') if mode == 'cuda' else None
+if spectrum_profile:
+    if spectrum_profile not in ('medium', 'bold'):
+        raise SystemExit('FOOOCUS_CPP_SPECTRUM erwartet medium oder bold.')
+    print(f'[CPP speed] Spectrum profile {spectrum_profile}: more forecast steps than Spectrum Light.')
+idle = os.environ.get('FOOOCUS_CPP_IDLE') if mode == 'cuda' else None
+if idle and not idle.strip().isdigit():
+    raise SystemExit('FOOOCUS_CPP_IDLE erwartet Sekunden zwischen 15 und 900.')
+elif idle:
+    print(f'[CPP session] Warm context kept for up to {int(idle)} idle seconds.')
+if mode == 'cuda' and os.environ.get('FOOOCUS_CPP_PROFILE') == '1':
+    label += '-profile'
+    print('[CPP profile] Runtime:', cli.parent.name)
+conv_direct = os.environ.get('FOOOCUS_CPP_CONV_DIRECT') if mode == 'cuda' else None
+if conv_direct in ('on', 'off', 'vae-off'):
+    label += '-conv-' + conv_direct
+    print(f'[CPP conv] Convolution forced to {conv_direct}. Compare with the automatic selection.')
+elif conv_direct:
+    raise SystemExit('FOOOCUS_CPP_CONV_DIRECT erwartet on, off oder vae-off.')
+linear_i8 = os.environ.get('FOOOCUS_CPP_LINEAR') if mode == 'cuda' else None
+if linear_i8 == 'i8':
+    label += '-linear-i8'
+    print('[CPP speed] INT8 linear layers for diffusion. Hadamard-rotated INT8 GEMMs.')
+elif linear_i8:
+    raise SystemExit('FOOOCUS_CPP_LINEAR erwartet i8.')
+quant = os.environ.get('FOOOCUS_CPP_QUANT') if mode == 'cuda' else None
+if quant in ('q8_0', 'q6_K', 'q5_K', 'q4_K'):
+    label += '-quant-' + quant
+    print(f'[CPP quant] UNet weights convert to {quant} at load. Conversion adds cold-start time.')
+elif quant:
+    raise SystemExit('FOOOCUS_CPP_QUANT erwartet q8_0, q6_K, q5_K oder q4_K.')
+unbatch = os.environ.get('FOOOCUS_CPP_UNBATCH') if mode == 'cuda' else None
+if unbatch == '1':
+    label += '-unbatch'
+    print('[CPP speed] Separate CFG branches: engine batching disabled.')
+    print('[CPP speed] IMPORTANT: Compare SDXL keeps its own standard path. Select '
+          'stable-diffusion.cpp as generation backend and generate 2 images.')
+elif unbatch:
+    raise SystemExit('FOOOCUS_CPP_UNBATCH erwartet 1.')
 if options.conv_off:
     label += '-conv-off'
     print('[sd-cli] CUDA test: direct convolution off for text-to-image UNet only.')

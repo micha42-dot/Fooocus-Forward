@@ -6,6 +6,8 @@ __pycache__
 *.bin
 *.patch
 !/tools/sd_cpp/fooocus-inpaint.patch
+!/tools/sd_cpp/forward-kv.patch
+!/tools/sd_cpp/forward-detail.patch
 *.backup
 *.corrupted
 *.partial

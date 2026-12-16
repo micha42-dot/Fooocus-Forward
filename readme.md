@@ -55,6 +55,35 @@ uses the existing Python installation and disables automatic model downloads.
 See [local backends](docs/local-backends.md) for model downloads, supported LoRAs and image editing. To run a source checkout with installed dependencies and a local SD checkpoint,
 use `python launch.py --disable-model-download`.
 
+### Optional Vulkan backend on Windows
+
+Use this add-on with the main Windows x64 package from the **same release**.
+You need a Vulkan-capable GPU and an up-to-date driver from AMD, Intel, or NVIDIA.
+The add-on reuses the Python environment and model folders set up above.
+[Download the Windows packages for 0.9.6 Experimental](https://github.com/micha42-dot/Fooocus-Forward/releases/tag/v0.9.6-experimental)
+
+1. Close Fooocus. Extract the main **Windows-CUDA12-x64.zip** first. Then extract
+   **Windows-Vulkan-Optional-x64.zip** and merge the two top-level
+   `Fooocus Forward 0.9.6 Experimental` folders.
+2. Check that `Start-Vulkan.bat`, `test_vulkan.py`, and the `vulkan` folder sit
+   beside the existing `Fooocus` folder and `Start-CPP.bat`. Keep the `cuda` and
+   `vulkan` runtime folders separate.
+3. In PowerShell, open the folder containing the launchers and run this device check.
+
+   ```powershell
+   .\Start-Vulkan.bat --check
+   ```
+
+   A successful check prints `[VULKAN] sd-cli: Vulkan0` followed by your GPU name.
+   If the check fails, verify the extracted folder layout and update your graphics driver.
+4. Double-click `Start-Vulkan.bat`. The app starts with **stable-diffusion.cpp**
+   using Vulkan. Pick a checkpoint under **Advanced → Models → Base Model**.
+   The launcher uses the same `Modellordner.txt` and saves images in `Fooocus/outputs`.
+
+The Vulkan add-on also includes `vulkan/fooocus-cli.exe` for the optional Fooocus
+SDXL inpaint head and patch. Those features require the corresponding local
+inpaint model files. See [local backends](docs/local-backends.md) for the inpaint setup.
+
 ### External API models
 
 Choose **Other via API** as the base model, select a provider and model, and enter the corresponding key in the **API** tab. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.

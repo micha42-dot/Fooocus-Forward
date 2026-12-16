@@ -78,6 +78,28 @@ class TestSession(unittest.TestCase):
         return sd_cpp.render(self.cli, request or self.req, options.pop('cancelled', lambda: False),
                              options.pop('progress', Mock()), **options)
 
+    def test_z_image_reuses_context_until_encoder_or_family_changes(self):
+        root = self.cli.parent
+        encoder = root / 'qwen.gguf'
+        vae = root / 'ae.safetensors'
+        encoder.touch()
+        vae.touch()
+        req = replace(self.req, z_image_llm=encoder, vae=vae, steps=8, cfg=1., sampler='euler',
+                      negative='', scheduler='normal', clip_skip=1)
+        preview = Mock()
+        self.draw(req, preview=preview)
+        preview.assert_called_once()
+        first = self.session.process
+        self.assertIsNotNone(first)
+        self.draw(replace(req, seed=123))
+        self.assertIs(self.session.process, first)
+        encoder.write_bytes(b'changed')
+        self.draw(req)
+        second = self.session.process
+        self.assertIsNot(second, first)
+        self.draw(self.req)
+        self.assertIsNot(self.session.process, second)
+
     def test_reuse_includes_fresh_prompts_seeds_and_previews(self):
         frame, stage, progress = Mock(), Mock(), Mock()
         result = self.draw(preview=frame, record_stage=stage)

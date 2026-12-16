@@ -485,6 +485,7 @@ class A1111MetadataParser(MetadataParser):
         'sharpness': 'Sharpness',
         'guidance_mode': 'Guidance',
         'renderer': 'Generation backend',
+        'text_encoder': 'Text encoder',
         'pag_scale': 'PAG Scale',
         'deep_cache_profile': 'DeepCache',
         'tomesd_profile': 'ToMeSD',
@@ -626,7 +627,7 @@ class A1111MetadataParser(MetadataParser):
                 self.fooocus_to_a1111['refiner_model_hash']: self.refiner_model_hash
             }
 
-        for key in ['sharpness', 'adm_guidance', 'renderer', 'guidance_mode', 'pag_scale', 'deep_cache_profile', 'tomesd_profile',
+        for key in ['sharpness', 'adm_guidance', 'renderer', 'text_encoder', 'guidance_mode', 'pag_scale', 'deep_cache_profile', 'tomesd_profile',
                     'tiled_detail_upscale', 'adaptive_cfg', 'clip_skip', 'overwrite_switch',
                     'refiner_switch', 'refiner_swap_method', 'freeu', 'composition', 'composition_method']:
             if key in data:

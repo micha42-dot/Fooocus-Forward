@@ -42,6 +42,7 @@ os.chdir(app)
 sys.path.insert(0, str(app))
 os.environ['GRADIO_ANALYTICS_ENABLED'] = 'False'
 os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ['FOOOCUS_CPP_PORTABLE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 config_name = 'Test-Konfiguration-CUDA' if mode == 'cuda' else 'Test-Konfiguration'
 os.environ['config_path'] = str(test / (config_name + '.txt'))
@@ -187,6 +188,9 @@ custom = test / 'Modellordner.txt'
 locations = []
 roots = []
 def add_location(path):
+    if (path / 'diffusion_models').is_dir() and not (path / 'checkpoints').is_dir():
+        roots.append(path)
+        return
     if (path / 'checkpoints').is_dir():
         roots.append(path)
         path = path / 'checkpoints'
@@ -220,6 +224,11 @@ else:
         add_location(host / 'models' / 'checkpoints')
         roots.append(host / 'models')
 locations = list(dict.fromkeys(locations))
+if not locations and any((root / 'diffusion_models').is_dir() for root in roots):
+    # Keep the split models out of the SD checkpoint dropdown.
+    fallback = test / 'Temp' / 'Leer'
+    fallback.mkdir(parents=True, exist_ok=True)
+    locations.append(str(fallback))
 if not locations:
     raise SystemExit('Kein Modellordner gefunden. Den vollen Pfad zu models oder checkpoints in Modellordner.txt eintragen.')
 print('Checkpoints:', locations)
@@ -252,11 +261,18 @@ def has_expansion(folder):
                  or ((folder / 'vocab.json').is_file() and (folder / 'merges.txt').is_file())))
 
 
-for name in ('embeddings', 'vae_approx', 'vae', 'upscale_models', 'inpaint',
+for name in ('diffusion_models', 'text_encoders', 'embeddings', 'vae_approx', 'vae', 'upscale_models', 'inpaint',
              'controlnet', 'clip_vision', 'fooocus_expansion', 'safety_checker', 'sam'):
     subdir = 'prompt_expansion/fooocus_expansion' if name == 'fooocus_expansion' else name
     folders = [p for host in hosts for p in configured_folders(host, 'path_' + name)]
     folders.extend(root / subdir for root in roots if (root / subdir).is_dir())
+    if name in ('diffusion_models', 'text_encoders'):
+        if folders:
+            data['path_' + name] = list(dict.fromkeys(str(p.resolve()) for p in folders))
+        continue
+    if name == 'vae' and folders:
+        # Keep the existing SD VAE priority while exposing shared FLUX VAEs too.
+        data['path_z_image_vae'] = list(dict.fromkeys(str(p.resolve()) for p in folders))
     if name == 'inpaint':
         folders.sort(key=lambda p: not (p / 'fooocus_inpaint_head.pth').is_file())
     elif name == 'fooocus_expansion':

@@ -196,6 +196,43 @@ class CppModels(unittest.TestCase):
         self.addCleanup(loras.stop)
         return job, env
 
+    def test_worker_z_image_separate_weights_and_metadata(self):
+        from modules import sd_cpp_zimage
+        job, env = self.worker()
+        job.renderer = sd_cpp.Z_IMAGE
+        job.style_selections = ['V2']
+        job.loras = [('offset', .1)]
+        job.cpp_ucache = True
+        job.overwrite_step = 30
+        job.cpp_tiled_vae = True
+        llm = self.root / 'Qwen3-4B.gguf'
+        vae = self.root / 'ae.safetensors'
+        job.refiner_model_name = self.sd1.name
+        with patch.dict(sys.modules, {'modules.guidance': SimpleNamespace(GUIDANCE_STANDARD='Standard')}):
+            sd_cpp_zimage.configure(job, (self.base.name, llm.name, vae.name))
+        env['prepare_prompt_tasks'].return_value[0][0]['negative'] = ['']
+        with patch.object(sd_cpp_zimage, 'resolve', return_value=(self.base, llm, vae)), \
+                patch.object(sd_cpp, 'render', return_value=np.zeros((64, 64, 3), np.uint8)) as render, \
+                patch.object(sd_cpp, 'report_vram'), patch.object(sd_cpp, 'local_checkpoint') as sd:
+            env['sd_cpp_handler'](job)
+            sd.assert_not_called()
+            self.assertEqual(job.refiner_model_name, 'None')
+            self.assertEqual((job.loras, job.style_selections, job.negative_prompt), ([], [], ''))
+            request = render.call_args.args[1]
+            self.assertEqual((request.z_image_llm, request.vae), (llm, vae))
+            self.assertEqual((request.steps, request.cfg, request.sampler, request.scheduler), (8, 1, 'euler', 'normal'))
+            self.assertTrue(request.vae_tiling)
+            self.assertFalse(request.ucache)
+            self.assertIsNone(request.speed_mode)
+            task = env['save_and_log'].call_args.args[3]
+            self.assertEqual(task['renderer'], sd_cpp.Z_IMAGE)
+            self.assertEqual(task['text_encoder'], llm.name)
+            self.assertEqual(task['z_image_path'], str(self.base))
+            for change in (dict(input_image_checkbox=True), dict(enhance_checkbox=True), dict(prompt='<lora:test:1>')):
+                with self.assertRaises(sd_cpp.BackendError):
+                    env['sd_cpp_handler'](SimpleNamespace(**(vars(job) | change)))
+            render.assert_called_once()
+
     def test_worker_stops_at_bridge(self):
         job, env = self.worker()
 

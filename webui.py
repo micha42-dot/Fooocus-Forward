@@ -38,7 +38,7 @@ def get_task(*args):
 
 def backend_sampling(backend, sampler, scheduler):
     samplers, schedulers = flags.sampler_list, flags.scheduler_list
-    if backend == sd_cpp.SD_CPP:
+    if backend in (sd_cpp.SD_CPP, sd_cpp.Z_IMAGE):
         samplers, schedulers = list(sd_cpp.SAMPLERS), list(sd_cpp.SCHEDULERS)
     elif backend == sd_cpp.COMPARE:
         samplers = [s for s in samplers if s in sd_cpp.SAMPLERS]
@@ -99,7 +99,7 @@ def generate_clicked(task: worker.AsyncTask):
                 # Native Fooocus only presents the newest pending preview.
                 # CPP can deliver several completed steps in one poll.
                 if task.yields and task.yields[0][0] == 'preview':
-                    if image is None or getattr(task, 'renderer', None) != sd_cpp.SD_CPP:
+                    if image is None or getattr(task, 'renderer', None) not in (sd_cpp.SD_CPP, sd_cpp.Z_IMAGE):
                         continue
                     if len(task.yields) >= 5 and all(
                             event == 'preview' and data[2] is not None for event, data in task.yields[:5]):
@@ -728,6 +728,7 @@ with shared.gradio_root:
                                         outputs=enhance_input_panel, queue=False, show_progress=False, _js=switch_js)
 
         initial_base_model = modules.config.default_base_model_name
+        start_z = bool(args_manager.args.sd_cpp and not initial_base_model)
         initial_model_family = model_families.detect_model_family(
             initial_base_model,
             modules.config.paths_checkpoints,
@@ -781,7 +782,7 @@ with shared.gradio_root:
                                                    value=args_manager.args.preset if args_manager.args.preset else "initial",
                                                    interactive=True)
 
-                performance_selection = gr.Radio(label='Performance',
+                performance_selection = gr.Radio(label='Performance', visible=not start_z,
                                                  info='* = restricted feature set, intermediate results disabled',
                                                  choices=initial_performance_choices,
                                                  value=initial_performance_value,
@@ -812,7 +813,7 @@ with shared.gradio_root:
 
                 negative_prompt = gr.Textbox(label='Negative Prompt', show_label=True, placeholder="Type prompt here.",
                                              info='Describing what you do not want to see.', lines=2,
-                                             elem_id='negative_prompt',
+                                             elem_id='negative_prompt', visible=not start_z,
                                              value=modules.config.default_prompt_negative)
                 translate_prompts = gr.Checkbox(label='Translate Prompts',
                                                           info='Uses the internet to translate prompts to English.',
@@ -890,8 +891,8 @@ with shared.gradio_root:
                         initial_refiner_model = 'None'
                     initial_api_mode = initial_base_model == external_api.API_BASE_MODEL
                     device = os.environ.get('FOOOCUS_CPP_DEVICE') if args_manager.args.sd_cpp else None
-                    start_cpp = device in ('cuda', 'vulkan')
-                    initial_renderer = sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE
+                    start_cpp = device in ('cuda', 'vulkan') and not start_z
+                    initial_renderer = sd_cpp.Z_IMAGE if start_z else (sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE)
                     native_defaults = (modules.config.default_sampler, modules.config.default_scheduler)
                     initial_samplers, initial_schedulers, initial_sampler, initial_scheduler = backend_sampling(
                         initial_renderer, *native_defaults)
@@ -900,7 +901,7 @@ with shared.gradio_root:
                         if start_cpp and (initial_sampler, initial_scheduler) != native_defaults:
                             print(f'[sd-cli] Unsupported startup selection. Using {initial_sampler} with {initial_scheduler}.')
                         renderer = gr.Radio(
-                            label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE, sd_cpp.ADVANCED],
+                            label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.Z_IMAGE, sd_cpp.COMPARE, sd_cpp.ADVANCED],
                             value=initial_renderer,
                             info=device_info + 'Advanced runs separately. First use loads verified code from GitHub (4.7 MB) unless FOOOCUS_CLASSIC_PATH is set. '
                                  'CPP supports SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
@@ -912,10 +913,26 @@ with shared.gradio_root:
                             info='Disables batched CFG. Can slow down sampling if few steps are skipped. Details may change. '
                                  'Requires at least 12 steps with Input Image and Enhance off.')
                         cpp_tiled_vae = gr.Checkbox(
-                            label='CPP tiled VAE', value=False, visible=start_cpp, interactive=True,
+                            label='CPP tiled VAE', value=False, visible=start_cpp or start_z, interactive=True,
                             info='Decode text-to-image results in overlapping tiles to reduce peak GPU memory. '
                                  'Try this if the last step stalls. Colors and details may change slightly. '
                                  'Only affects the CPP image, including in Compare.')
+                        from modules import sd_cpp_zimage
+                        with gr.Group(visible=start_z) as z_models:
+                            gr.Markdown('**Z-Image Turbo** · Text to image · 8 steps · Euler / discrete · CFG 1  \n'
+                                        'Uses the positive prompt without SD styles, LoRAs or refiner. '
+                                        'Turn off Input Image, Enhance and boxes. SD sampling controls are ignored.')
+                            z_choices = sd_cpp_zimage.choices(modules.config)
+
+                            def z_dropdown(label, names):
+                                return gr.Dropdown(label=label, choices=names, interactive=True,
+                                                   value=names[0] if names else None)
+
+                            z_model = z_dropdown('Z-Image Turbo · models/diffusion_models', z_choices[0])
+                            z_encoder = z_dropdown('Qwen3 4B · models/text_encoders', z_choices[1])
+                            z_vae = z_dropdown('FLUX VAE · models/vae', z_choices[2])
+
+                with gr.Group(visible=not start_z) as sd_models:
                     with gr.Row():
                         base_model = gr.Dropdown(
                             label='Base Model (SDXL, SD 1.4/1.5, or API)',
@@ -1017,7 +1034,7 @@ with shared.gradio_root:
                         aspect_ratios_selection, performance_selection,
                     ]
 
-                with gr.Group():
+                with gr.Group(visible=not start_z) as sd_loras:
                     lora_ctrls = []
 
                     for i, (enabled, filename, weight) in enumerate(modules.config.default_loras):
@@ -1354,12 +1371,22 @@ with shared.gradio_root:
                                 return (gr.update(choices=samplers, value=method),
                                         gr.update(choices=schedulers, value=schedule),
                                         gr.update(visible=show_cpp),
-                                        gr.update(visible=show_cpp),
+                                        gr.update(visible=show_cpp or backend == sd_cpp.Z_IMAGE),
                                         (backend, saved))
 
                             renderer.change(change_sampling_backend,
                                             inputs=[renderer, sampler_name, scheduler_name, sampling_history],
                                             outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
+                                            queue=False, show_progress=False)
+
+                            def show_model_controls(backend, performance):
+                                turbo = backend == sd_cpp.Z_IMAGE
+                                return (gr.update(visible=turbo), gr.update(visible=not turbo),
+                                        gr.update(visible=not turbo), gr.update(visible=not turbo),
+                                        gr.update(visible=not turbo and not flags.Performance.has_restricted_features(performance)))
+
+                            renderer.change(show_model_controls, inputs=[renderer, performance_selection],
+                                            outputs=[z_models, sd_models, sd_loras, performance_selection, negative_prompt],
                                             queue=False, show_progress=False)
 
                         def sampling_defaults_status(message, sampler, scheduler):
@@ -1627,6 +1654,14 @@ with shared.gradio_root:
                 refresh_files.click(refresh_files_clicked, [], refresh_files_output + lora_ctrls,
                                     queue=False, show_progress=False)
 
+                if args_manager.args.sd_cpp:
+                    def refresh_z_models(*current):
+                        return [gr.update(choices=names, value=value if value in names else next(iter(names), None))
+                                for names, value in zip(sd_cpp_zimage.choices(modules.config), current)]
+
+                    z_controls = [z_model, z_encoder, z_vae]
+                    refresh_files.click(refresh_z_models, z_controls, z_controls, queue=False, show_progress=False)
+
             with gr.Tab(label='Audio'):
                 play_notification = gr.Checkbox(label='Play notification after rendering', value=False)
                 notification_file = 'notification.mp3'
@@ -1806,7 +1841,7 @@ with shared.gradio_root:
                   enhance_input_image, enhance_checkbox, enhance_uov_method, enhance_uov_processing_order,
                   enhance_uov_prompt_type]
         if args_manager.args.sd_cpp:
-            ctrls += [renderer, cpp_ucache, cpp_tiled_vae]
+            ctrls += [renderer, cpp_ucache, cpp_tiled_vae, z_model, z_encoder, z_vae]
         # The composition editor updates the last input immediately before submission.
         ctrls += enhance_ctrls
         ctrls += [composition_data]

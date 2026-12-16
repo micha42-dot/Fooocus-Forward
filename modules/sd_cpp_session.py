@@ -24,6 +24,17 @@ IDLE_SECONDS = _idle_seconds()
 HELPER = Path(__file__).with_name('sd_cpp_helper.py').resolve()
 
 
+def helper_python():
+    # Windows venv python.exe redirects to a second process. Terminating the
+    # redirector can leave that process holding the GPU and working directory.
+    # This isolated helper uses only the standard library (-I -S).
+    if sys.platform == 'win32' and sys.prefix != sys.base_prefix:
+        base = getattr(sys, '_base_executable', None)
+        if base and os.path.isfile(base):
+            return base
+    return sys.executable
+
+
 class RuntimeUnavailable(Exception):
     """The isolated runtime cannot complete this job. The CLI can retry it."""
 
@@ -53,6 +64,11 @@ def prepare(library, req, preview, mmap):
     image = {'width': req.width, 'height': req.height, 'seed': req.seed, 'clip_skip': req.clip_skip,
              'prompt': req.prompt, 'negative_prompt': req.negative, 'sample.method': SAMPLERS[req.sampler],
              'sample.steps': schedule_steps, 'sample.guidance.txt_cfg': float(req.cfg)}
+    if req.z_image_llm:
+        context['diffusion_model_path'] = context.pop('model_path')
+        context.update(llm_path=str(req.z_image_llm.resolve()), params_backend='*=cpu')
+        image.pop('clip_skip')
+        image.pop('negative_prompt')
     if req.init_image is not None:
         image['strength'] = fraction
     if req.ucache:
@@ -105,7 +121,8 @@ def prepare(library, req, preview, mmap):
     key = (identity(library), identity(req.checkpoint), identity(req.vae) if req.vae else None,
            tuple((identity(path), weight) for path, weight in req.loras), mmap, context.get('attn_type'),
            context.get('conv_direct_mode'), context.get('linear_type'), context.get('tensor_type_rules'),
-           context.get('batched_cfg'), req.detail, req.test_speed is not None)
+           context.get('batched_cfg'), req.detail, req.test_speed is not None,
+           identity(req.z_image_llm) if req.z_image_llm else None)
     return key, dict(context=context, image=image, preview=req.preview_interval if preview else 0,
                      masked=req.mask is not None)
 
@@ -257,7 +274,7 @@ class Session:
                 if first:
                     try:
                         self.process = subprocess.Popen(
-                            [sys.executable, '-I', '-S', '-B', str(HELPER), str(library)], cwd=library.parent,
+                            [helper_python(), '-I', '-S', '-B', str(HELPER), str(library)], cwd=library.parent,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             env=dict(os.environ, FOOOCUS_CPP_DETAIL=str(req.detail or 0)),
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

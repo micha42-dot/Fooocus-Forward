@@ -79,8 +79,10 @@ def ini_args():
     return args
 
 
-prepare_environment()
-build_launcher()
+# The portable CPP launcher reuses its host Python and existing launchers.
+if not ('--sd-cpp' in sys.argv and os.environ.get('FOOOCUS_CPP_PORTABLE') == '1'):
+    prepare_environment()
+    build_launcher()
 args = ini_args()
 
 if args.gpu_device_id is not None:
@@ -140,6 +142,11 @@ def download_models(default_model, previous_default_models, checkpoint_downloads
     if model_downloads_disabled:
         selected_model = select_installed_checkpoint(allow_any=True)
         print('[Models] Automatic model downloads are disabled.')
+        if selected_model is None and getattr(args, 'sd_cpp', None):
+            from modules.sd_cpp_zimage import choices
+            if choices(config)[0]:
+                print('[Models] Starting with Z-Image Turbo. No SD checkpoint selected.')
+                return None, {}
         if selected_model is None:
             searched_paths = ', '.join(config.paths_checkpoints)
             raise FileNotFoundError(

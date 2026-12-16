@@ -65,6 +65,20 @@ assert label == 'cuda-mmap-cuda-1247', label
         return subprocess.run([sys.executable, '-c', self.script()], cwd=self.root,
                               capture_output=True, text=True, env=env)
 
+    def test_split_model_root_without_sd_checkpoints(self):
+        import json
+        root = self.root / 'split weights'
+        for folder in ('diffusion_models', 'text_encoders', 'vae'):
+            (root / folder).mkdir(parents=True)
+        (self.root / 'Modellordner.txt').write_text(str(root), encoding='utf-8')
+        result = self.start('cuda-1247')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads((self.root / 'Test-Konfiguration-CUDA.txt').read_text())
+        self.assertEqual(data['path_diffusion_models'], [str(root / 'diffusion_models')])
+        self.assertEqual(data['path_text_encoders'], [str(root / 'text_encoders')])
+        self.assertEqual(data['path_vae'], str(root / 'vae'))
+        self.assertNotIn(str(root), data['path_checkpoints'])
+
     def test_runtime_folder_is_explicit_and_labeled(self):
         result = self.start('cuda-1247')
         self.assertEqual(result.returncode, 0, result.stderr)

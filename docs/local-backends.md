@@ -1,4 +1,4 @@
-# Local SDXL and SD 1.5 backends
+# Local SDXL, SD 1.5 and Z-Image Turbo backends
 
 `run.bat` starts classic Fooocus. The Windows CPP starter selects CUDA by default.
 Starting without `--sd-cpp`
@@ -6,6 +6,39 @@ keeps the existing model preload and hides the selector. The runtime ZIPs reuse 
 installation and model folders. With `--sd-cpp`, Forward initializes the embedded diffusion
 pipeline and applies its sampler patches on the first **Fooocus** or **Compare SDXL** job.
 PyTorch is still required for GPU memory management and auxiliary operations.
+
+## Z-Image Turbo (CPP, experimental)
+
+Use the existing **Start-CPP.bat** and select **Advanced → Models → Generation backend →
+Z-Image Turbo (CPP)**. Forward uses local weights only. No extra Python environment or model
+download runs when you select this backend. The three files below are a suggested 4-bit setup
+for testing with 8 GB of VRAM. Keep their published names.
+
+| Folder under `Fooocus/models/` | File | Size |
+| --- | --- | --- |
+| `diffusion_models/` | [z_image_turbo-Q4_K.gguf](https://huggingface.co/leejet/Z-Image-Turbo-GGUF/blob/main/z_image_turbo-Q4_K.gguf) | 3.86 GB |
+| `text_encoders/` | [Qwen3-4B-Instruct-2507-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/blob/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf) | 2.50 GB |
+| `vae/` | [ae.safetensors](https://huggingface.co/Comfy-Org/z_image_turbo/blob/main/split_files/vae/ae.safetensors) | 0.34 GB |
+
+For a shared library, put its absolute models root in `Modellordner.txt` alongside the launcher.
+Create all three folders before starting. **Refresh All Files** rescans existing folders.
+You can also use the [Comfy-Org split weights](https://huggingface.co/Comfy-Org/z_image_turbo/tree/main/split_files)
+(`z_image_turbo_bf16.safetensors`, `qwen_3_4b.safetensors`, `ae.safetensors`).
+Use a single file per slot. GGUF checks cover the container header, with tensor compatibility
+checked by CPP. If there are no SD checkpoints, the portable launcher starts in Turbo mode
+when it finds a Turbo diffusion file.
+
+Use a descriptive positive prompt. Start with one 1024 × 1024 image and a fixed seed.
+The [pinned Turbo recipe](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/dgl-templates/z_image/z-image-turbo-txt2img.dgl)
+uses eight steps, Euler, the discrete scheduler and CFG 1. Weights are staged from system RAM.
+Both dimensions must be multiples of 16. Try **CPP tiled VAE** if the last step runs low on memory.
+A second image with the same files can reuse the CPP context. The CLI fallback reloads the weights.
+
+This first version supports text to image with seeds, arrays, wildcards, previews and normal
+output saving. Turn off Input Image, Enhance, boxes and online translation. Negative prompts,
+SD styles, expansion, LoRAs, refiners, SD sampling overrides, UCache and Sage/Spectrum are inactive.
+Switch back to **stable-diffusion.cpp** for SDXL or SD 1.5. Importing metadata does not select
+the Turbo backend or its three files automatically.
 
 ## Optional Fooocus Advanced 0.9.4 (experimental)
 

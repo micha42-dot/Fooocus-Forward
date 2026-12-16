@@ -51,9 +51,10 @@ def sampling_lines(req, count, preview, *, tiled, switch=None):
     observer = ', observer = preview()' if preview else ''
     eta = ', eta = 0.3' if req.sampler == 'tcd' else ''
     noise = ', extra_args = "brownian_tree_rng=cuda"' if req.sampler == 'dpmpp_2m_sde_gpu' else ''
-    levels = custom_sigmas(req.scheduler, req.steps, req.sampler)
+    schedule_steps, _ = req.schedule()
+    levels = custom_sigmas(req.scheduler, schedule_steps, req.sampler)
     schedule = (f'tensor::vector({literal(levels)}, dtype = "f32")' if levels is not None else
-                f'make_sigmas(guided, latent = base, scheduler = "{SCHEDULERS[req.scheduler]}", steps = {req.steps})')
+                f'make_sigmas(guided, latent = base, scheduler = "{SCHEDULERS[req.scheduler]}", steps = {schedule_steps})')
     # Build the sigma schedule from a single predictor even for a joint run.
     predictor = 'guided'
     lines = [f'guided = cfg(predictor(unet, pos{count}), predictor(unet, neg{count}), scale = {req.cfg})']
@@ -62,13 +63,27 @@ def sampling_lines(req, count, preview, *, tiled, switch=None):
             f'late = cfg(predictor(refiner, pos{count}), predictor(refiner, neg{count}), scale = {req.cfg})',
             f'joint = switch_predictor(guided, late, after_steps = {switch})'])
         predictor = 'joint'
+    vae_options = '' if req.sd1 else ', conv_scale = 0.03125'
+    lines.append(f'vae = load_vae({vae}{vae_options})')
+    mask_options = ''
+    if req.mask is None:
+        lines.extend([f'base = tensor::zeros(latent_shape(vae, {dims}))', f'sigmas = {schedule}'])
+    else:
+        lines.extend([
+            f'encode_rng = make_rng("cuda", seed = {req.seed})',
+            'source = image::to_f32(image::load("init.png"))',
+            f'base = vae_to_unet_latents(vae, vae_encode(vae, source, rng = encode_rng{tiles}))',
+            'mask = tensor::threshold(image::to_f32(tensor::grayscale(image::load("mask.png"), axis = 0)), threshold = 0.5)',
+            'mask_latent = tensor::max_pool2d(mask, kernel = [8, 8], stride = [8, 8])',
+            'denoise_mask = tensor::max_pool2d(mask_latent, kernel = [3, 3], padding_before = [1, 1], padding_after = [1, 1])',
+            f'full_sigmas = {schedule}',
+            f'sigmas = full_sigmas[tensor::numel(full_sigmas) - {req.steps + 1}:]',
+        ])
+        mask_options = ', base = base, denoise_mask = denoise_mask'
     return lines + [
-        f'vae = load_vae({vae}, conv_scale = 0.03125)',
-        f'base = tensor::zeros(latent_shape(vae, {dims}))',
-        f'sigmas = {schedule}',
         f'rng = make_rng("cuda", seed = {req.seed})',
         'start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])',
-        f'latent = sample(start, sigmas, predict = {predictor}, method = "{SAMPLERS[req.sampler]}", rng = rng{eta}{noise}{observer})',
+        f'latent = sample(start, sigmas, predict = {predictor}, method = "{SAMPLERS[req.sampler]}", rng = rng{eta}{noise}{observer}{mask_options})',
         f'pixels = vae_decode(vae, unet_to_vae_latents(vae, latent){tiles})',
         'saved = image::save("image.png", pixels)',
         'return {output_path = saved}', '}'

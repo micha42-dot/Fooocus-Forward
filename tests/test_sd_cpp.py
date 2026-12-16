@@ -190,7 +190,7 @@ class TestSDCpp(unittest.TestCase):
         data = start()
         self.assertNotIn('Fooocus V2', data['default_styles'])
         self.assertEqual(data['default_loras'][0][1], 'None')
-        (app / 'models/loras').mkdir()
+        (app / 'models/loras').mkdir(exist_ok=True)
         (app / 'models/loras' / preset['default_loras'][0][1]).touch()
         expansion = app / 'models/prompt_expansion/fooocus_expansion'
         expansion.mkdir(parents=True)

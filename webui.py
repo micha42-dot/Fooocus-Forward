@@ -732,7 +732,11 @@ with shared.gradio_root:
         initial_split = getattr(modules.config, 'default_split_backend', None) if not initial_base_model else None
         start_split = initial_split is not None
 
-        def base_model_choices():
+        initial_index = vars(modules.config).pop('initial_split_index', None)
+        if args_manager.args.sd_cpp and initial_index is None:
+            initial_index = sd_cpp_split.scan(modules.config)
+
+        def base_model_choices(index=None):
             families = {'SDXL-based': [], 'SD 1.5-based': [], 'SD 2-based': [], 'Other checkpoints': []}
             family_labels = {model_families.FAMILY_SDXL: 'SDXL-based', model_families.FAMILY_SD1: 'SD 1.5-based',
                              model_families.FAMILY_SD2: 'SD 2-based'}
@@ -743,7 +747,7 @@ with shared.gradio_root:
                 for family, backends in (('FLUX-based', sd_cpp.FLUX_BACKENDS), ('Z-Image', (sd_cpp.Z_IMAGE,)),
                                          ('Krea', (sd_cpp.KREA_TURBO,))):
                     families[family] = [sd_cpp_split.BASE_PREFIX[backend] + name
-                                        for backend in backends for name in sd_cpp_split.choices(modules.config, backend)[0]]
+                                        for backend in backends for name in sd_cpp_split.choices(modules.config, backend, index)[0]]
             families['External API'] = [external_api.API_BASE_MODEL]
             choices = []
             for family, entries in families.items():
@@ -753,8 +757,11 @@ with shared.gradio_root:
             return choices
 
         initial_base_choice = initial_base_model
+        if start_split and not initial_index[initial_split][0]:
+            initial_split = None
+            start_split = False
         if start_split:
-            name = sd_cpp_split.choices(modules.config, initial_split)[0][0]
+            name = next(iter(initial_index[initial_split][0]))
             initial_base_choice = sd_cpp_split.BASE_PREFIX[initial_split] + name
         initial_model_family = model_families.detect_model_family(
             initial_base_model,
@@ -938,7 +945,7 @@ with shared.gradio_root:
                     device = os.environ.get('FOOOCUS_CPP_DEVICE') if args_manager.args.sd_cpp else None
                     start_cpp = device in ('cuda', 'vulkan')
                     initial_renderer = sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE
-                    base_model = gr.Dropdown(label='Base Model', choices=base_model_choices(),
+                    base_model = gr.Dropdown(label='Base Model', choices=base_model_choices(initial_index),
                                              value=initial_base_choice, interactive=True)
                     last_base_model = gr.State(initial_base_choice)
 
@@ -990,7 +997,7 @@ with shared.gradio_root:
                                  'Try this if the last step stalls. Colors and details may change slightly. '
                                  'Supports CPP generation and standard masked edits. Some edit modes manage their own decode settings.')
                         def split_controls(backend, description, vae_label):
-                            names = sd_cpp_split.choices(modules.config, backend)
+                            names = sd_cpp_split.choices(modules.config, backend, initial_index)
                             with gr.Group(visible=initial_split == backend) as group:
                                 gr.Markdown(description + ' Use the existing Inpaint, Outpaint, Upscale and Enhance controls for edits.')
                                 fields = [gr.Dropdown(label=label, choices=row, interactive=True,
@@ -1752,9 +1759,10 @@ with shared.gradio_root:
                 dev_mode.change(dev_mode_checked, inputs=[dev_mode], outputs=[dev_tools],
                                 queue=False, show_progress=False)
 
-                def refresh_files_clicked():
+                def refresh_files_clicked(*current):
                     modules.config.update_files()
-                    results = [gr.update(choices=base_model_choices())]
+                    index = sd_cpp_split.scan(modules.config) if args_manager.args.sd_cpp else None
+                    results = [gr.update(choices=base_model_choices(index))]
                     results += [gr.update(choices=['None'] + modules.config.model_filenames)]
                     results += [gr.update(choices=[flags.default_vae] + modules.config.vae_filenames)]
                     if not args_manager.args.disable_preset_selection:
@@ -1762,26 +1770,31 @@ with shared.gradio_root:
                     for i in range(modules.config.default_max_lora_number):
                         results += [gr.update(interactive=True),
                                     gr.update(choices=['None'] + modules.config.lora_filenames), gr.update()]
+                    if index is not None:
+                        results.extend(refresh_split_models(index, current))
+                        results.extend(all_model_statuses(index))
                     return results
 
                 refresh_files_output = [base_model, refiner_model, vae_name]
                 if not args_manager.args.disable_preset_selection:
                     refresh_files_output += [preset_selection]
-                refresh_model_event = refresh_files.click(refresh_files_clicked, [], refresh_files_output + lora_ctrls,
-                                    queue=False, show_progress=False)
+                refresh_inputs = []
+                refresh_outputs = refresh_files_output + lora_ctrls
+                if not args_manager.args.sd_cpp:
+                    refresh_files.click(refresh_files_clicked, refresh_inputs, refresh_outputs,
+                                        queue=False, show_progress=False)
 
                 if args_manager.args.sd_cpp:
                     from html import escape
                     from modules import sd_cpp_downloads
 
-                    def refresh_split_models(*current):
+                    def refresh_split_models(index, current):
                         rows = [row for backend in sd_cpp.SPLIT_BACKENDS
-                                for row in sd_cpp_split.choices(modules.config, backend)[1:]]
+                                for row in sd_cpp_split.choices(modules.config, backend, index)[1:]]
                         return [gr.update(choices=row, value=value if value in row else next(iter(row), None))
                                 for row, value in zip(rows, current)]
 
                     split_fields = [z_encoder, z_vae, flux_encoder, flux_vae, flux3_encoder, flux3_vae, krea_encoder, krea_vae]
-                    refresh_files.click(refresh_split_models, split_fields, split_fields, queue=False, show_progress=False)
 
                     def split_lora_updates(*current):
                         results = []
@@ -1793,41 +1806,105 @@ with shared.gradio_root:
                         return results
 
                     adapter_fields = z_loras[1::3] + flux_loras[1::3] + flux3_loras[1::3] + krea_loras[1::3]
-                    refresh_model_event.then(split_lora_updates, adapter_fields, adapter_fields, queue=False,
-                                             show_progress=False)
-
-                    def model_file_status(backend):
+                    def model_file_status(backend, index):
                         rows = []
                         missing_bytes = 0
                         for folder, (asset, installed, target) in zip(
-                                sd_cpp_downloads.FOLDERS, sd_cpp_downloads.model_files(modules.config, backend)):
+                                sd_cpp_downloads.FOLDERS, sd_cpp_downloads.model_files(modules.config, backend, index)):
                             if installed:
                                 rows.append(f'- Reuse · {folder} · <code>{escape(str(target))}</code>')
                             else:
+                                if target.exists() or target.is_symlink():
+                                    rows.append(f'- **Invalid file**: <code>{escape(str(target))}</code>. '
+                                                'Move it out of the model folder before retrying.')
                                 missing_bytes += asset.size
                                 size = f'{asset.size / 10**9:.2f} GB'
-                                rows.append(f'- Missing: **{asset.filename}** ({size})  ' + chr(10)
+                                rows.append(f'- Required: **{asset.filename}** ({size})  ' + chr(10)
                                              + f'  Save to: <code>{escape(str(target))}</code>')
                         summary = (f'{missing_bytes / 10**9:.2f} GB to download' if missing_bytes
                                    else 'All required files found locally')
                         return '**' + summary + '**\n\n' + chr(10).join(rows)
 
-                    def all_model_statuses():
-                        return [model_file_status(key) for key in sd_cpp_downloads.CATALOG]
+                    def all_model_statuses(index):
+                        return [model_file_status(key, index) for key in sd_cpp_downloads.CATALOG]
 
                     def rescan_models(*current):
-                        return [gr.update(choices=base_model_choices()), *refresh_split_models(*current),
-                                *all_model_statuses()]
+                        index = sd_cpp_split.scan(modules.config)
+                        return [gr.update(choices=base_model_choices(index)), *refresh_split_models(index, current),
+                                *all_model_statuses(index)]
 
                     model_cards = []
                     model_buttons = []
+                    file_download_events = []
+
+                    def add_file_download(asset, locate, title=None, filename=None):
+                        size = f'{asset.size / 10**9:.2f} GB' if asset.size >= 10**9 else f'{asset.size / 10**6:.0f} MB'
+                        description = f'**{escape(title)}** · ' if title else ''
+                        gr.Markdown(f'{description}`{filename or asset.filename}` · {size}')
+                        with gr.Row():
+                            button = gr.Button('Download', size='sm', scale=3)
+                            info = gr.Button('i', size='sm', scale=0, min_width=28,
+                                             elem_classes='model_info_button')
+                        attach_model_info(info, f'[Direct download]({asset.url})  \n'
+                                                 f'[Model card and license](https://huggingface.co/{asset.repo})')
+                        status = gr.Markdown()
+                        confirmation = gr.State(None)
+                        with gr.Row(visible=False) as confirm_row:
+                            cancel = gr.Button('Cancel', size='sm')
+                            proceed = gr.Button('Download anyway', size='sm', variant='primary')
+
+                        def transfer(approved, progress):
+                            close = gr.update(visible=False)
+                            try:
+                                target, existing = locate()
+                                if approved is None:
+                                    if target.exists() or target.is_symlink():
+                                        existing = target
+                                    if existing is not None:
+                                        signature = (sd_cpp_downloads.replacement_signature(target)
+                                                     if existing == target else None)
+                                        message = f'File already present at <code>{escape(str(existing))}</code>.'
+                                        if existing == target:
+                                            message += ' A verified download will replace this file.'
+                                        else:
+                                            message += f' Download to <code>{escape(str(target))}</code>.'
+                                        return message, (str(target), signature), gr.update(visible=True)
+                                    signature = None
+                                else:
+                                    approved_target, signature = approved
+                                    if str(target) != approved_target:
+                                        raise sd_cpp.BackendError('The download destination changed. Check the file again.')
+                                sd_cpp_downloads.download_one(
+                                    asset, target, lambda fraction, name: progress(fraction, desc=name),
+                                    replace_signature=signature)
+                                return f'Ready · <code>{escape(str(target))}</code>', None, close
+                            except sd_cpp.BackendError as error:
+                                return escape(str(error)), None, close
+                            except (OSError, ValueError, HTTPException) as error:
+                                return f'Download could not finish ({type(error).__name__}). Retry or use the direct link.', None, close
+
+                        def start(progress=gr.Progress()):
+                            return transfer(None, progress)
+
+                        def confirm(approved, progress=gr.Progress()):
+                            if approved is None:
+                                return 'Click Download to check the file again.', None, gr.update(visible=False)
+                            return transfer(approved, progress)
+
+                        outputs = [status, confirmation, confirm_row]
+                        file_download_events.extend((
+                            button.click(start, outputs=outputs, queue=True, show_progress=True),
+                            proceed.click(confirm, inputs=confirmation, outputs=outputs, queue=True, show_progress=True),
+                        ))
+                        cancel.click(lambda: ('Download cancelled.', None, gr.update(visible=False)),
+                                     outputs=outputs, queue=False, show_progress=False)
 
                     def add_model_download(backend):
                         with gr.Row():
                             button = gr.Button('Download missing files', size='sm', scale=3)
                             info = gr.Button('i', size='sm', scale=0, min_width=28,
                                              elem_classes='model_info_button')
-                        file_status = gr.Markdown(model_file_status(backend))
+                        file_status = gr.Markdown(model_file_status(backend, initial_index))
                         message = gr.Markdown('')
                         direct_links = '**Direct downloads**\n\n' + '\n'.join(
                             f'- [{asset.filename}]({asset.url})' for asset in sd_cpp_downloads.CATALOG[backend])
@@ -1851,33 +1928,32 @@ with shared.gradio_root:
                                 status = escape(str(error))
                             except (OSError, ValueError, HTTPException) as error:
                                 status = f'Download could not finish ({type(error).__name__}). Retry or use the direct links.'
-                            choices = base_model_choices()
+                            index = sd_cpp_split.scan(modules.config)
+                            choices = base_model_choices(index)
                             valid = {value for value in choices if not value.startswith(sd_cpp_split.HEADING)}
                             if current_base not in valid:
-                                names = sd_cpp_split.choices(modules.config, backend)[0]
+                                names = sd_cpp_split.choices(modules.config, backend, index)[0]
                                 current_base = sd_cpp_split.BASE_PREFIX[backend] + names[0] if names else None
                             return [gr.update(choices=choices, value=current_base), status,
-                                    *refresh_split_models(*current), *all_model_statuses()]
+                                    *refresh_split_models(index, current), *all_model_statuses(index)]
 
                         model_buttons.append((button, download, message))
 
+                        def locate_model_file(slot):
+                            _, installed, path = next(row for i, row in enumerate(
+                                sd_cpp_downloads.model_files(modules.config, backend)) if i == slot)
+                            return sd_cpp_downloads.model_target(modules.config, backend, slot), path if installed else None
+
+                        for slot, asset in enumerate(sd_cpp_downloads.CATALOG[backend]):
+                            add_file_download(asset, lambda slot=slot: locate_model_file(slot))
+
                         if backend == sd_cpp.KREA_TURBO:
-                            vision_button = gr.Button('Download vision projector', size='sm')
-                            gr.Markdown('Optional for Image Prompt with a separate GGUF encoder (454 MB). '
+                            gr.Markdown('Optional for Image Prompt with a separate GGUF encoder. '
                                         '[Krea 2 Turbo style reference LoRA]'
                                         '(https://huggingface.co/ostris/krea2_turbo_style_reference)')
+                            add_file_download(sd_cpp_downloads.KREA_VISION, lambda: (
+                                sd_cpp_downloads.vision_target(modules.config), sd_cpp_split.find_vision(modules.config)))
 
-                            def install_vision(progress=gr.Progress()):
-                                try:
-                                    sd_cpp_downloads.download_vision(
-                                        modules.config, lambda fraction, name: progress(fraction, desc=name))
-                                except sd_cpp.BackendError as error:
-                                    return escape(str(error))
-                                except (OSError, ValueError, HTTPException) as error:
-                                    return f'Vision download could not finish ({type(error).__name__}).'
-                                return 'Krea 2 Turbo vision projector is ready.'
-
-                            vision_button.click(install_vision, outputs=message, queue=True, show_progress=True)
 
                     with gr.Accordion('Model Downloads', open=False):
                         gr.Markdown('FLUX.2 and Z-Image can share Qwen3 4B. FLUX.3 and Krea share Qwen3-VL 4B. '
@@ -1894,90 +1970,59 @@ with shared.gradio_root:
                                                queue=True, show_progress=True)
                         check_models.click(rescan_models, inputs=split_fields,
                                            outputs=[base_model, *split_fields, *model_cards], queue=False)
-                        refresh_files.click(all_model_statuses, outputs=model_cards, queue=False, show_progress=False)
+                        refresh_inputs = split_fields
+                        refresh_outputs.extend([*split_fields, *model_cards])
+                        refresh_files.click(refresh_files_clicked, refresh_inputs, refresh_outputs,
+                                            queue=False, show_progress=False).then(
+                            split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
+
+                        with gr.Accordion('SDXL and SD 1.5 Checkpoints', open=True):
+                            gr.Markdown('Each checkpoint includes its text encoder and VAE. '
+                                        'Choose an installed checkpoint under **Base Model**.')
+                            for family, entries in sd_cpp_downloads.CHECKPOINTS.items():
+                                gr.Markdown('**SDXL**' if family == 'SDXL' else '**SD 1.5**')
+                                for title, asset in entries:
+                                    add_file_download(asset, lambda family=family, asset=asset:
+                                                      sd_cpp_downloads.checkpoint_location(modules.config, family, asset),
+                                                      title)
+
+                        with gr.Accordion('SDXL and SD 1.5 Edit References', open=False):
+                            gr.Markdown('For CPP masked edits, install the shared CLIP Vision encoder '
+                                        'and the IP-Adapter Plus weights for your checkpoint family.')
+                            for folder, filename, asset in sd_cpp_downloads.SD_REFERENCE_FILES:
+                                add_file_download(asset, lambda folder=folder, filename=filename:
+                                                  sd_cpp_downloads.reference_asset_location(modules.config, folder, filename),
+                                                  filename=filename)
 
                         with gr.Group():
                             gr.Markdown('**Fooocus Upscaler** · Fast Upscale for all local models')
-                            with gr.Row():
-                                upscale_button = gr.Button('Download upscaler', size='sm', scale=3)
-                                upscale_info = gr.Button('i', size='sm', scale=0, min_width=28,
-                                                         elem_classes='model_info_button')
-                            asset = sd_cpp_downloads.FOOOCUS_UPSCALER
-                            attach_model_info(upscale_info, f'[{asset.filename}]({asset.url}) (34 MB)')
 
-                            def upscaler_status():
-                                target = sd_cpp_downloads.upscaler_target(modules.config)
-                                if target.is_file() and target.stat().st_size == asset.size:
-                                    return 'Upscaler installed.'
-                                return f'Install to <code>{escape(str(target))}</code>.'
+                            def locate_upscaler():
+                                path = sd_cpp_downloads.upscaler_target(modules.config)
+                                return path, path if path.is_file() else None
 
-                            upscale_status = gr.Markdown(upscaler_status())
-                            refresh_files.click(upscaler_status, outputs=upscale_status, queue=False,
-                                                show_progress=False)
-
-                            def install_upscaler(progress=gr.Progress()):
-                                try:
-                                    sd_cpp_downloads.download_upscaler(
-                                        modules.config, lambda fraction, name: progress(fraction, desc=name))
-                                except sd_cpp.BackendError as error:
-                                    return escape(str(error))
-                                except (OSError, ValueError, HTTPException) as error:
-                                    return f'Upscaler download could not finish ({type(error).__name__}).'
-                                return upscaler_status()
-
-                            upscale_button.click(install_upscaler, outputs=upscale_status,
-                                                 queue=True, show_progress=True)
+                            add_file_download(sd_cpp_downloads.FOOOCUS_UPSCALER, locate_upscaler)
 
                         with gr.Accordion('Community Models and LoRAs', open=False):
                             gr.Markdown('Optional third-party weights. Install the matching base model and '
                                         'components before generating. The information buttons include model cards.')
 
-                            def add_community_download(entry):
-                                family = entry.backend.removesuffix(' (CPP)')
-                                size = (f'{entry.file.size / 10**9:.2f} GB' if entry.file.size >= 10**9
-                                        else f'{entry.file.size / 10**6:.0f} MB')
-                                kind = 'LoRA' if entry.lora_name else 'Checkpoint'
-                                gr.Markdown(f'**{entry.title}** · {kind} · {size}  \n'
-                                            f'{family} · {entry.description}')
-                                with gr.Row():
-                                    button = gr.Button('Download', size='sm', scale=3)
-                                    info = gr.Button('i', size='sm', scale=0, min_width=28,
-                                                     elem_classes='model_info_button')
-                                attach_model_info(info, f'[Direct download]({entry.file.url})  \n'
-                                                        f'[Model card and license](https://huggingface.co/{entry.file.repo})')
-
-                                def file_status():
-                                    try:
-                                        target, installed = sd_cpp_downloads.community_file(modules.config, entry)
-                                    except (sd_cpp.BackendError, OSError) as error:
-                                        return escape(str(error))
-                                    label = 'Installed' if installed else 'Destination'
-                                    return f'{label} · <code>{escape(str(target))}</code>'
-
-                                status = gr.Markdown(file_status())
-                                refresh_files.click(file_status, outputs=status, queue=False, show_progress=False)
-
-                                def install(progress=gr.Progress()):
-                                    try:
-                                        sd_cpp_downloads.download_community(
-                                            modules.config, entry,
-                                            lambda fraction, name: progress(fraction, desc=name))
-                                    except sd_cpp.BackendError as error:
-                                        return escape(str(error))
-                                    except (OSError, ValueError, HTTPException) as error:
-                                        return f'Download could not finish ({type(error).__name__}).'
-                                    return file_status()
-
-                                download_event = button.click(install, outputs=status, queue=True, show_progress=True)
-                                download_event.then(all_model_statuses, outputs=model_cards,
-                                                    queue=False, show_progress=False)
-                                download_event.then(refresh_files_clicked, [], refresh_files_output + lora_ctrls,
-                                                    queue=False, show_progress=False).then(
-                                    split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
+                            def locate_community(entry):
+                                target = sd_cpp_downloads.community_paths(modules.config, entry)[0]
+                                path, installed = sd_cpp_downloads.community_file(modules.config, entry)
+                                return target, path if installed else None
 
                             for entry in sd_cpp_downloads.COMMUNITY:
                                 with gr.Group():
-                                    add_community_download(entry)
+                                    family = entry.backend.removesuffix(' (CPP)')
+                                    gr.Markdown(f'{family} · {entry.description}')
+                                    add_file_download(entry.file, lambda entry=entry: locate_community(entry),
+                                                      entry.title, entry.filename)
+
+                        for event in file_download_events:
+                            event.then(refresh_files_clicked, refresh_inputs, refresh_outputs,
+                                       queue=False, show_progress=False).then(
+                                split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
 
                     with gr.Accordion('Fooocus Advanced Legacy', open=False):
                         gr.Markdown('Install the verified Fooocus Advanced 0.9.4 engine for local SDXL and SD 1.5.')

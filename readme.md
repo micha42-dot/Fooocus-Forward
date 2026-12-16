@@ -77,7 +77,11 @@ top-level `checkpoints/` or `diffusion_models/` folder are still detected, as ar
 existing SDXL and SD 1.5 LoRAs in `loras/`.
 
 Use **Model Downloads** in the **Advanced** tab to download supported weights
-into the configured folders. After copying files manually while Fooocus is
+into the configured folders. The SDXL section offers SDXL 1.0, RealVisXL V5.0
+FP16 and Realism Engine SDXL v3.0 VAE. The SD 1.5 section offers Stable Diffusion
+1.5 and Realistic Vision V5.1 VAE (FP16). Each is a single checkpoint with an
+included text encoder and VAE. The **Download** button under each file checks
+for an existing copy and asks before downloading again. After copying files manually while Fooocus is
 running, click **Refresh All Files** and select the checkpoint under **Base Model**.
 
 ### Optional Vulkan backend on Windows
@@ -88,8 +92,8 @@ The add-on reuses the Python environment and model folders set up above.
 [Download the latest Windows packages](https://github.com/micha42-dot/Fooocus-Forward/releases/latest)
 
 1. Close Fooocus. Extract the main **Windows-CUDA12-x64.zip** first. Then extract
-   **Windows-Vulkan-Optional-x64.zip** and merge the two top-level
-   `Fooocus Forward 0.9.7 Experimental` folders.
+   **Windows-Vulkan-Optional-x64.zip** and merge their matching top-level
+   Fooocus Forward folders.
 2. Check that `Start-Vulkan.bat`, `test_vulkan.py`, and the `vulkan` folder sit
    beside the existing `Fooocus` folder and `Start-CPP.bat`. Keep the `cuda` and
    `vulkan` runtime folders separate.

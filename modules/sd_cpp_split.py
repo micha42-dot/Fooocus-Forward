@@ -46,38 +46,55 @@ def model_folders(config):
             getattr(config, 'paths_z_image_vae', [config.path_vae]))
 
 
-def _compatible_path(path, slot, backend):
-    if _matches(path.name, slot, backend):
-        return True
-    from modules.sd_cpp_downloads import renamed_asset
-    return renamed_asset(path, slot, backend)
+def _compatible_path(path, slot, backend, signature=None):
+    from modules.sd_cpp_downloads import catalog_match
+    match = catalog_match(path, slot, backend, signature)
+    if match is not None:
+        return match
+    return bool(_matches(path.name, slot, backend) and _check_header(path, slot, backend))
 
 
-def choices(config, backend=Z_IMAGE):
-    rows = []
+def scan(config, backends=SPLIT_BACKENDS):
+    """One snapshot per refresh. Keep the first valid copy across search roots."""
+    from modules.sd_cpp_downloads import file_signature
+    index = {backend: [{}, {}, {}] for backend in backends}
     for slot, roots in enumerate(model_folders(config)):
-        names = set()
-        for folder in roots:
-            root = Path(folder).resolve()
+        for root in dict.fromkeys(Path(folder).resolve() for folder in roots):
             for path in root.rglob('*'):
                 if path.suffix.lower() not in ('.gguf', '.safetensors', '.sft'):
                     continue
                 try:
-                    if (path.is_file() and path.resolve().is_relative_to(root)
-                            and _compatible_path(path, slot, backend)):
-                        names.add(str(path.relative_to(root)))
-                except OSError:
+                    resolved = path.resolve()
+                    if (not resolved.is_relative_to(root) or not resolved.is_file()
+                            or resolved.suffix.lower() != path.suffix.lower()):
+                        continue
+                    name = str(path.relative_to(root))
+                    signature = file_signature(resolved)
+                    for backend, rows in index.items():
+                        if name not in rows[slot] and _compatible_path(resolved, slot, backend, signature):
+                            rows[slot][name] = resolved
+                except (OSError, ValueError, RuntimeError, struct.error, IndexError):
                     continue
-        preferred = _SLOTS[backend][slot][3].lower()
-        rows.append(sorted(names, key=lambda n: (Path(n).name.lower() != preferred, n.lower())))
-    return rows
+    for backend, rows in index.items():
+        for slot, files in enumerate(rows):
+            preferred = _SLOTS[backend][slot][3].lower()
+            names = sorted(files, key=lambda n: (Path(n).name.lower() != preferred, n.lower()))
+            rows[slot] = {name: files[name] for name in names}
+    return index
 
 
-def initial_backend(config):
+def choices(config, backend=Z_IMAGE, index=None):
+    if index is None:
+        index = scan(config, (backend,))
+    return [list(files) for files in index[backend]]
+
+
+def initial_backend(config, index=None):
     # Prefer a complete set. If a file is missing, let the UI show which slot.
     partial = None
-    for backend in SPLIT_BACKENDS:
-        rows = choices(config, backend)
+    if index is None:
+        index = scan(config)
+    for backend, rows in index.items():
         if all(rows):
             return backend
         if rows[0] and not partial:
@@ -93,7 +110,12 @@ def _check_header(path, slot, backend):
         return (magic == b'GGUF' and version in (2, 3) and tensors > 0
                 and 24 + tensors * 24 + fields * 12 < path.stat().st_size)
     from safetensors import safe_open
-    with safe_open(str(path), framework='np') as weights:
+    from safetensors import SafetensorError
+    try:
+        opened = safe_open(str(path), framework='np')
+    except SafetensorError:
+        return False
+    with opened as weights:
         for key in weights.keys():
             if slot == 0 and backend == KREA_TURBO:
                 keys = weights.keys()
@@ -126,27 +148,21 @@ def resolve_file(roots, name, slot, backend):
     if (not isinstance(name, str) or not name or Path(name).anchor or '..' in Path(name).parts
             or ':' in name or '\0' in name):
         raise BackendError(f'Select {label} from models/{folder} (e.g. {example}). Refresh All Files after copying.')
-    from modules.sd_cpp_downloads import expected_size
-    size = expected_size(name, slot, backend)
-    try:
-        for configured in roots:
+    invalid = False
+    for configured in roots:
+        try:
             root = Path(configured).resolve()
             path = (root / name).resolve()
             if not path.is_relative_to(root):
-                raise BackendError(f'{label} must stay inside its configured folder.')
+                continue
             if path.is_file():
-                # An incomplete copy in an earlier library must not hide a
-                # complete file of the same name in another configured root.
-                if size is not None and len(roots) > 1 and path.stat().st_size != size:
-                    continue
-                if (path.suffix.lower() != Path(name).suffix.lower()
-                        or not _compatible_path(path, slot, backend) or not _check_header(path, slot, backend)):
-                    raise BackendError(f'Incompatible {label} file. Try {example}.')
-                return path
-    except BackendError:
-        raise
-    except Exception as exc:
-        raise BackendError(f'Cannot read {label}. Check that the download is complete.') from exc
+                if path.suffix.lower() == Path(name).suffix.lower() and _compatible_path(path, slot, backend):
+                    return path
+                invalid = True
+        except (OSError, ValueError, RuntimeError, struct.error, IndexError):
+            invalid = True
+    if invalid:
+        raise BackendError(f'Incompatible or incomplete {label} file. Try {example}.')
     raise BackendError(f'Missing {label} in models/{folder}. Refresh All Files.')
 
 

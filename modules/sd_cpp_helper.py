@@ -355,20 +355,25 @@ class Engine:
         self.sampling = False
         if getattr(self, 'profile', False):
             self.phase = 'encode' if self.ctx else 'load'
+        self.operation = 'model options'
         if not self.ctx:
             opt = options(lib, lib.sd_ctx_opt_create, context)
             try:
+                self.operation = 'model loading'
                 check(lib.sd_ctx_create(opt, c.byref(self.ctx)))
             finally:
                 lib.sd_opt_free(opt)
             if getattr(self, 'profile', False):
                 self.phase = 'encode'
+        self.operation = 'image options'
         settings = ProgressOptions(False, Preview(b'proj' if preview else b'none', preview or 1, True, False))
         check(lib.sd_ctx_set_progress_callback(self.ctx, self.progress, None, c.byref(settings)))
         opt = options(lib, lib.sd_img_gen_opt_create, image)
         result = Ptr()
         try:
+            self.operation = 'generation'
             check(lib.sd_generate_image(self.ctx, opt, c.byref(result)))
+            self.operation = 'image output'
             if not result or lib.sd_result_get_image_count(result) != 1:
                 raise ValueError('Expected one image')
             if 'guidance_schedule=' in image.get('sample.args', ''):
@@ -421,7 +426,14 @@ def main():
         try:
             send('ready', engine.devices)
             for line in sys.stdin.buffer:
-                engine.generate(**read_job(line, sys.stdin.buffer))
+                engine.operation = 'request input'
+                try:
+                    engine.generate(**read_job(line, sys.stdin.buffer))
+                except Exception as exc:
+                    # Only fixed labels and numeric API statuses may cross the wire.
+                    reason = str(exc) if re.fullmatch(r'CPP status -?\d+', str(exc)) else type(exc).__name__
+                    send('error', f'{engine.operation}: {reason}')
+                    return
         finally:
             engine.close()
 

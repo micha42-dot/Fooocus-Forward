@@ -70,6 +70,18 @@ options save at the requested scale even when diffusion uses a larger working
 canvas. Install the optional **Fooocus Upscaler** from **Advanced > Model Downloads**
 for Fast Upscale. Enhance uses the existing local SAM or SAM 3 setup for detection.
 
+FLUX.2, FLUX.3 and Z-Image Turbo receive a reference image from the current edit
+crop. Krea 2 Turbo also uses this reference when a compatible editing LoRA is
+selected and its Qwen3-VL vision components are installed. Outpaint references
+use the original pixels beside the extension. Forward composites the result with
+the original using the feathered mask.
+
+For standard SDXL and SD 1.5 safetensors checkpoints, install CLIP Vision and
+the matching IP-Adapter Plus via **Model Downloads → SDXL and SD 1.5 Edit
+References**. CPP uses those weights to guide masked edits from the original
+crop. The optional Fooocus SDXL inpaint companion continues to use its own
+conditioning.
+
 FLUX Klein also supports instruction-based editing with up to four references
 under **Input Image > Image Prompt**. Select **ImagePrompt** and describe the edit.
 FLUX uses its own reference conditioning. Stop At and Weight apply to SDXL.

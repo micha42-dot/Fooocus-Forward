@@ -29,6 +29,7 @@ FLUX3_KLEIN = 'FLUX.3 Image Klein (CPP)'
 KREA_TURBO = 'Krea 2 Turbo (CPP)'
 FLUX_BACKENDS = (FLUX_KLEIN, FLUX3_KLEIN)
 REFERENCE_BACKENDS = (*FLUX_BACKENDS, KREA_TURBO)
+MASK_REFERENCE_BACKENDS = (*REFERENCE_BACKENDS, Z_IMAGE)
 # Model-specific defaults. The flux2 scheduler is not an SDXL scheduler.
 SPLIT_BACKENDS = {Z_IMAGE: (8, 'normal'), FLUX_KLEIN: (4, 'flux2'), FLUX3_KLEIN: (16, 'normal'),
                   KREA_TURBO: (8, 'normal')}
@@ -490,7 +491,8 @@ class RenderRequest:
             raise BackendError('Invalid steps, seed, guidance scale or CLIP skip.')
         if self.init_image is None and not self.image_prompts and not self.prompt.strip():
             raise BackendError('Enter a prompt for stable-diffusion.cpp.')
-        if self.references and self.split_backend not in REFERENCE_BACKENDS:
+        reference_backends = MASK_REFERENCE_BACKENDS if self.mask is not None else REFERENCE_BACKENDS
+        if self.references and self.split_backend not in reference_backends:
             raise BackendError('Choose a reference-capable CPP model for Image Prompt.')
         if self.vision and not (self.references and self.split_backend == KREA_TURBO):
             raise BackendError('The vision projector is only used for Krea 2 Turbo reference images.')
@@ -504,7 +506,9 @@ class RenderRequest:
                 raise BackendError('Choose a split model and its matching text encoder.')
             _, scheduler = SPLIT_BACKENDS[self.split_backend]
             if (not self.vae or self.negative or self.sd1 or self.xl_refiner or self.split_sigmas
-                    or self.image_prompts or self.fooocus or (self.references and self.init_image is not None)
+                    or self.image_prompts or self.fooocus
+                    or (self.references and self.init_image is not None
+                        and self.mask is None)
                     or self.ucache or self.trace_cfg or self.test_speed is not None or self.detail is not None
                     or (self.sampler, self.scheduler, self.cfg) != ('euler', scheduler, 1.)):
                 raise BackendError(f'Use the {self.split_backend} recipe, the matching text encoder and VAE.')
@@ -580,7 +584,9 @@ class RenderRequest:
                 raise BackendError('Choose a refiner switch that leaves at least one step for each SDXL model.')
             return ['-M', 'dgl', '--script', 'refiner.dgl'] + (['--mmap'] if '--mmap' in extra else [])
         if self.image_prompts:
-            if self.init_image is not None:
+            if self.init_image is not None and not (
+                    self.mask is not None and getattr(self.image_prompts, 'masked', False)
+                    and not self.fooocus and not self.ucache):
                 raise BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
             return ['-M', 'dgl', '--script', 'ip.dgl']
         if self.loras:
@@ -825,7 +831,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                    'Check that both checkpoints are full SDXL models and the LoRAs match.')
             if '--script' in command:
                 raise BackendError(f'CPP Image Prompt failed (exit {process.returncode}). '
-                                   'Check SDXL Plus adapters, CLIP Vision, model and available memory.')
+                                   'Check the matching IP-Adapter Plus weights, CLIP Vision, model and available memory.')
             raise BackendError(f'sd-cli exited with code {process.returncode}. Check the model, device and CLI version.')
         _report_timings(reader, steps, record_stage, trace_cfg=profile or '--verbose' in command,
                         mmap='--mmap' in command, profile=profile, record_counter=record_counter)
@@ -840,6 +846,8 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
     cli = executable(cli)
     command = [str(cli), *request.arguments()]
     if request.llm:
+        print(f'[CPP files] model={request.checkpoint.name}, encoder={request.llm.name}, '
+              f'vae={request.vae.name}, size={request.width}x{request.height}, LoRAs={len(request.loras)}', flush=True)
         print(f'[CPP] {request.split_backend}, Euler/{request.cpp_scheduler}, {request.steps} steps, '
               f'CFG 1, CPU weight offload, {len(request.references)} reference(s).', flush=True)
     if request.cfg_cutoff:

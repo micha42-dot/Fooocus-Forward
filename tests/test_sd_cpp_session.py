@@ -37,6 +37,9 @@ for line in sys.stdin.buffer:
         data = sys.stdin.buffer.read(image['width'] * image['height'])
         if data != bytes([255, 0]) * (image['width'] * image['height'] // 2):
             sys.exit(3)
+    if image['prompt'] == 'load error':
+        send('error', 'model loading: CPP status 1')
+        sys.exit(0)
     if image['prompt'] == 'crash':
         sys.exit(1)
     if job['preview']:
@@ -251,6 +254,14 @@ class TestSession(unittest.TestCase):
     def cli_result(command, folder, *_):
         Image.new('RGB', (64, 80)).save(folder / 'image.png')
 
+    def test_context_failure_reports_stage_before_fallback(self):
+        warn = Mock()
+        with patch.object(sd_cpp, '_run', side_effect=self.cli_result) as cli:
+            self.draw(replace(self.req, prompt='load error'), warn=warn)
+            cli.assert_called_once()
+        self.assertIn('model loading: CPP status 1', warn.call_args.args[0])
+        self.assertNotIn('load error', warn.call_args.args[0])
+
     def test_failed_runtime_uses_cli_and_avoids_restart_loop(self):
         warn = Mock()
         with patch.object(sd_cpp, '_run', side_effect=self.cli_result) as cli:
@@ -258,6 +269,7 @@ class TestSession(unittest.TestCase):
             self.draw(warn=warn)
             self.assertEqual(cli.call_count, 2)
         warn.assert_called_once()
+        self.assertIn('exit 1 (0x00000001)', warn.call_args.args[0])
         self.assertIsNone(self.session.process)
 
     def test_special_modes_and_opt_out_always_use_cli(self):

@@ -83,6 +83,52 @@ class SharedDownloads(unittest.TestCase):
         self.assertEqual(path, shared / asset.filename)
         self.assertEqual(split.resolve_file([local, shared], installed, 1, family), path)
 
+    def test_invalid_preferred_encoder_is_never_selected(self):
+        family = sd_cpp.Z_IMAGE
+        local = self.config.paths_text_encoders[0]
+        self.config.paths_text_encoders = [local]
+        local.mkdir()
+        preferred = downloads.QWEN3_INSTRUCT
+        valid = downloads.CATALOG[family][1]
+        data = self.content[preferred.url]
+        (local / valid.filename).write_bytes(self.content[valid.url])
+        for damaged in (data[:-1], data[:-1] + b'?'):
+            with self.subTest(size=len(damaged)):
+                (local / preferred.filename).write_bytes(damaged)
+                self.assertEqual(split.choices(self.config, family)[1], [valid.filename])
+                self.assertEqual(list(downloads.model_files(self.config, family))[1][1], valid.filename)
+                with self.assertRaises(sd_cpp.BackendError):
+                    split.resolve_file([local], preferred.filename, 1, family)
+
+    def test_refresh_scans_each_directory_once_and_sees_new_files(self):
+        asset = downloads.CATALOG[sd_cpp.FLUX_KLEIN][1]
+        self.shared.mkdir()
+        self.assertFalse(split.scan(self.config)[sd_cpp.FLUX_KLEIN][1])
+        (self.shared / asset.filename).write_bytes(self.content[asset.url])
+        with patch.object(Path, 'rglob', autospec=True, side_effect=Path.rglob) as walk:
+            index = split.scan(self.config)
+            for family in downloads.CATALOG:
+                list(downloads.model_files(self.config, family, index))
+                split.choices(self.config, family, index)
+            self.assertEqual(walk.call_count, 4)
+        for family in (sd_cpp.Z_IMAGE, sd_cpp.FLUX_KLEIN):
+            self.assertIn(asset.filename, index[family][1])
+
+    def test_disk_digest_cache_survives_restart_and_detects_replacement(self):
+        self.shared.mkdir()
+        path = self.shared / 'large.gguf'
+        path.write_bytes(bytes(1024 * 1024))
+        signature = downloads.file_signature(path)
+        with patch.object(downloads, '_digest_path', return_value=self.shared / 'digest'):
+            expected = downloads._file_digest(path, signature)
+            downloads._file_digest.cache_clear()
+            with patch.object(downloads.hashlib, 'sha256', side_effect=AssertionError('rehashed')):
+                self.assertEqual(downloads._file_digest(path, signature), expected)
+            other = self.shared / 'replacement'
+            other.write_bytes(b'?' * signature[0])
+            other.replace(path)
+            self.assertNotEqual(downloads._file_digest(path, downloads.file_signature(path)), expected)
+
     def test_instruct_is_valid_for_z_image_only(self):
         asset = downloads.QWEN3_INSTRUCT
         self.shared.mkdir()

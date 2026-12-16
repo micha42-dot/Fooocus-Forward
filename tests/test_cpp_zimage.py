@@ -25,9 +25,9 @@ class Turbo(unittest.TestCase):
         root = self.root = Path(tmp.name).resolve()
         self.config = SimpleNamespace(paths_diffusion_models=[root / 'diffusion_models'],
                                       paths_text_encoders=[root / 'text_encoders'], path_vae=root / 'vae')
-        self.model = root / 'diffusion_models' / 'z_image_turbo-Q4_K.gguf'
-        self.encoder = root / 'text_encoders' / 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf'
-        self.vae = root / 'vae' / 'ae.safetensors'
+        self.model = root / 'diffusion_models' / 'z_image_turbo-0-fixture.gguf'
+        self.encoder = root / 'text_encoders' / 'Qwen3-4B-Instruct-2507-Q4_K_M-fixture.gguf'
+        self.vae = root / 'vae' / 'ae-fixture.safetensors'
         self.files = self.model, self.encoder, self.vae
         self.names = [p.name for p in self.files]
         for path in self.files:

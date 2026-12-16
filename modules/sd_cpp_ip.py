@@ -59,6 +59,34 @@ def prepare(job, config):
     return ImagePrompts(vision, negative if negative.is_file() else None, tuple(refs))
 
 
+def masked_reference(config, request):
+    """Offer optional conditioning for standard four-channel SD checkpoints."""
+    if request.checkpoint.suffix.lower() not in ('.safetensors', '.sft'):
+        return None
+    family = 'sd1' if request.sd1 else 'sdxl'
+    stem = 'ip-adapter-plus_sd15' if request.sd1 else 'ip-adapter-plus_sdxl_vit-h'
+    try:
+        adapter = _installed(config.path_controlnet, stem + '.safetensors', stem + '.bin')
+        vision = _installed(config.path_clip_vision, 'clip_vision_vit_h.safetensors', 'clip_vision_h.safetensors')
+    except (AttributeError, BackendError):
+        return None
+
+    from safetensors import SafetensorError, safe_open
+    key = 'model.diffusion_model.input_blocks.0.0.weight'
+    try:
+        with safe_open(str(request.checkpoint), framework='np') as weights:
+            if key not in weights.keys() or weights.get_slice(key).get_shape()[1] != 4:
+                return None
+    except (OSError, SafetensorError):
+        return None
+
+    def with_image(pixels):
+        image = np.asarray(Image.fromarray(pixels).resize((224, 224), Image.Resampling.BICUBIC))
+        return ImagePrompts(vision, None, (Reference(image, adapter, .75, .5),), family=family, masked=True)
+
+    return with_image
+
+
 def _flatten_adapter(source, destination):
     """The pinned loader requires flat image_proj.* and ip_adapter.* tensor names."""
     import torch
@@ -85,6 +113,8 @@ class ImagePrompts:
     vision: Path
     negative: Path | None
     references: tuple[Reference, ...]
+    family: str = 'sdxl'
+    masked: bool = False
 
     def write(self, directory, request, cancelled, preview):
         adapters = {}
@@ -115,7 +145,7 @@ class ImagePrompts:
                  f'vision = load_vision_encoder({literal(self.vision.as_posix())})']
         ids = {key: i for i, key in enumerate(adapters)}
         for key, path in adapters.items():
-            lines.append(f'adapter{ids[key]} = ip_adapter::load({literal(path.as_posix())}, family = "sdxl")')
+            lines.append(f'adapter{ids[key]} = ip_adapter::load({literal(path.as_posix())}, family = {literal(self.family)})')
         if self.negative:
             lines.append('negative_image = tensor::load("negative.npy")')
         else:
@@ -138,5 +168,5 @@ class ImagePrompts:
             lines.extend([f'pos{i+1} = ip_adapter::apply(pos{i}, adapter{n}, tokens{i}, {args})',
                           f'neg{i+1} = ip_adapter::apply(neg{i}, adapter{n}, {negative}, {args})'])
         count = len(self.references)
-        lines += sampling_lines(req, count, preview, tiled=True)
+        lines += sampling_lines(req, count, preview, tiled=req.vae_tiling if self.masked else True)
         return '\n'.join(lines) + '\n'

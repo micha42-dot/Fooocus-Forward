@@ -160,7 +160,7 @@ class TestGenerationRuntime(unittest.TestCase):
         sampler = Mock()
         preview = Mock(side_effect=FileNotFoundError('preview checkpoint unavailable'))
         ldm = SimpleNamespace(modules=SimpleNamespace(sample=sampler, samplers=Mock(), model_management=Mock()))
-        ksampler = load_function('modules/core.py', 'ksampler', modules=Mock(), ldm_patched=ldm,
+        ksampler = load_function('modules/core.py', 'ksampler', modules=Mock(**{'performance_metrics.current_metrics.return_value':None}), ldm_patched=ldm,
                                  reset_unet_cache=reset_unet_cache, get_previewer=preview)
         latent = torch.zeros(1, 4, 8, 8)
         caches = [DeepCache(), DeepCache()]

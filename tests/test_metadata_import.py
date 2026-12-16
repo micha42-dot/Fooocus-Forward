@@ -113,7 +113,8 @@ class TestMetadataImport(unittest.TestCase):
         tree = ast.parse(source.read_bytes())
         callbacks = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
             'api_provider_changed', 'update_model_controls', 'base_model_changed')]
-        scope = dict(gr=meta_parser.gr, modules=meta_parser.modules, external_api=external_api,
+        from modules import sd_cpp_split
+        scope = dict(sd_cpp_split=sd_cpp_split, gr=meta_parser.gr, modules=meta_parser.modules, external_api=external_api,
                      model_families=model_families, render_api_key_status=Mock(),
                      get_aspect_ratio_state=Mock(return_value=([], 'square')),
                      get_performance_state=Mock(return_value=([], 'Speed')))

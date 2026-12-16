@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from modules import constants, flags, tiled_upscale as tiles
-from modules.sd_cpp import BackendError, Cancelled
+from modules.sd_cpp import BackendError, Cancelled, FLUX_BACKENDS, KREA_TURBO, MASK_REFERENCE_BACKENDS
 from modules.util import HWC3, get_image_shape_ceil, get_shape_ceil, resample_image, set_image_shape_ceil
 
 
@@ -220,19 +220,64 @@ class Edit:
     worker: object | None = None
     detail_upscale: Callable | None = None
     outpaint_sides: tuple = ()
+    reference_config: object | None = None
 
     def request(self, base):
         if self.outpaint_sides:
             return self.outpaint_sides[0][1].request(base)
         pixels = self.image
         if self.regions:
-            return self._region_request(base, self.regions[0])
-        if self.tiled:
-            pixels, _, _ = tiles.get_padded_tile(pixels, 0, 0)
+            request = self._region_request(base, self.regions[0])
+        else:
+            if self.tiled:
+                pixels, _, _ = tiles.get_padded_tile(pixels, 0, 0)
+            h, w = pixels.shape[:2]
+            request = replace(base, width=w, height=h, init_image=pixels, strength=self.strength,
+                              mask=self.mask, vae_tiling=(self.upscale or base.vae_tiling) and not self.tiled
+                              and self.fooocus is None, fooocus=self.fooocus)
+            request = self._apply_reference(request, self.area)
+        if request.references and (request.split_backend in FLUX_BACKENDS or request.split_backend == KREA_TURBO):
+            instruction = ('Extend the existing scene beyond its edges. Continue its subjects, lines, lighting '
+                           'and perspective naturally into the masked area.' if self.padding is not None else
+                           'Edit only the masked area. Match the surrounding scene, lighting and perspective.')
+            request = replace(request, prompt='\n'.join(filter(None, (instruction, request.prompt))))
+        return request
+
+    def _apply_reference(self, request, area):
+        if request.mask is None or request.fooocus or request.ucache:
+            return request
+        backend = request.split_backend
+        vision = None
+        if backend == KREA_TURBO:
+            if not (request.loras and self.reference_config):
+                return request
+            from modules.sd_cpp_split import reference_vision
+            try:
+                vision = reference_vision(self.reference_config, request.llm)
+            except BackendError:
+                return request
+        if backend in MASK_REFERENCE_BACKENDS:
+            return replace(request, references=(self._reference_pixels(request.init_image, area),), vision=vision)
+        if backend is None and self.reference_config is not None:
+            from modules.sd_cpp_ip import masked_reference
+            adapter = masked_reference(self.reference_config, request)
+            if adapter is not None:
+                return replace(request, image_prompts=adapter(self._reference_pixels(request.init_image, area)))
+        return request
+
+    def _reference_pixels(self, pixels, area):
+        if self.padding is not None:
+            # Give FLUX the real source next to this edit, excluding reflected padding.
+            (top, bottom), (left, right) = self.padding
+            height, width = self.original.shape[:2]
+            y0, y1, x0, x1 = area
+            pixels = self.original[max(top, y0):min(height - bottom, y1),
+                                   max(left, x0):min(width - right, x1)]
         h, w = pixels.shape[:2]
-        return replace(base, width=w, height=h, init_image=pixels, strength=self.strength,
-                       mask=self.mask, vae_tiling=(self.upscale or base.vae_tiling) and not self.tiled
-                       and self.fooocus is None, fooocus=self.fooocus)
+        scale = min(1., 512 / math.sqrt(h * w), 768 / max(h, w))
+        size = tuple(max(16, 16 * round(side * scale / 16)) for side in (w, h))
+        reference = pixels if size == (w, h) else resample_image(pixels, *size)
+        return reference
 
     @property
     def tile_count(self):
@@ -249,8 +294,9 @@ class Edit:
         if self.padding is not None:
             _soften_extension(pixels, self.alpha[crop] == 255, self.marked[crop] if self.marked is not None else None)
         height, width = pixels.shape[:2]
-        return replace(base, width=width, height=height, init_image=pixels, mask=mask, strength=self.strength,
-                       fooocus=None, vae_tiling=base.vae_tiling)
+        request = replace(base, width=width, height=height, init_image=pixels, mask=mask, strength=self.strength,
+                          fooocus=None, vae_tiling=base.vae_tiling)
+        return self._apply_reference(request, (y, y+h, x, x+w))
 
     def _render_regions(self, request, draw, cancelled):
         """Render only tiles that touch the mask, with original context in every crop."""

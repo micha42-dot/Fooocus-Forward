@@ -5,6 +5,11 @@ Inside its Advanced tab, expand Model Downloads.
 Click Download missing files for a model, or use its i button for direct links.
 Use Check installed model files to rescan without downloading anything.
 Forward verifies each completed download and reuses compatible local files.
+The first scan checks split-model catalog files against their SHA-256 digests.
+This can take a while for large files or network drives. Forward caches results
+in Fooocus/cache/model-digests and checks again when a file changes.
+Move damaged files out of the model folders, then check again or download
+the missing files. Forward never overwrites your existing model files.
 FLUX.2 and Z-Image share Qwen3 4B. Z-Image also accepts an existing Instruct-2507
 encoder. FLUX.3 and Krea share Qwen3-VL 4B, a different file of similar size.
 FLUX.2 and FLUX.3 share the same VAE. Download each shared file only once.
@@ -13,6 +18,29 @@ For manual installation, use Fooocus\models or the shared models root
 listed in Modellordner.txt next to Start-CPP.bat.
 Example for a shared model library: D:\AI\models
 In Models, use Base Model to select the installed model.
+The Download button under each file checks for an existing copy first.
+Choose Cancel to keep it, or Download anyway to fetch the verified catalog file.
+
+SDXL CHECKPOINTS - checkpoints\SDXL\
+
+Stable Diffusion XL 1.0 - sd_xl_base_1.0.safetensors
+https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/462165984030d82259a11f4367a4eed129e94a7b/sd_xl_base_1.0.safetensors
+
+RealVisXL V5.0 FP16 - RealVisXL_V5.0_fp16.safetensors
+https://huggingface.co/SG161222/RealVisXL_V5.0/resolve/ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc/RealVisXL_V5.0_fp16.safetensors
+
+Realism Engine SDXL v3.0 VAE - realismEngineSDXL_v30VAE.safetensors
+https://huggingface.co/misri/realismEngineSDXL_v30VAE/resolve/7d2f2de544b4aa26148b3a16b3469ed6dbb38a5c/realismEngineSDXL_v30VAE.safetensors
+
+SD 1.5 CHECKPOINTS - checkpoints\SD15\
+
+Stable Diffusion 1.5 - v1-5-pruned-emaonly.safetensors
+https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/451f4fe16113bff5a5d2269ed5ad43b0592e9a14/v1-5-pruned-emaonly.safetensors
+
+Realistic Vision V5.1 VAE (FP16) - realisticVisionV51_v51VAE.safetensors
+https://huggingface.co/casque/realisticVisionV51_v51VAE/resolve/3e2348af7fa174112b9df2291a8baa1e34b3bb52/realisticVisionV51_v51VAE.safetensors
+
+Each SDXL and SD 1.5 checkpoint includes the text encoder and VAE.
 Expand Model Settings to change the encoder, VAE, backend or refiner.
 LoRA controls are available below Model Settings.
 

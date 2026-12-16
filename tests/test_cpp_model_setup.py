@@ -12,8 +12,9 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
+from safetensors.numpy import save_file
 
-from modules import classic_source, sd_cpp, sd_cpp_downloads as downloads, sd_cpp_split as split
+from modules import classic_source, sd_cpp, sd_cpp_downloads as downloads, sd_cpp_ip, sd_cpp_split as split
 from modules.sd_cpp_session import prepare
 
 
@@ -42,9 +43,10 @@ class ModelSetup(unittest.TestCase):
             contents = pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(25)
             legacy = target.parent.parent / target.name
             target.write_bytes(contents)
-            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents) + 1),)}):
+            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents) + 1), *downloads.CATALOG[backend][1:])}):
                 self.assertIsNone(next(downloads.model_files(config, backend))[1])
-            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents)),)}):
+            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents), sha256=sha256(contents).hexdigest()),
+                                                          *downloads.CATALOG[backend][1:])}):
                 self.assertEqual(next(downloads.model_files(config, backend))[1],
                                  str(target.relative_to(target.parent.parent)))
                 target.replace(legacy)
@@ -89,6 +91,49 @@ class ModelSetup(unittest.TestCase):
             with patch.object(downloads, '_download_assets') as transfer:
                 downloads.download_community(config, entry, Mock())
             self.assertEqual(transfer.call_args.args[0], [])
+
+    def test_classic_checkpoints_use_family_folders_and_reuse_flat_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = SimpleNamespace(paths_checkpoints=[root / 'checkpoints', root / 'shared'])
+            for family, entries in downloads.CHECKPOINTS.items():
+                for title, asset in entries:
+                    with self.subTest(model=title):
+                        self.assertEqual(len(asset.revision), 40)
+                        self.assertEqual(len(asset.sha256), 64)
+                        fixture = replace(asset, size=6)
+                        target, existing = downloads.checkpoint_location(config, family, fixture)
+                        self.assertEqual(target, root / 'checkpoints' / family / asset.filename)
+                        self.assertIsNone(existing)
+                        flat = root / 'shared' / asset.filename
+                        flat.parent.mkdir(exist_ok=True)
+                        flat.write_bytes(b'weight')
+                        self.assertEqual(downloads.checkpoint_location(config, family, fixture), (target, flat))
+
+    def test_confirmed_download_replaces_only_a_verified_unchanged_file(self):
+        asset = downloads.Download('example/model', 'commit', 'model.safetensors', 3, sha256(b'new').hexdigest())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / asset.filename
+            path.write_bytes(b'old')
+            approved = downloads.replacement_signature(path)
+            with patch.object(downloads, 'urlopen', return_value=BytesIO(b'bad')):
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'verification failed'):
+                    downloads.download_one(asset, path, Mock(), replace_signature=approved)
+            self.assertEqual(path.read_bytes(), b'old')
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+            def change_during_transfer(*_, **__):
+                path.write_bytes(b'changed elsewhere')
+                return BytesIO(b'new')
+
+            with patch.object(downloads, 'urlopen', side_effect=change_during_transfer):
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'changed during download'):
+                    downloads.download_one(asset, path, Mock(), replace_signature=approved)
+            self.assertEqual(path.read_bytes(), b'changed elsewhere')
+            approved = downloads.replacement_signature(path)
+            with patch.object(downloads, 'urlopen', return_value=BytesIO(b'new')):
+                self.assertEqual(downloads.download_one(asset, path, Mock(), replace_signature=approved), 3)
+            self.assertEqual(path.read_bytes(), b'new')
 
     def test_explicit_download_checks_bytes_and_preserves_existing_files(self):
         content = b'model fixture'
@@ -141,8 +186,47 @@ class ModelSetup(unittest.TestCase):
                     self.assertEqual(job['image']['loras'], [(str(adapter.resolve()), .65)])
                     self.assertEqual(job['image']['sample.steps'], int(command[command.index('--steps') + 1]))
                     self.assertEqual(job['image']['sample.scheduler'], 'flux2' if backend == sd_cpp.FLUX_KLEIN else 'discrete')
-                    with self.assertRaises(sd_cpp.BackendError):
-                        replace(req, references=(pixels,)).arguments()
+                    if backend in (*sd_cpp.FLUX_BACKENDS, sd_cpp.Z_IMAGE):
+                        masked_cli = replace(req, references=(pixels,))
+                        self.assertIn('--ref-image', masked_cli.arguments())
+                        self.assertFalse(masked_cli.can_reuse)
+                        with self.assertRaises(sd_cpp.BackendError):
+                            replace(masked_cli, mask=None).arguments()
+                    else:
+                        with self.assertRaises(sd_cpp.BackendError):
+                            replace(req, references=(pixels,)).arguments()
+
+    def test_classic_masked_reference_uses_matching_ip_adapter_in_same_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = root / 'base.safetensors'
+            key = 'model.diffusion_model.input_blocks.0.0.weight'
+            save_file({key: np.zeros((1, 4, 3, 3), np.float32)}, str(model))
+            config = SimpleNamespace(path_controlnet=root, path_clip_vision=root)
+            pixels = np.full((64, 80, 3), 91, np.uint8)
+            mask = np.full((64, 80), 255, np.uint8)
+            (root / 'clip_vision_vit_h.safetensors').touch()
+            for sd1, family, stem in ((False, 'sdxl', 'ip-adapter-plus_sdxl_vit-h'),
+                                      (True, 'sd1', 'ip-adapter-plus_sd15')):
+                with self.subTest(family=family):
+                    base = sd_cpp.RenderRequest(model, 'new sky', '', 80, 64, 42, 4, 4., 'euler', 'normal', 1,
+                                                sd1=sd1, init_image=pixels, mask=mask, strength=.7, reuse=True)
+                    self.assertIsNone(sd_cpp_ip.masked_reference(config, base))
+                    adapter = root / (stem + '.safetensors')
+                    adapter.touch()
+                    guide = sd_cpp_ip.masked_reference(config, base)(pixels)
+                    request = replace(base, image_prompts=guide)
+                    self.assertFalse(request.can_reuse)
+                    self.assertIn('ip.dgl', request.arguments())
+                    script = guide.program(request, {adapter: adapter}, preview=False)
+                    self.assertIn(f'family = "{family}"', script)
+                    self.assertIn('image::load("init.png")', script)
+                    self.assertIn('image::load("mask.png")', script)
+                    self.assertIn('ip_adapter::apply', script)
+                    self.assertIn('base = base, denoise_mask = denoise_mask', script)
+                    self.assertIn('steps = 5', script)
+            save_file({key: np.zeros((1, 9, 3, 3), np.float32)}, str(model))
+            self.assertIsNone(sd_cpp_ip.masked_reference(config, base))
 
     def test_small_upscale_preserves_the_scale_of_the_saved_image(self):
         from modules import flags

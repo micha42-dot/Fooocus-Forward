@@ -41,14 +41,15 @@ class TestExternalAPIWorker(unittest.TestCase):
         pipeline = Mock()
         pipeline.final_expansion.side_effect = lambda text, seed: f'local {seed}'
         pipeline.clip_encode.side_effect = lambda texts, pool_top_k: list(texts)
-        env = dict(random=random, pipeline=pipeline, constants=constants, external_api=external_api,
+        from modules import sd_cpp
+        env = dict(sd_cpp=sd_cpp, random=random, pipeline=pipeline, constants=constants, external_api=external_api,
                    modules=SimpleNamespace(config=config, util=util), progressbar=Mock(),
                    remove_empty_str=util.remove_empty_str, apply_wildcards=util.apply_wildcards,
                    parse_lora_references_from_prompt=util.parse_lora_references_from_prompt,
                    apply_arrays=sdxl_styles.apply_arrays, apply_style=sdxl_styles.apply_style,
                    get_random_style=sdxl_styles.get_random_style, random_style_name=sdxl_styles.random_style_name)
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), 'exec'), env)
-        task = SimpleNamespace(base_model_name=external_api.API_BASE_MODEL, refiner_model_name='local.safetensors',
+        task = SimpleNamespace(renderer=sd_cpp.NATIVE, base_model_name=external_api.API_BASE_MODEL, refiner_model_name='local.safetensors',
                                seed=42, style_selections=[sdxl_styles.random_style_name], performance_selection=None,
                                performance_loras=[], loras=[], read_wildcards_in_order=False, vae_name='Default',
                                clip_skip=2, cfg_scale=4, warn=Mock())

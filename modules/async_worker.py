@@ -1677,6 +1677,7 @@ def worker(queue):
         else:
             edit = sd_cpp_images.inpaint(image, mask, job.inpaint_strength, job.inpaint_respective_field,
                                          disable_initial=job.inpaint_disable_initial_latent)
+        edit.reference_config = modules.config
         if job.debugging_inpaint_preprocessor:
             previews = []
             for _, part in edit.outpaint_sides or ((None, edit),):
@@ -1825,6 +1826,7 @@ def worker(queue):
                               steps=steps, loras=adapters)
             offset = start + (index + number / count) * span
             label = f'Enhance {index + 1}/{len(stages)}, pass {number + 1}/{count}'
+            edit.reference_config = modules.config
             current = edit.request(current)
             result = render_cpp_pass(job, cli, current, edit, offset, span / count, label)
             if number + 1 == count:
@@ -2846,6 +2848,7 @@ def worker(queue):
             pass  # An inpaint debug preview can also finish an Enhance job.
         except sd_cpp.BackendError as exc:
             status = 'error'
+            print(f'[CPP error] {exc}', flush=True)
             task.yields.append(['error', str(exc)])
         except CompositionError as exc:
             status = 'error'

@@ -156,6 +156,9 @@ def exchange(process, payload, first, events, source=None, mask=None):
                       'open Explorer windows on outputs and background disk activity.',
                       flush=True)
             last = arrived
+            if kind == 'error':
+                events.put(('failed', info, None))
+                return
             if kind not in ('step', 'image') or not (0 <= w <= 4096 and 0 <= h <= 4096):
                 raise ValueError()
             pixels = None
@@ -298,7 +301,13 @@ class Session:
                     except queue.Empty:
                         continue
                     if kind == 'failed':
-                        raise RuntimeUnavailable('CPP helper stopped')
+                        if info:
+                            raise RuntimeUnavailable(f'CPP helper stopped during {info}')
+                        try:
+                            code = self.process.wait(timeout=.2)
+                        except subprocess.TimeoutExpired:
+                            raise RuntimeUnavailable('CPP helper stopped responding') from None
+                        raise RuntimeUnavailable(f'CPP helper stopped, exit {code} (0x{code & 0xffffffff:08X})')
                     if kind == 'ready':
                         # Do not silently run a GPU package on the CPU if backend loading failed.
                         for device in ('cuda', 'vulkan'):

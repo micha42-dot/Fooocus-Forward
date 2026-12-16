@@ -148,8 +148,9 @@ def download_models(default_model, previous_default_models, checkpoint_downloads
         selected_model = select_installed_checkpoint(allow_any=True)
         print('[Models] Automatic model downloads are disabled.')
         if selected_model is None and getattr(args, 'sd_cpp', None):
-            from modules.sd_cpp_split import initial_backend
-            config.default_split_backend = initial_backend(config)
+            from modules.sd_cpp_split import initial_backend, scan
+            config.initial_split_index = scan(config)
+            config.default_split_backend = initial_backend(config, config.initial_split_index)
             print('[Models] No SD checkpoint selected. Use Advanced > Model Downloads to install local weights.')
             return None, {}
         if selected_model is None:

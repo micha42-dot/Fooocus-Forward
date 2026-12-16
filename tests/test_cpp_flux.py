@@ -1,11 +1,14 @@
 """FLUX.2 Klein 4B contracts, independent of CUDA, torch and full weights."""
-from dataclasses import replace
+import ast
+from dataclasses import dataclass, replace
+import math
 import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import Callable
 import unittest
 from unittest.mock import Mock, patch
 
@@ -24,9 +27,9 @@ class Klein(unittest.TestCase):
         root = Path(tmp.name).resolve()
         self.config = SimpleNamespace(paths_diffusion_models=[root / 'diffusion_models'],
                                       paths_text_encoders=[root / 'text_encoders'], path_vae=root / 'vae')
-        self.model = root / 'diffusion_models' / 'flux-2-klein-4b-Q4_0.gguf'
-        self.encoder = root / 'text_encoders' / 'Qwen3-4B-Q4_K_M.gguf'
-        self.vae = root / 'vae' / 'flux2-vae.safetensors'
+        self.model = root / 'diffusion_models' / 'flux-2-klein-4b-Q4_0-fixture.gguf'
+        self.encoder = root / 'text_encoders' / 'Qwen3-4B-Q4_K_M-fixture.gguf'
+        self.vae = root / 'vae' / 'flux2-vae-fixture.safetensors'
         self.paths = self.model, self.encoder, self.vae
         self.names = [p.name for p in self.paths]
         for path in self.paths:
@@ -45,7 +48,7 @@ class Klein(unittest.TestCase):
         self.vae.with_name('ae.safetensors').touch()
         self.assertEqual(split.choices(self.config, sd_cpp.FLUX_KLEIN), [[n] for n in self.names])
         self.assertEqual(split.resolve(self.config, self.names, sd_cpp.FLUX_KLEIN), self.paths)
-        self.assertEqual(split.initial_backend(self.config), sd_cpp.Z_IMAGE)
+        self.assertEqual(split.initial_backend(self.config), sd_cpp.FLUX_KLEIN)
         self.vae.with_name('ae.safetensors').unlink()
         self.assertEqual(split.initial_backend(self.config), sd_cpp.FLUX_KLEIN)
         for i, bad in enumerate(('../' + self.names[0], 'Qwen3-8B.gguf', 'ae.safetensors')):
@@ -83,6 +86,46 @@ class Klein(unittest.TestCase):
                        dict(negative='fog'), dict(ucache=True), dict(split_backend=None)):
             with self.assertRaises(sd_cpp.BackendError):
                 replace(self.req, **change).arguments()
+
+    def test_masked_edits_use_source_context_on_split_models(self):
+        # Load the request builder without the optional OpenCV dependency.
+        path = Path(sd_cpp.__file__).with_name('sd_cpp_images.py')
+        edit_class = next(node for node in ast.parse(path.read_bytes()).body
+                          if isinstance(node, ast.ClassDef) and node.name == 'Edit')
+        namespace = dict(dataclass=dataclass, replace=replace, np=np, Callable=Callable,
+                         FLUX_BACKENDS=sd_cpp.FLUX_BACKENDS, KREA_TURBO=sd_cpp.KREA_TURBO,
+                         MASK_REFERENCE_BACKENDS=sd_cpp.MASK_REFERENCE_BACKENDS, math=math)
+        exec(compile(ast.Module(body=[edit_class], type_ignores=[]), str(path), 'exec'), namespace)
+        edit = namespace['Edit']
+        original = np.full((64, 64, 3), 91, np.uint8)
+        mask = np.full((64, 80), 255, np.uint8)
+        canvas = np.pad(original, ((0, 0), (0, 16), (0, 0)), constant_values=19)
+
+        for family in (*sd_cpp.FLUX_BACKENDS, sd_cpp.Z_IMAGE, sd_cpp.KREA_TURBO):
+            with self.subTest(family=family):
+                base = replace(self.req, split_backend=family, scheduler=sd_cpp.SPLIT_BACKENDS[family][1])
+                outpaint = edit('Outpaint', canvas, .7, mask, canvas, (0, 64, 0, 80),
+                                padding=((0, 0), (0, 16)), reference_config=self.config)
+                if family == sd_cpp.KREA_TURBO:
+                    self.assertFalse(outpaint.request(base).references)
+                    base = replace(base, loras=((self.model.with_name('editing.safetensors'), 1.),))
+                with patch.object(split, 'reference_vision', return_value=self.encoder):
+                    request = outpaint.request(base)
+                np.testing.assert_array_equal(request.references[0], original)
+                self.assertIs(request.init_image, canvas)
+                self.assertIs(request.mask, mask)
+                if family != sd_cpp.Z_IMAGE:
+                    self.assertIn('Extend the existing scene', request.prompt)
+                self.assertIn(base.prompt, request.prompt)
+                self.assertIn('--init-img', request.arguments())
+                self.assertIn('--mask', request.arguments())
+                self.assertIn('--ref-image', request.arguments())
+                with patch.object(split, 'reference_vision', return_value=self.encoder):
+                    repair = edit('Inpaint', canvas, .72, mask, canvas, (0, 64, 0, 80),
+                                  reference_config=self.config).request(base)
+                np.testing.assert_array_equal(repair.references[0], canvas)
+                if family != sd_cpp.Z_IMAGE:
+                    self.assertIn('Edit only the masked area', repair.prompt)
 
     def test_reference_edit_uses_private_cli_inputs(self):
         a = np.full((80, 64, 3), 91, np.uint8)

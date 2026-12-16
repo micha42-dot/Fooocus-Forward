@@ -45,6 +45,42 @@ KREA_VISION = Download(
     453974304, '30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d',
 )
 
+CHECKPOINTS = {
+    'SDXL': (
+        ('Stable Diffusion XL 1.0', Download(
+            'stabilityai/stable-diffusion-xl-base-1.0', '462165984030d82259a11f4367a4eed129e94a7b',
+            'sd_xl_base_1.0.safetensors', 6938078334, '31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b')),
+        ('RealVisXL V5.0 FP16', Download(
+            'SG161222/RealVisXL_V5.0', 'ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc',
+            'RealVisXL_V5.0_fp16.safetensors', 6938065488, '6a35a7855770ae9820a3c931d4964c3817b6d9e3c6f9c4dabb5b3a94e5643b80')),
+        ('Realism Engine SDXL v3.0 VAE', Download(
+            'misri/realismEngineSDXL_v30VAE', '7d2f2de544b4aa26148b3a16b3469ed6dbb38a5c',
+            'realismEngineSDXL_v30VAE.safetensors', 6938040682, '2d5af237268a912185c0d69ee179b4b1377dd25b01c638ff08f9f6665e68b410')),
+    ),
+    'SD15': (
+        ('Stable Diffusion 1.5', Download(
+            'stable-diffusion-v1-5/stable-diffusion-v1-5', '451f4fe16113bff5a5d2269ed5ad43b0592e9a14',
+            'v1-5-pruned-emaonly.safetensors', 4265146304, '6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa')),
+        ('Realistic Vision V5.1 VAE (FP16)', Download(
+            'casque/realisticVisionV51_v51VAE', '3e2348af7fa174112b9df2291a8baa1e34b3bb52',
+            'realisticVisionV51_v51VAE.safetensors', 2132625894, '15012c538f503ce2ebfc2c8547b268c75ccdaff7a281db55399940ff1d70e21d')),
+    ),
+}
+
+IP_ADAPTER_REPO = 'h94/IP-Adapter'
+IP_ADAPTER_REVISION = '018e402774aeeddd60609b4ecdb7e298259dc729'
+SD_REFERENCE_FILES = (
+    ('clip_vision', 'clip_vision_vit_h.safetensors', Download(
+        IP_ADAPTER_REPO, IP_ADAPTER_REVISION, 'models/image_encoder/model.safetensors',
+        2528373448, '6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590fcd7507b030')),
+    ('controlnet', 'ip-adapter-plus_sdxl_vit-h.safetensors', Download(
+        IP_ADAPTER_REPO, IP_ADAPTER_REVISION, 'sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
+        847517512, '3f5062b8400c94b7159665b21ba5c62acdcd7682262743d7f2aefedef00e6581')),
+    ('controlnet', 'ip-adapter-plus_sd15.safetensors', Download(
+        IP_ADAPTER_REPO, IP_ADAPTER_REVISION, 'models/ip-adapter-plus_sd15.safetensors',
+        98183288, 'a1c250be40455cc61a43da1201ec3f1edaea71214865fb47f57927e06cbe4996')),
+)
+
 CATALOG = {
     sd_cpp.FLUX_KLEIN: (
         Download('leejet/FLUX.2-klein-4B-GGUF', '3b1f5a9dc3abb32238b053aeb3d823c30afdacbd',
@@ -153,14 +189,52 @@ def _target(folder, relative):
     return target
 
 
+def file_signature(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino
+
+
+def _digest_path(path):
+    key = hashlib.sha256(os.fsencode(str(path))).hexdigest()
+    return Path(__file__).resolve().parents[1] / 'cache' / 'model-digests' / key
+
+
+def _remember_digest(path, signature, digest):
+    if signature[0] < 1024 * 1024:
+        return
+    target = _digest_path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+            tmp = Path(f.name)
+        try:
+            tmp.write_text(f'{signature} {digest}', encoding='ascii')
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass  # Read-only installs still use the in-memory cache.
+
+
 @lru_cache(maxsize=128)
-def _file_digest(path, size, modified, changed, inode):
-    # The stat fields invalidate the cache when a file is replaced or edited.
+def _file_digest(path, signature):
+    if signature[0] >= 1024 * 1024:
+        try:
+            stamp, digest = _digest_path(path).read_text(encoding='ascii').rsplit(' ', 1)
+            if stamp == str(signature) and len(digest) == 64:
+                return digest
+        except (OSError, ValueError):
+            pass
+        print(f'[Models] Verifying {path.name} ...')
     digest = hashlib.sha256()
     with path.open('rb') as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
-    return digest.hexdigest()
+    if file_signature(path) != signature:
+        raise OSError('Model changed during verification')
+    result = digest.hexdigest()
+    _remember_digest(path, signature, result)
+    return result
 
 
 def compatible_assets(slot, backend):
@@ -169,48 +243,68 @@ def compatible_assets(slot, backend):
         yield QWEN3_INSTRUCT
 
 
-def expected_size(name, slot, backend):
-    filename = Path(name).name.casefold()
-    return next((asset.size for asset in compatible_assets(slot, backend)
-                 if asset.filename.casefold() == filename), None)
-
-
-def renamed_asset(path, slot, backend):
-    # Only hash unknown names with the right extension and exact byte count.
+def catalog_match(path, slot, backend, signature=None):
+    """Return None for custom files, False for a damaged catalog file."""
+    if signature is None:
+        signature = file_signature(path)
     for asset in compatible_assets(slot, backend):
-        if path.suffix.lower() != Path(asset.filename).suffix.lower():
-            continue
-        stat = path.stat()
-        if stat.st_size == asset.size:
-            digest = _file_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
-            if digest == asset.sha256:
+        named = path.name.casefold() == asset.filename.casefold()
+        if path.suffix.lower() == Path(asset.filename).suffix.lower() and signature[0] == asset.size:
+            if _file_digest(path, signature) == asset.sha256:
                 return True
-    return False
+        if named:
+            return False
+    return None
 
 
-def model_files(config, backend):
-    rows = sd_cpp_split.choices(config, backend)
-    for slot, (asset, names, roots) in enumerate(zip(CATALOG[backend], rows, sd_cpp_split.model_folders(config))):
-        installed = None
-        for name in names:
-            try:
-                path = sd_cpp_split.resolve_file(roots, name, slot, backend)
-                size = expected_size(name, slot, backend)
-                if size is not None and path.stat().st_size != size:
-                    continue
-                installed = name
-                break
-            except (OSError, sd_cpp.BackendError):
-                continue
-        relative = Path(asset.filename)
-        if slot == 0:
-            relative = Path(sd_cpp_split.LORA_FOLDERS[backend]) / relative
-        yield asset, installed, path if installed else _target(roots[0], relative)
+def model_target(config, backend, slot):
+    asset = CATALOG[backend][slot]
+    relative = Path(asset.filename)
+    if slot == 0:
+        relative = Path(sd_cpp_split.LORA_FOLDERS[backend]) / relative
+    return _target(sd_cpp_split.model_folders(config)[slot][0], relative)
 
 
-def _download_file(asset, target, progress):
-    if target.exists() or target.is_symlink():
-        raise sd_cpp.BackendError(f'{target} already exists. Move the incomplete file and retry.')
+def checkpoint_location(config, family, asset):
+    relative = Path(family) / asset.filename
+    target = _target(config.paths_checkpoints[0], relative)
+    candidates = [_target(root, relative) for root in config.paths_checkpoints]
+    candidates.extend(_target(root, asset.filename) for root in config.paths_checkpoints)
+    existing = next((path for path in candidates if path.is_file() and path.stat().st_size == asset.size), None)
+    if existing is None:
+        existing = next((path for path in candidates if path.exists() or path.is_symlink()), None)
+    return target, existing
+
+
+def reference_asset_location(config, folder, filename):
+    root = getattr(config, 'path_' + folder)
+    target = _target(root, filename)
+    alternate = 'clip_vision_h.safetensors' if folder == 'clip_vision' else Path(filename).with_suffix('.bin')
+    existing = next((path for path in (target, _target(root, alternate)) if path.is_file()), None)
+    return target, existing
+
+
+def model_files(config, backend, index=None):
+    if index is None:
+        index = sd_cpp_split.scan(config, (backend,))
+    rows = index[backend]
+    for slot, (asset, files) in enumerate(zip(CATALOG[backend], rows)):
+        installed = next(iter(files), None)
+        yield asset, installed, files[installed] if installed else model_target(config, backend, slot)
+
+
+def replacement_signature(target):
+    if target.is_symlink() or not target.is_file():
+        raise sd_cpp.BackendError(f'Cannot replace {target}. Choose a regular file as the download destination.')
+    return file_signature(target)
+
+
+def _download_file(asset, target, progress, *, replace_signature=None):
+    if replace_signature is not None:
+        if replacement_signature(target) != replace_signature:
+            raise sd_cpp.BackendError(f'{target} changed. Check the file and confirm the download again.')
+    elif target.exists() or target.is_symlink():
+        raise sd_cpp.BackendError(f'{target} already exists. Check the file and confirm the download again.')
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + '.', suffix='.part',
                                      delete=False) as output:
@@ -228,17 +322,31 @@ def _download_file(asset, target, progress):
                 progress(size)
         if size != asset.size or digest.hexdigest() != asset.sha256:
             raise sd_cpp.BackendError(f'Download verification failed for {asset.filename}.')
-        # Link publishes the completed file atomically and never overwrites an
-        # independent manual download that finished while this was running.
-        if os.name == 'nt':
+        # Publish only verified bytes and preserve concurrent installs unless the
+        # caller confirmed replacement of the unchanged destination file.
+        identity = partial.stat()
+        if replace_signature is not None:
+            if replacement_signature(target) != replace_signature:
+                raise sd_cpp.BackendError(f'{target} changed during download. The existing file was kept.')
+            os.replace(partial, target)
+        elif os.name == 'nt':
             os.rename(partial, target)
         else:
             os.link(partial, target)
+            partial.unlink()
+        # The stream already passed SHA-256 verification.
+        try:
+            signature = file_signature(target)
+            if (signature[0] == asset.size and signature[1] == identity.st_mtime_ns
+                    and signature[3:] == (identity.st_dev, identity.st_ino)):
+                _remember_digest(target, signature, asset.sha256)
+        except OSError:
+            pass
     finally:
         partial.unlink(missing_ok=True)
 
 
-def _download_assets(missing, progress, *, still_missing=None):
+def _download_assets(missing, progress, *, still_missing=None, replace_signature=None):
     if not _download_lock.acquire(blocking=False):
         raise sd_cpp.BackendError('A model download is already running.')
     try:
@@ -260,7 +368,10 @@ def _download_assets(missing, progress, *, still_missing=None):
                     progress((completed + size) / total, asset.filename)
                     next_update = size + 8 * 1024 * 1024
 
-            _download_file(asset, target, update)
+            if replace_signature is None:
+                _download_file(asset, target, update)
+            else:
+                _download_file(asset, target, update, replace_signature=replace_signature)
             transferred += asset.size
             completed += asset.size
         progress(1., 'Ready')
@@ -268,6 +379,10 @@ def _download_assets(missing, progress, *, still_missing=None):
     finally:
         _download_lock.release()
 
+
+
+def download_one(asset, target, progress, *, replace_signature=None):
+    return _download_assets([(asset, target)], progress, replace_signature=replace_signature)
 
 
 def download_model(config, backend, progress):
@@ -280,13 +395,16 @@ def download_model(config, backend, progress):
     return _download_assets(missing, progress, still_missing=still_missing)
 
 
+def vision_target(config):
+    return _target(config.paths_text_encoders[0], KREA_VISION.filename)
+
+
 def download_vision(config, progress):
     projector = sd_cpp_split.find_vision(config)
     if projector is not None and (projector.name != KREA_VISION.filename or projector.stat().st_size == KREA_VISION.size):
         progress(1., 'Ready')
         return
-    target = Path(config.paths_text_encoders[0]).resolve() / KREA_VISION.filename
-    _download_assets([(KREA_VISION, target)], progress)
+    _download_assets([(KREA_VISION, vision_target(config))], progress)
 
 
 

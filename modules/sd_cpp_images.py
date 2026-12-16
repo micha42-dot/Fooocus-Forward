@@ -231,7 +231,8 @@ class Edit:
             pixels, _, _ = tiles.get_padded_tile(pixels, 0, 0)
         h, w = pixels.shape[:2]
         return replace(base, width=w, height=h, init_image=pixels, strength=self.strength,
-                       mask=self.mask, vae_tiling=self.upscale and not self.tiled, fooocus=self.fooocus)
+                       mask=self.mask, vae_tiling=(self.upscale or base.vae_tiling) and not self.tiled
+                       and self.fooocus is None, fooocus=self.fooocus)
 
     @property
     def tile_count(self):
@@ -249,7 +250,7 @@ class Edit:
             _soften_extension(pixels, self.alpha[crop] == 255, self.marked[crop] if self.marked is not None else None)
         height, width = pixels.shape[:2]
         return replace(base, width=width, height=height, init_image=pixels, mask=mask, strength=self.strength,
-                       fooocus=None, vae_tiling=False)
+                       fooocus=None, vae_tiling=base.vae_tiling)
 
     def _render_regions(self, request, draw, cancelled):
         """Render only tiles that touch the mask, with original context in every crop."""
@@ -494,7 +495,8 @@ def vary_or_upscale(job, source, method, model_folder):
 
     factor = tiles.get_upscale_factor(method)
     h, w = image.shape[:2]
-    size = get_shape_ceil(h * factor, w * factor)
+    target_h, target_w = round(h * factor), round(w * factor)
+    size = get_shape_ceil(target_h, target_w)
     tiled = tiles.is_tiled_detail_upscale(method)
     direct = 'fast' in method or (size > 2800 and not tiled)
     model = Path(model_folder) / 'fooocus_upscaler_s409985e5.bin'
@@ -502,12 +504,16 @@ def vary_or_upscale(job, source, method, model_folder):
         from modules.upscaler import perform_upscale
         image = perform_upscale(image, model_filename=str(model))
     elif direct:
-        raise BackendError('Fast or large direct upscale requires fooocus_upscaler_s409985e5.bin in upscale_models.')
+        raise BackendError('Fast or large direct upscale requires fooocus_upscaler_s409985e5.bin. '
+                           'Install it under Advanced > Model Downloads.')
     else:
         job.warn('Local Fooocus upscaler missing. Using Lanczos before sd-cli detail refinement.')
-    pixels = _resize(image, 1024) if size < 1024 else resample_image(image, w * factor, h * factor)
+    # Give diffusion enough working pixels on tiny inputs, then save at the
+    # actual requested scale. Direct and tiled methods already use that grid.
+    pixels = (_resize(image, 1024) if size < 1024 and not (direct or tiled)
+              else resample_image(image, target_w, target_h))
     strength = job.overwrite_upscale_strength
     if strength <= 0:
         strength = .28 if tiled else .382
-    return Edit(method, pixels if direct or tiled else _align(pixels), strength, output_shape=pixels.shape[:2],
+    return Edit(method, pixels if direct or tiled else _align(pixels), strength, output_shape=(target_h, target_w),
                 upscale=True, direct=direct, tiled=tiled)

@@ -1,8 +1,8 @@
 @echo off
 setlocal DisableDelayedExpansion
-if not defined FOOOCUS_CPP_SPEED set "FOOOCUS_CPP_SPEED=sage-spectrum"
 pushd "%~dp0" || exit /b 1
 set "BACKEND=cuda"
+if /i "%BACKEND%"=="cuda" if not defined FOOOCUS_CPP_SPEED set "FOOOCUS_CPP_SPEED=sage-spectrum"
 set "OPTION="
 if /i "%~1"=="--check" set "OPTION=--check"
 if /i "%~1"=="--no-mmap" set "OPTION=--no-mmap"
@@ -29,7 +29,7 @@ if not defined PY (
     exit /b 1
 )
 echo Python: "%PY%"
-if "%FOOOCUS_CPP_SPEED%"=="sage-spectrum" (
+if /i "%BACKEND%"=="cuda" if "%FOOOCUS_CPP_SPEED%"=="sage-spectrum" (
     echo [CPP speed] Default: SageAttention and Spectrum Light. Use DPM++ 2M SDE or Euler with at least 12 steps.
     echo [CPP speed] Image details may change. Start-CPP-Legacy.bat runs the unmodified standard path.
 )

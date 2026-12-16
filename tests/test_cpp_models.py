@@ -220,7 +220,7 @@ class CppModels(unittest.TestCase):
             self.assertEqual((job.loras, job.style_selections, job.negative_prompt), ([], [], ''))
             request = render.call_args.args[1]
             self.assertEqual((request.llm, request.vae), (llm, vae))
-            self.assertEqual((request.steps, request.cfg, request.sampler, request.scheduler), (8, 1, 'euler', 'normal'))
+            self.assertEqual((request.steps, request.cfg, request.sampler, request.scheduler), (30, 1, 'euler', 'normal'))
             self.assertTrue(request.vae_tiling)
             self.assertFalse(request.ucache)
             self.assertIsNone(request.speed_mode)
@@ -228,7 +228,7 @@ class CppModels(unittest.TestCase):
             self.assertEqual(task['renderer'], sd_cpp.Z_IMAGE)
             self.assertEqual(task['text_encoder'], llm.name)
             self.assertEqual(task['split_model_path'], str(self.base))
-            for change in (dict(input_image_checkbox=True), dict(enhance_checkbox=True), dict(prompt='<lora:test:1>')):
+            for change in (dict(input_image_checkbox=True, current_tab='ip'),):
                 with self.assertRaises(sd_cpp.BackendError):
                     env['sd_cpp_handler'](SimpleNamespace(**(vars(job) | change)))
             render.assert_called_once()
@@ -254,7 +254,64 @@ class CppModels(unittest.TestCase):
             self.assertEqual((req.steps, req.scheduler), (4, 'flux2'))
             task = env['save_and_log'].call_args.args[3]
             self.assertEqual(task['renderer'], sd_cpp.FLUX_KLEIN)
-            self.assertIn('FLUX.2 edit', task['image_operation'])
+            self.assertIn('FLUX.2 Klein 4B edit', task['image_operation'])
+
+    def test_worker_routes_common_edits_for_each_cpp_model_family(self):
+        from modules import sd_cpp_split
+
+        source = np.zeros((64, 64, 3), np.uint8)
+        mask = np.full((64, 64), 255, np.uint8)
+        loras = self.root / 'unused.safetensors'
+        for family in ('SDXL', 'SD 1.5', *sd_cpp.SPLIT_BACKENDS):
+            for operation in ('Inpaint', 'Outpaint', 'Variation', 'Upscale', 'Fast Upscale'):
+                with self.subTest(family=family, operation=operation):
+                    job, env = self.worker()
+                    job.input_image_checkbox = True
+                    job.current_tab = 'inpaint' if operation in ('Inpaint', 'Outpaint') else 'uov'
+                    job.cpp_tiled_vae = True
+                    job.overwrite_step = 11
+                    direct = operation == 'Fast Upscale'
+                    upscale = 'Upscale' in operation
+                    is_split = family in sd_cpp.SPLIT_BACKENDS
+                    paths = (self.base, self.root / 'encoder.gguf', self.root / 'vae.safetensors')
+                    if is_split:
+                        job.renderer = family
+                        with patch.dict(sys.modules, {'modules.guidance': SimpleNamespace(GUIDANCE_STANDARD='Standard')}):
+                            sd_cpp_split.configure(job, tuple(p.name for p in paths))
+                        env['prepare_prompt_tasks'].return_value[0][0]['negative'] = ['']
+                    if direct:
+                        env['prepare_prompt_tasks'].return_value[1].append((loras.name, 1.))
+                    job.performance_selection = SimpleNamespace(steps_uov=lambda: 18)
+                    output = np.full((128, 128, 3), 9, np.uint8) if upscale else source
+                    edit = SimpleNamespace(mode=operation, image=output, strength=.7, direct=direct,
+                                           upscale=upscale, tiled=False, fooocus=None, tile_count=1,
+                                           area=None, output_shape=output.shape[:2], outpaint_sides=(),
+                                           mask=mask if job.current_tab == 'inpaint' else None)
+                    edit.request = lambda req: replace(req, init_image=source, mask=edit.mask, strength=edit.strength)
+                    edit.finish = Mock(return_value=output)
+                    env['prepare_cpp_edit'] = Mock(return_value=edit)
+                    with patch.object(sd_cpp_split, 'resolve', return_value=paths), \
+                            patch.object(sd_cpp, 'local_checkpoint', return_value=(self.base, family == 'SD 1.5')), \
+                            patch.object(sd_cpp, 'render', return_value=source) as draw, \
+                            patch.object(sd_cpp, 'report_vram'):
+                        env['sd_cpp_handler'](job)
+                    env['prepare_cpp_edit'].assert_called_once_with(job, use_fooocus_head=family == 'SDXL')
+                    if direct:
+                        draw.assert_not_called()
+                        self.assertEqual(sd_cpp.resolve_loras.call_args.args[0], [])
+                    else:
+                        req = draw.call_args.args[1]
+                        self.assertIs(req.mask, edit.mask)
+                        self.assertTrue(req.vae_tiling)
+                        self.assertEqual(req.steps, 11)
+                        self.assertEqual(req.split_backend, family if is_split else None)
+                        self.assertEqual(req.sd1, family == 'SD 1.5')
+                        edit.finish.assert_called_once_with(source)
+                    saved = env['save_and_log'].call_args
+                    self.assertIs(saved.args[2][0], output)
+                    self.assertEqual(saved.args[3]['image_operation'], operation)
+                    self.assertEqual(saved.args[3]['sampling_steps'], 0 if direct else 11)
+                    self.assertEqual(job.refiner_model_name, 'None')
 
     def test_worker_stops_at_bridge(self):
         job, env = self.worker()
@@ -317,8 +374,8 @@ class CppModels(unittest.TestCase):
             self.assertTrue(draw.call_args.args[1].sd1)
             self.assertFalse(job.cpp_expansion)
             self.assertEqual(sd_cpp.resolve_loras.call_args.args[0], [])
-            for change in (dict(refiner_model_name='other'), dict(input_image_checkbox=True),
-                           dict(enhance_checkbox=True), dict(renderer=sd_cpp.COMPARE)):
+            for change in (dict(refiner_model_name='other'), dict(input_image_checkbox=True, current_tab='ip'),
+                           dict(renderer=sd_cpp.COMPARE)):
                 with self.assertRaises(sd_cpp.BackendError):
                     env['sd_cpp_handler'](SimpleNamespace(**(vars(job) | change)))
             draw.assert_called_once()

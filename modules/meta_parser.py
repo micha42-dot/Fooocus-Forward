@@ -385,8 +385,19 @@ def _resolve_filename(name, filenames, folders=None, digest=None):
 
 def _resolve_models(data, lora_hashes):
     config = modules.config
+    from modules import sd_cpp_split
+    backend = data.get('renderer')
     for key in ('base_model', 'refiner_model'):
-        if key in data:
+        if key not in data:
+            continue
+        if key == 'base_model' and isinstance(backend, str) and backend in sd_cpp_split.BASE_PREFIX:
+            installed = sd_cpp_split.choices(config, backend)[0] if hasattr(config, 'paths_diffusion_models') else []
+            filename = _resolve_filename(data[key], installed, getattr(config, 'paths_diffusion_models', None),
+                                         data.get('base_model_hash'))
+            data[key] = sd_cpp_split.BASE_PREFIX[backend] + filename if filename else None
+            if data.get('scheduler') == 'flux2':
+                data.pop('scheduler')
+        else:
             filename = _resolve_filename(data[key], config.model_filenames, config.paths_checkpoints,
                                          data.get(f'{key}_hash'))
             data[key] = filename or ('None' if key == 'refiner_model' else None)

@@ -1,0 +1,193 @@
+"""Local model setup tests using small fixtures and no network or GPU."""
+import ast
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+from PIL import Image
+
+from modules import classic_source, sd_cpp, sd_cpp_downloads as downloads, sd_cpp_split as split
+from modules.sd_cpp_session import prepare
+
+
+class ModelSetup(unittest.TestCase):
+    def test_community_downloads_land_in_the_matching_model_and_lora_folders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = SimpleNamespace(paths_loras=[root / 'loras', root / 'shared-loras'],
+                                     paths_diffusion_models=[root / 'diffusion_models'],
+                                     paths_text_encoders=[root / 'text_encoders'], path_vae=root / 'vae')
+            filenames = set()
+            for entry in downloads.COMMUNITY:
+                target, installed = downloads.community_file(config, entry)
+                self.assertFalse(installed)
+                self.assertEqual(len(entry.file.sha256), 64)
+                self.assertNotIn(target, filenames)
+                filenames.add(target)
+                if entry.lora_name:
+                    relative = Path(split.LORA_FOLDERS[entry.backend]) / entry.filename
+                    self.assertEqual(target, root / 'loras' / relative)
+                    self.assertEqual(split.lora_choices([str(relative)], entry.backend), [str(relative)])
+                else:
+                    self.assertEqual(target, root / 'diffusion_models' / entry.filename)
+                    self.assertTrue(split._matches(entry.filename, 0, entry.backend))
+                with patch.object(downloads, '_download_assets') as transfer:
+                    downloads.download_community(config, entry, Mock())
+                self.assertEqual(transfer.call_args.args[0], [(entry.file, target)])
+            entry = downloads.COMMUNITY[0]
+            contents = b'weight fixture'
+            entry = replace(entry, file=replace(entry.file, size=len(contents)))
+            relative = Path(split.LORA_FOLDERS[entry.backend]) / entry.filename
+            duplicate = root / 'shared-loras' / relative
+            duplicate.parent.mkdir(parents=True)
+            duplicate.write_bytes(contents)
+            with patch.object(downloads, '_download_assets') as transfer:
+                downloads.download_community(config, entry, Mock())
+            self.assertEqual(transfer.call_args.args[0], [])
+
+    def test_explicit_download_checks_bytes_and_preserves_existing_files(self):
+        content = b'model fixture'
+        file = downloads.Download('example/model', 'a', 'test.gguf', len(content), sha256(content).hexdigest())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / file.filename
+            with patch.object(downloads, 'urlopen', return_value=BytesIO(content)) as remote:
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'verification failed'):
+                    downloads._download_file(replace(file, sha256='wrong'), path, Mock())
+                self.assertEqual(list(path.parent.iterdir()), [])
+                remote.return_value = BytesIO(content)
+                downloads._download_file(file, path, Mock())
+                self.assertEqual(path.read_bytes(), content)
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'already exists'):
+                    downloads._download_file(file, path, Mock())
+                self.assertEqual(remote.call_count, 2)
+
+    def test_legacy_requires_explicit_download(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(classic_source, 'urlopen') as remote:
+            with self.assertRaisesRegex(ValueError, 'Install'):
+                classic_source.sources(Path(temp), None)
+            remote.assert_not_called()
+            remote.return_value = BytesIO(b'fake zip')
+            with patch.object(classic_source, 'unpack', return_value={'launch.py': b'pass'}):
+                classic_source.sources(Path(temp), None, download=True)
+                classic_source.sources(Path(temp), None)
+            remote.assert_called_once()
+
+    def test_split_render_accepts_masks_and_loras_with_model_specific_steps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model, encoder, vae, adapter = [root / n for n in ('model.gguf', 'encoder.gguf', 'vae.safetensors',
+                                                                'style.safetensors')]
+            for p in (model, encoder, vae, adapter):
+                p.touch()
+            pixels = np.zeros((64, 80, 3), np.uint8)
+            mask = np.full((64, 80), 255, np.uint8)
+            for backend, (steps, scheduler) in sd_cpp.SPLIT_BACKENDS.items():
+                with self.subTest(backend=backend):
+                    req = sd_cpp.RenderRequest(
+                        model, 'new sky', '', 80, 64, 42, steps, 1., 'euler', scheduler, 1,
+                        vae=vae, llm=encoder, split_backend=backend, init_image=pixels, mask=mask,
+                        strength=.7, loras=((adapter, .65),), reuse=True)
+                    command = req.arguments()
+                    self.assertIn('--mask', command)
+                    self.assertIn('--lora-model-dir', command)
+                    self.assertIn('<lora:style.safetensors:0.65>', req.cli_prompt())
+                    _, job = prepare(model, req, True, False)
+                    self.assertTrue(job['masked'])
+                    self.assertEqual(job['image']['loras'], [(str(adapter.resolve()), .65)])
+                    self.assertEqual(job['image']['sample.steps'], int(command[command.index('--steps') + 1]))
+                    self.assertEqual(job['image']['sample.scheduler'], 'flux2' if backend == sd_cpp.FLUX_KLEIN else 'discrete')
+                    with self.assertRaises(sd_cpp.BackendError):
+                        replace(req, references=(pixels,)).arguments()
+
+    def test_small_upscale_preserves_the_scale_of_the_saved_image(self):
+        from modules import flags
+
+        path = Path(sd_cpp.__file__).with_name('sd_cpp_images.py')
+        function = next(node for node in ast.parse(path.read_bytes()).body
+                        if isinstance(node, ast.FunctionDef) and node.name == 'vary_or_upscale')
+
+        def resize(image, width, height):
+            return np.asarray(Image.fromarray(image).resize((width, height)))
+
+        environment = dict(flags=flags, Path=Path, BackendError=sd_cpp.BackendError,
+                           HWC3=lambda image: image, get_shape_ceil=lambda *_: 896,
+                           _resize=lambda image, size: resize(image, size, size),
+                           _align=lambda image: image, resample_image=resize,
+                           Edit=lambda mode, image, strength, **kwargs: SimpleNamespace(
+                               mode=mode, image=image, strength=strength, **kwargs),
+                           tiles=SimpleNamespace(get_upscale_factor=lambda mode: 1.5 if '1.5' in mode else 2,
+                                                 is_tiled_detail_upscale=lambda mode: 'tiled' in mode))
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), environment)
+        job = SimpleNamespace(overwrite_upscale_strength=-1, warn=Mock())
+        image = np.zeros((164, 220, 3), np.uint8)
+        with tempfile.TemporaryDirectory() as temp:
+            normal = environment['vary_or_upscale'](job, image, flags.upscale_15, temp)
+            self.assertEqual(normal.image.shape[:2], (1024, 1024))
+            self.assertEqual(normal.output_shape, (246, 330))
+            tiled = environment['vary_or_upscale'](job, image, flags.upscale_tiled_detail, temp)
+            self.assertTrue(tiled.tiled)
+            self.assertEqual(tiled.image.shape[:2], (328, 440))
+            self.assertEqual(tiled.output_shape, (328, 440))
+
+    def test_base_model_sections_emit_strings_gradio_can_preserve(self):
+        from modules import model_families
+        source = Path(sd_cpp.__file__).parents[1] / 'webui.py'
+        func = next(n for n in ast.walk(ast.parse(source.read_bytes())) if isinstance(n, ast.FunctionDef)
+                    and n.name == 'base_model_choices')
+        config = SimpleNamespace(model_filenames=['portrait.safetensors', 'sd15.safetensors'], paths_checkpoints=[])
+        scope = dict(sd_cpp=sd_cpp, sd_cpp_split=split, model_families=model_families,
+                     modules=SimpleNamespace(config=config), args_manager=SimpleNamespace(args=SimpleNamespace(sd_cpp='cli')),
+                     external_api=SimpleNamespace(API_BASE_MODEL='Other via API'))
+        exec(compile(ast.Module(body=[func], type_ignores=[]), str(source), 'exec'), scope)
+        def detect(name, _):
+            return model_families.FAMILY_SD1 if name == 'sd15.safetensors' else model_families.FAMILY_SDXL
+        with patch.object(model_families, 'detect_model_family', side_effect=detect), \
+                patch.object(split, 'choices', return_value=[['model.gguf'], [], []]):
+            menu = scope['base_model_choices']()
+        self.assertTrue(all(isinstance(value, str) for value in menu))
+        self.assertTrue(any(value.startswith(split.HEADING + 'FLUX-based') for value in menu))
+        self.assertIn('portrait.safetensors', menu)
+        for backend in sd_cpp.SPLIT_BACKENDS:
+            choice = split.BASE_PREFIX[backend] + 'model.gguf'
+            self.assertIn(choice, menu)
+            self.assertEqual(split.base_selection(choice), (backend, 'model.gguf'))
+
+    def test_krea_uses_shared_text_encoder_and_optional_vision_for_references(self):
+        krea = downloads.CATALOG[sd_cpp.KREA_TURBO]
+        self.assertIs(krea[1], downloads.CATALOG[sd_cpp.FLUX3_KLEIN][1])
+        self.assertTrue(split._matches(krea[2].filename, 2, sd_cpp.KREA_TURBO))
+        self.assertFalse(split._matches(krea[2].filename, 2, sd_cpp.FLUX3_KLEIN))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model, llm, vae, adapter, vision = [root / n for n in ('Krea-2-Turbo-Q4_K_M.gguf',
+                   'Qwen3VL-4B-Instruct-Q4_K_M.gguf', 'wan_2.1_vae.safetensors', 'edit.safetensors',
+                   downloads.KREA_VISION.filename)]
+            req = sd_cpp.RenderRequest(model, 'new style', '', 64, 64, 1, 23, 1., 'euler', 'normal', 1,
+                                        vae=vae, llm=llm, split_backend=sd_cpp.KREA_TURBO, reuse=True)
+            plain = req.arguments()
+            self.assertEqual(plain[plain.index('--steps') + 1], '23')
+            self.assertNotIn('--llm_vision', plain)
+            refs = (np.zeros((64, 64, 3), np.uint8),)
+            edit = replace(req, references=refs, loras=((adapter, 1.),))
+            with self.assertRaisesRegex(sd_cpp.BackendError, 'projector'):
+                edit.arguments()
+            edit = replace(edit, vision=vision)
+            self.assertFalse(edit.can_reuse)
+            command = edit.arguments()
+            self.assertEqual(command[command.index('--llm_vision') + 1], str(vision.resolve()))
+            self.assertIn('--ref-image', command)
+            with self.assertRaisesRegex(sd_cpp.BackendError, 'LoRA'):
+                replace(edit, loras=()).arguments()
+
+    def test_flux3_catalog_uses_vl_encoder_and_reuses_flux2_vae(self):
+        flux3 = downloads.CATALOG[sd_cpp.FLUX3_KLEIN]
+        self.assertEqual(flux3[2], downloads.CATALOG[sd_cpp.FLUX_KLEIN][2])
+        self.assertIn('Qwen3VL-4B', flux3[1].filename)
+        self.assertTrue(split._matches(flux3[1].filename, 1, sd_cpp.FLUX3_KLEIN))
+        self.assertFalse(split._matches(flux3[1].filename, 1, sd_cpp.FLUX_KLEIN))

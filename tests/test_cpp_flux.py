@@ -79,7 +79,7 @@ class Klein(unittest.TestCase):
             z = replace(self.req, split_backend=sd_cpp.Z_IMAGE, scheduler='normal', steps=8)
             self.assertNotEqual(key, prepare(Path(sys.executable), z, True, True)[0])
             self.assertTrue(self.req.can_reuse)
-        for change in (dict(steps=8), dict(scheduler='normal'), dict(llm=None), dict(width=72),
+        for change in (dict(steps=201), dict(scheduler='normal'), dict(llm=None), dict(width=72),
                        dict(negative='fog'), dict(ucache=True), dict(split_backend=None)):
             with self.assertRaises(sd_cpp.BackendError):
                 replace(self.req, **change).arguments()
@@ -105,7 +105,8 @@ class Klein(unittest.TestCase):
         with patch.object(sd_cpp, '_run', side_effect=run) as cli:
             sd_cpp.render(sys.executable, req, lambda: False, Mock())
             self.assertFalse(cli.call_args.args[1].exists())
-        for change in (dict(current_tab='inpaint'), dict(cn_tasks={}), dict(enhance_checkbox=True),
-                       dict(cn_tasks={flags.cn_ip_face: [(a, .5, .6)]}), dict(renderer=sd_cpp.Z_IMAGE)):
+        self.assertEqual(split.references(SimpleNamespace(**(vars(job) | dict(current_tab='inpaint')))), ())
+        for change in (dict(cn_tasks={}), dict(cn_tasks={flags.cn_ip_face: [(a, .5, .6)]}),
+                       dict(renderer=sd_cpp.Z_IMAGE)):
             with self.assertRaises(sd_cpp.BackendError):
                 split.references(SimpleNamespace(**(vars(job) | change)))

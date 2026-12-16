@@ -24,8 +24,13 @@ ADVANCED = 'Fooocus Advanced 0.9.4'
 SD_CPP = 'stable-diffusion.cpp'
 Z_IMAGE = 'Z-Image Turbo (CPP)'
 FLUX_KLEIN = 'FLUX.2 Klein 4B (CPP)'
+FLUX3_KLEIN = 'FLUX.3 Image Klein (CPP)'
+KREA_TURBO = 'Krea 2 Turbo (CPP)'
+FLUX_BACKENDS = (FLUX_KLEIN, FLUX3_KLEIN)
+REFERENCE_BACKENDS = (*FLUX_BACKENDS, KREA_TURBO)
 # Model-specific defaults. The flux2 scheduler is not an SDXL scheduler.
-SPLIT_BACKENDS = {Z_IMAGE: (8, 'normal'), FLUX_KLEIN: (4, 'flux2')}
+SPLIT_BACKENDS = {Z_IMAGE: (8, 'normal'), FLUX_KLEIN: (4, 'flux2'), FLUX3_KLEIN: (16, 'normal'),
+                  KREA_TURBO: (8, 'normal')}
 COMPARE = 'Compare SDXL (one pair)'
 
 # Shared by the CLI and C API. Use conservative UCache settings on SDXL.
@@ -267,6 +272,7 @@ class RenderRequest:
     xl_switch: int = 0
     llm: Path | None = None
     split_backend: str | None = None
+    vision: Path | None = None
     references: tuple[np.ndarray, ...] = field(default=(), repr=False, compare=False)
 
     @property
@@ -483,17 +489,24 @@ class RenderRequest:
             raise BackendError('Invalid steps, seed, guidance scale or CLIP skip.')
         if self.init_image is None and not self.image_prompts and not self.prompt.strip():
             raise BackendError('Enter a prompt for stable-diffusion.cpp.')
-        if self.references and self.split_backend != FLUX_KLEIN:
-            raise BackendError('Reference editing requires FLUX.2 Klein 4B.')
+        if self.references and self.split_backend not in REFERENCE_BACKENDS:
+            raise BackendError('Choose a reference-capable CPP model for Image Prompt.')
+        if self.vision and not (self.references and self.split_backend == KREA_TURBO):
+            raise BackendError('The vision projector is only used for Krea 2 Turbo reference images.')
+        if self.references and self.split_backend == KREA_TURBO:
+            if not self.loras:
+                raise BackendError('Select a Krea 2 Turbo editing LoRA for reference images.')
+            if self.llm and self.llm.suffix.lower() == '.gguf' and not self.vision:
+                raise BackendError('Install the Krea vision projector under Advanced > Model Downloads.')
         if self.split_backend or self.llm:
             if self.split_backend not in SPLIT_BACKENDS or not self.llm:
-                raise BackendError('Choose a split model and its Qwen3 4B encoder.')
-            steps, scheduler = SPLIT_BACKENDS[self.split_backend]
-            if (not self.vae or self.loras or self.negative or self.sd1 or self.xl_refiner or self.split_sigmas
-                    or self.init_image is not None or self.mask is not None or self.image_prompts or self.fooocus
+                raise BackendError('Choose a split model and its matching text encoder.')
+            _, scheduler = SPLIT_BACKENDS[self.split_backend]
+            if (not self.vae or self.negative or self.sd1 or self.xl_refiner or self.split_sigmas
+                    or self.image_prompts or self.fooocus or (self.references and self.init_image is not None)
                     or self.ucache or self.trace_cfg or self.test_speed is not None or self.detail is not None
-                    or (self.sampler, self.scheduler, self.steps, self.cfg) != ('euler', scheduler, steps, 1.)):
-                raise BackendError(f'Use the {self.split_backend} recipe, Qwen3 4B and the matching VAE.')
+                    or (self.sampler, self.scheduler, self.cfg) != ('euler', scheduler, 1.)):
+                raise BackendError(f'Use the {self.split_backend} recipe, the matching text encoder and VAE.')
             if self.width % 16 or self.height % 16:
                 raise BackendError(f'{self.split_backend} requires width and height divisible by 16.')
         extra = []
@@ -582,6 +595,8 @@ class RenderRequest:
         if self.llm:
             model_args = ['--diffusion-model', str(self.checkpoint.resolve()), '--llm', str(self.llm.resolve()),
                           '--offload-to-cpu']
+            if self.vision:
+                model_args.extend(['--llm_vision', str(self.vision.resolve())])
             for index in range(len(self.references)):
                 model_args.extend(['--ref-image', f'reference-{index}.png'])
         else:
@@ -795,7 +810,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
         if process.returncode:
             if '--diffusion-model' in command:
                 raise BackendError(f'CPP failed (exit {process.returncode}). Check the diffusion model, '
-                                   'Qwen3 4B and matching VAE files. Try 1024 x 1024 and CPP tiled VAE.')
+                                   'the text encoder and matching VAE files. Try 1024 x 1024 and CPP tiled VAE.')
             if 'refiner.dgl' in command:
                 raise BackendError(f'CPP SDXL refiner failed (exit {process.returncode}). '
                                    'Check that both checkpoints are full SDXL models and the LoRAs match.')

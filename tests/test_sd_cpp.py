@@ -437,6 +437,10 @@ runpy.run_path('test_vulkan.py')
         inputs.update(args_manager=args_manager, renderer=sd_cpp.SD_CPP, cpp_ucache=True, cpp_tiled_vae=True, image_seed=42,
                       style_selections=[], performance_selection=flags.Performance.SPEED.value,
                       lora_ctrls=[False, 'None', 1.] * config.default_max_lora_number,
+                      z_loras=[False, 'None', 1.] * config.default_max_lora_number,
+                      flux_loras=[False, 'None', 1.] * config.default_max_lora_number,
+                      flux3_loras=[False, 'None', 1.] * config.default_max_lora_number,
+                      krea_loras=[False, 'None', 1.] * config.default_max_lora_number,
                       ip_ctrls=[None, 1, 1, ''] * config.default_controlnet_image_count,
                       freeu_ctrls=[False] * 5, inpaint_ctrls=[False] * 8,
                       enhance_ctrls=[False, '', '', '', 'sam', '', '', .2, .3, 0,
@@ -1414,6 +1418,16 @@ runpy.run_path('test_vulkan.py')
         self.assertEqual(render.call_args.args[1].seed, tasks[1]['task_seed'])
         self.assertFalse(job.last_stop)
         self.assertTrue(job.interrupted)
+
+    def test_small_upscale_saves_at_requested_factor(self):
+        env, job, _ = self.worker_fixture()
+        job.current_tab = 'uov'
+        job.uov_input_image = np.full((164, 220, 3), 90, np.uint8)
+        for method, expected in ((flags.upscale_15, (246, 330)), (flags.upscale_2, (328, 440))):
+            job.uov_method = method
+            edit = env['prepare_cpp_edit'](job)
+            self.assertEqual(edit.output_shape, expected)
+            self.assertEqual(edit.finish(edit.image).shape[:2], expected)
 
     def test_fast_uses_only_existing_upscaler_and_no_diffusion(self):
         env, job, tasks = self.worker_fixture()

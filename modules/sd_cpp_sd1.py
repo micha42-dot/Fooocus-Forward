@@ -56,12 +56,14 @@ def checkpoints(job, folders, compare):
     refine = job.refiner_model_name != 'None'
     if not sd1 and not refine:
         return model, False, None
-    if compare or job.input_image_checkbox or job.enhance_checkbox:
-        raise BackendError('SD 1.5 and CPP refiners require text to image without Compare, Input Image or Enhance.')
     if sd1 and refine:
         raise BackendError('Use an SDXL base with an SD 1.5 refiner, or an SD 1.5 base without a refiner.')
     if not refine:
+        if compare:
+            raise BackendError('Compare requires an SDXL checkpoint.')
         return model, True, None
+    if compare or job.input_image_checkbox or job.enhance_checkbox:
+        raise BackendError('CPP refiners require text to image without Compare, Input Image or Enhance.')
     refiner, is_sd1 = local_checkpoint(job.refiner_model_name, folders, encoder=True)
     if job.cpp_ucache:
         raise BackendError('Disable UCache when using a CPP refiner.')

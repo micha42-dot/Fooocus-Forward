@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Credits &amp; Licenses | Fooocus Forward</title>
+  <style>
+    :root { color-scheme: light dark; --line: light-dark(#d8dde3, #434b54); --link: light-dark(#155ca7, #9ac9ff); }
+    body { font: 1rem/1.6 system-ui, sans-serif; margin: 0; background: Canvas; color: CanvasText; }
+    main { max-width: 56rem; margin: auto; padding: 2rem clamp(1rem, 5vw, 3rem) 4rem; }
+    a { color: var(--link); text-underline-offset: .18em; }
+    a:focus-visible, summary:focus-visible { outline: .15rem solid var(--link); outline-offset: .2rem; }
+    h1 { font-size: clamp(2rem, 6vw, 3rem); margin-block: 1.4rem .8rem; line-height: 1.12; }
+    h2 { margin-block: 2rem .55rem; font-size: 1.35rem; }
+    p, ul { margin-block: .6rem; }
+    ul { padding-inline-start: 1.3rem; }
+    li + li { margin-top: .25rem; }
+    dl { display: grid; grid-template-columns: minmax(9rem, 1fr) 2fr; margin: 0; }
+    dt, dd { border-top: 1px solid var(--line); padding: .6rem .5rem; margin: 0; overflow-wrap: anywhere; }
+    dt { font-weight: 600; }
+    summary { cursor: pointer; font-weight: 600; }
+    details { margin-top: 1rem; border: 1px solid var(--line); padding: .7rem .9rem; border-radius: .4rem; }
+    @media (max-width: 35rem) { dl { display: block; } dt { padding-bottom: 0; } dd { border-top: 0; padding-top: .25rem; } }
+  </style>
+</head>
+<body>
+  <main>
+    <nav aria-label="App navigation"><a href="../">Back to Fooocus Forward</a></nav>
+    <h1>Credits &amp; Licenses</h1>
+    <p>Fooocus Forward is distributed under the GNU General Public License, version 3. Third-party code and model weights carry their own terms. See the linked license texts and model cards for details.</p>
+    <p><a href="../file=LICENSE">Read the GPLv3 license</a> · <a href="https://github.com/micha42-dot/Fooocus-Forward">Fooocus Forward source code</a></p>
+
+    <section>
+      <h2>Project credits</h2>
+      <dl>
+        <dt>Fooocus and its forks</dt>
+        <dd>Original Fooocus by lllyasviel, the 1-Up Edition by mashb1t, and Fooocus Advanced by micha42-dot. Fooocus Forward continues the stable-diffusion.cpp branch. The optional Fooocus Advanced 0.9.4 engine uses the pinned Advanced source. <a href="https://github.com/lllyasviel/Fooocus">Fooocus</a> · <a href="https://github.com/mashb1t/Fooocus">1-Up Edition</a> · <a href="https://github.com/micha42-dot/Fooocus_Advanced/tree/5ba643c835a4aa7ce8759c275081d812bfd47e6c">Fooocus Advanced 0.9.4</a></dd>
+        <dt>ComfyUI and AUTOMATIC1111</dt>
+        <dd>Parts of the classic diffusion backend come from ComfyUI. Parts of the interface scripting derive from AUTOMATIC1111's Stable Diffusion web UI. <a href="https://github.com/Comfy-Org/ComfyUI">ComfyUI</a> · <a href="https://github.com/AUTOMATIC1111/stable-diffusion-webui/tree/v1.6.0">Stable Diffusion web UI</a></dd>
+        <dt>Gradio and PyTorch</dt>
+        <dd>Gradio provides the interface (Apache 2.0). PyTorch runs the classic engine and supporting image operations (BSD-style license and third-party notices). <a href="https://github.com/gradio-app/gradio/blob/main/LICENSE">Gradio license</a> · <a href="https://github.com/pytorch/pytorch/blob/main/LICENSE">PyTorch license</a></dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>C++ runtime</h2>
+      <dl>
+        <dt>stable-diffusion.cpp</dt>
+        <dd>Local inference by leejet and contributors, distributed under MIT. The packaged runtime is pinned to build 999f489. <a href="https://github.com/leejet/stable-diffusion.cpp/blob/999f489/LICENSE">Source license</a> · <a href="https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1243-999f489">Runtime release</a></dd>
+        <dt>Runtime notices</dt>
+        <dd>The runtime archives include the original notices for ggml (MIT), CUTLASS (BSD 3-Clause, CUDA package), BoringSSL (Apache 2.0 and third-party terms), libwebm and libwebp (BSD-style). The notices are beside the binaries in <code>cuda/</code> or <code>vulkan/</code>. <a href="https://github.com/ggml-org/ggml/blob/master/LICENSE">ggml</a> · <a href="https://github.com/NVIDIA/cutlass/blob/main/LICENSE.txt">CUTLASS</a> · <a href="https://boringssl.googlesource.com/boringssl/+/HEAD/LICENSE">BoringSSL</a> · <a href="https://chromium.googlesource.com/webm/libwebm/+/HEAD/LICENSE.TXT">libwebm</a> · <a href="https://chromium.googlesource.com/webm/libwebp/+/HEAD/COPYING">libwebp</a></dd>
+        <dt>GPU drivers and libraries</dt>
+        <dd>The CUDA package can reuse NVIDIA libraries from an existing PyTorch installation. Their terms are listed in NVIDIA's CUDA documentation. The optional Vulkan build uses the installed Vulkan driver. <a href="https://docs.nvidia.com/cuda/eula/index.html">CUDA license</a> · <a href="https://www.khronos.org/vulkan/">Vulkan</a></dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>Image tools and Python packages</h2>
+      <p>Image description and editing use projects including BLIP (BSD 3-Clause), Grounding DINO, Segment Anything and IP-Adapter (Apache 2.0). The source also ships model architecture implementations for restoration and upscaling. <a href="https://github.com/salesforce/BLIP">BLIP</a> · <a href="https://github.com/IDEA-Research/GroundingDINO">Grounding DINO</a> · <a href="https://github.com/facebookresearch/segment-anything">Segment Anything</a> · <a href="https://github.com/tencent-ailab/IP-Adapter">IP-Adapter</a></p>
+      <details>
+        <summary>Bundled restoration and upscaling notices</summary>
+        <ul>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-DAT">DAT</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-ESRGAN">ESRGAN</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-RealESRGAN">Real-ESRGAN</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-HAT">HAT</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-lama">LaMa</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/OmniSR/LICENSE">OmniSR</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-SCUNet">SCUNet</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-SPSR">SPSR</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-SwiftSRGAN">SwiftSRGAN</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-SwinIR">SwinIR</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/LICENSE-Swin2SR">Swin2SR</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/face/LICENSE-codeformer">CodeFormer</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/face/LICENSE-GFPGAN">GFPGAN</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/face/LICENSE-RestoreFormer">RestoreFormer</a></li>
+          <li><a href="../file=ldm_patched/pfn/architecture/timm/LICENSE">timm</a></li>
+        </ul>
+      </details>
+      <details>
+        <summary>Direct Python dependencies and their license metadata</summary>
+        <p>Package distributions can include additional notices. See the installed distribution for its complete license files. <a href="../file=requirements_versions.txt">Pinned requirements</a> · <a href="../file=requirements_performance.txt">Performance extras</a> · <a href="../file=requirements_docker.txt">Docker extras</a></p>
+        <dl>
+          <dt>Apache 2.0</dt><dd><a href="https://pypi.org/project/gradio/">gradio</a>, <a href="https://pypi.org/project/torchsde/">torchsde</a>, <a href="https://pypi.org/project/transformers/">transformers</a>, <a href="https://pypi.org/project/safetensors/">safetensors</a>, <a href="https://pypi.org/project/accelerate/">accelerate</a>, <a href="https://pypi.org/project/pytorch-lightning/">pytorch-lightning</a>, <a href="https://pypi.org/project/opencv-contrib-python-headless/">opencv-contrib-python-headless</a>, <a href="https://pypi.org/project/timm/">timm</a>, <a href="https://pypi.org/project/tokenizers/">tokenizers</a>, <a href="https://pypi.org/project/groundingdino-py/">groundingdino-py</a>, <a href="https://pypi.org/project/segment-anything/">segment-anything</a></dd>
+          <dt>MIT</dt><dd><a href="https://pypi.org/project/filelock/">filelock</a>, <a href="https://pypi.org/project/einops/">einops</a>, <a href="https://pypi.org/project/PyYAML/">PyYAML</a>, <a href="https://pypi.org/project/onnxruntime/">onnxruntime</a>, <a href="https://pypi.org/project/rembg/">rembg</a></dd>
+          <dt>BSD-style</dt><dd><a href="https://pypi.org/project/numpy/">numpy</a>, <a href="https://pypi.org/project/scipy/">scipy</a>, <a href="https://pypi.org/project/psutil/">psutil</a>, <a href="https://pypi.org/project/omegaconf/">omegaconf</a>, <a href="https://pypi.org/project/httpx/">httpx</a></dd>
+          <dt>HPND</dt><dd><a href="https://pypi.org/project/Pillow/">Pillow</a></dd>
+          <dt>MIT and MPL-2.0</dt><dd><a href="https://pypi.org/project/tqdm/">tqdm</a></dd>
+          <dt>Apache 2.0 or BSD</dt><dd><a href="https://pypi.org/project/packaging/">packaging</a></dd>
+          <dt>GPLv2 with linking exception</dt><dd><a href="https://pypi.org/project/pygit2/">pygit2</a></dd>
+          <dt>GPLv3</dt><dd><a href="https://pypi.org/project/translators/">translators</a></dd>
+        </dl>
+      </details>
+    </section>
+
+    <section>
+      <h2>Model weights and online services</h2>
+      <dl>
+        <dt>SDXL and SD 1.5</dt>
+        <dd>The original SDXL 1.0 weights use CreativeML Open RAIL++-M. The original SD 1.5 weights use CreativeML Open RAIL-M. For community checkpoints and LoRAs, see the terms on their own download pages. <a href="https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0">SDXL 1.0</a> · <a href="https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5">SD 1.5</a></dd>
+        <dt>FLUX.2 Klein 4B and Z-Image Turbo</dt>
+        <dd>The original FLUX.2 Klein 4B and Z-Image Turbo model cards list Apache 2.0. Use the terms for the exact diffusion model, encoder and VAE files you install. <a href="https://huggingface.co/black-forest-labs/FLUX.2-klein-4B">FLUX.2 Klein 4B</a> · <a href="https://huggingface.co/Comfy-Org/flux2-klein-4B">FLUX.2 Klein split weights</a> · <a href="https://huggingface.co/Tongyi-MAI/Z-Image-Turbo">Z-Image Turbo</a> · <a href="https://huggingface.co/Qwen/Qwen3-4B">Qwen3 4B</a></dd>
+        <dt>FLUX.3 Image Klein</dt>
+        <dd>Black Forest Labs publishes separate terms for FLUX.3 Image Klein. Qwen3-VL 4B lists Apache 2.0. Check the original terms when using converted or quantized copies. <a href="https://huggingface.co/black-forest-labs/flux-3-image-klein">FLUX.3 Image Klein model card and terms</a> · <a href="https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF">Qwen3-VL 4B</a></dd>
+        <dt>External APIs</dt>
+        <dd>Optional online generation through fal and Replicate is governed by each service's terms and the selected model's terms. <a href="https://fal.ai/terms">fal terms</a> · <a href="https://replicate.com/terms">Replicate terms</a></dd>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>

@@ -65,13 +65,39 @@ function on_style_selection_blur() {
     target.dispatchEvent(e);
 }
 
+// Gradio rebuilds the choices on model changes. Keep one native radio group.
+function groupResolutions() {
+    const field = gradioApp().querySelector('.aspect_ratios');
+    if (!field) return;
+
+    const headings = new Set(field.querySelectorAll('.ratio-heading'));
+    let previous;
+    for (const input of field.querySelectorAll('input[type="radio"]')) {
+        const match = input.value.match(/^(\d+)×(\d+)/);
+        if (!match) continue;
+        const width = Number(match[1]), height = Number(match[2]);
+        const orientation = width > height ? 'Landscape' : height > width ? 'Portrait' : 'Square';
+        if (previous === orientation) continue;
+        previous = orientation;
+        const label = input.closest('label');
+        let heading = label.previousElementSibling;
+        if (heading?.dataset.orientation === orientation) {
+            headings.delete(heading);
+        } else {
+            heading = document.createElement('h4');
+            heading.className = 'ratio-heading';
+            heading.dataset.orientation = orientation;
+            heading.textContent = orientation;
+            label.before(heading);
+        }
+    }
+    headings.forEach(heading => heading.remove());
+}
+
+onUiLoaded(groupResolutions);
+onAfterUiUpdate(groupResolutions);
+
 onUiLoaded(async () => {
-    let spans = document.querySelectorAll('.aspect_ratios span, .performance_selections span');
-
-    spans.forEach(function (span) {
-        span.innerHTML = span.innerHTML.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-    });
-
     document.querySelector('.style_selections').addEventListener('focusout', function (event) {
         setTimeout(() => {
             if (!this.contains(document.activeElement)) {

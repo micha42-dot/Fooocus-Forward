@@ -114,7 +114,7 @@ class AsyncTask:
         if performance_scheduler_name is not None:
             self.scheduler_name = performance_scheduler_name
         self.vae_name = args.pop()
-        self.overwrite_step = args.pop()
+        self.overwrite_step = int(args.pop() or -1)
         self.overwrite_switch = args.pop()
         self.overwrite_width = args.pop()
         self.overwrite_height = args.pop()
@@ -165,14 +165,27 @@ class AsyncTask:
         self.enhance_uov_processing_order = args.pop()
         self.enhance_uov_prompt_type = args.pop()
         if args_manager.args.sd_cpp:
-            self.renderer = args.pop()
+            from modules.sd_cpp_split import base_selection, configure
+
+            requested_backend = args.pop()
+            split_backend, model_name = base_selection(self.base_model_name)
+            self.renderer = split_backend or requested_backend
             self.cpp_ucache = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
             self.cpp_tiled_vae = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE, *sd_cpp.SPLIT_BACKENDS)
-            selections = {sd_cpp.Z_IMAGE: (args.pop(), args.pop(), args.pop()),
-                          sd_cpp.FLUX_KLEIN: (args.pop(), args.pop(), args.pop())}
-            if self.renderer in selections:
-                from modules.sd_cpp_split import configure
-                configure(self, selections[self.renderer])
+            selections = {sd_cpp.Z_IMAGE: (args.pop(), args.pop()),
+                          sd_cpp.FLUX_KLEIN: (args.pop(), args.pop()),
+                          sd_cpp.FLUX3_KLEIN: (args.pop(), args.pop()),
+                          sd_cpp.KREA_TURBO: (args.pop(), args.pop())}
+            adapters = {}
+            for backend in selections:
+                adapters[backend] = get_enabled_loras([
+                    (bool(args.pop()), str(args.pop()), float(args.pop()))
+                    for _ in range(default_max_lora_number)
+                ])
+            if split_backend:
+                configure(self, (model_name, *selections[split_backend]), adapters[split_backend])
+            elif self.renderer in sd_cpp.SPLIT_BACKENDS:
+                self.renderer = sd_cpp.SD_CPP
         self.enhance_ctrls = []
         for _ in range(modules.config.default_enhance_tabs):
             enhance_enabled = args.pop()
@@ -1056,8 +1069,11 @@ def worker(queue):
         has_prompt = bool(prompt)
         extra_positive_prompts = prompts[1:] if len(prompts) > 1 else []
         extra_negative_prompts = negative_prompts[1:] if len(negative_prompts) > 1 else []
-        lora_filenames = modules.util.remove_performance_lora(modules.config.lora_filenames,
-                                                              async_task.performance_selection)
+        filenames = modules.config.lora_filenames
+        if async_task.renderer in sd_cpp.SPLIT_BACKENDS:
+            from modules.sd_cpp_split import lora_choices
+            filenames = lora_choices(filenames, async_task.renderer)
+        lora_filenames = modules.util.remove_performance_lora(filenames, async_task.performance_selection)
         loras, prompt = parse_lora_references_from_prompt(prompt, async_task.loras,
                                                           modules.config.default_max_lora_number,
                                                           lora_filenames=lora_filenames, warn=async_task.warn)
@@ -1623,7 +1639,7 @@ def worker(queue):
             job.yields.append(['results', job.results])
         return True
 
-    def prepare_cpp_edit(job):
+    def prepare_cpp_edit(job, use_fooocus_head=True):
         from modules import sd_cpp_images
 
         if (job.mixing_image_prompt_and_inpaint or job.mixing_image_prompt_and_vary_upscale) and any(job.cn_tasks.values()):
@@ -1637,9 +1653,9 @@ def worker(queue):
             raise sd_cpp.BackendError('Provide an image to inpaint or outpaint.')
         directions = [direction.lower() for direction in job.outpaint_selections]
         image, mask = read_inpaint_input(job)
-        extended = getattr(args_manager.args, 'sd_cpp_inpaint', None)
+        extended = use_fooocus_head and getattr(args_manager.args, 'sd_cpp_inpaint', None)
         if not extended and job.inpaint_engine != 'None':
-            job.warn('sd-cli uses SDXL masked diffusion. The Fooocus inpaint head and patch are inactive.')
+            job.warn('sd-cli uses masked diffusion. The Fooocus inpaint head and patch are inactive.')
         if not extended and job.inpaint_disable_initial_latent and not directions:
             job.warn('sd-cli approximates Disable initial latent by clearing the masked pixels before encoding.')
         if job.inpaint_additional_prompt:
@@ -1772,7 +1788,7 @@ def worker(queue):
 
         def run(edit, prompts, index, number, count, separate):
             positive = prompts[0] if prompts[0].strip() else job.prompt
-            negative = prompts[1] if prompts[1].strip() else job.negative_prompt
+            negative = '' if request.split_backend else (prompts[1] if prompts[1].strip() else job.negative_prompt)
             tasks, loras, _ = prepare_prompt_tasks(job, positive, negative, 1, True, bool(job.style_selections),
                                                    source_task=source)
             task = tasks[0]
@@ -1783,27 +1799,40 @@ def worker(queue):
                 else:
                     expand_cpp_prompts(job, tasks)
                     pipeline.release_models()
-            if '<lora:' in positive:
+            if not edit.direct and '<lora:' in positive:
                 sd_cpp.check_inline_loras(positive, modules.config.lora_filenames, loras)
             steps = job.performance_selection.steps_uov() if edit.upscale else job.original_steps
-            if job.overwrite_step > 0:
+            if request.split_backend:
+                steps = request.steps
+            elif job.overwrite_step > 0:
                 steps = job.overwrite_step
             if edit.direct:
                 steps, loras = 0, []
             else:
                 task['strength'] = edit.strength
             adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
-            if adapters:
+            if request.split_backend:
+                from modules.sd_cpp_split import lora_choices
+                available = lora_choices(modules.config.lora_filenames, request.split_backend)
+                if any(name not in available for name, _ in loras):
+                    raise sd_cpp.BackendError('Select a LoRA for this Enhance model family.')
+            elif adapters:
                 from modules.sd_cpp_loras import route
                 loras, adapters, _ = route(loras, adapters, request.sd1, None, job.warn)
             current = replace(request, prompt='\n'.join(task['positive']), negative='\n'.join(task['negative']),
-                              image_prompts=None,
+                              image_prompts=None, references=(), vision=None,
                               steps=steps, loras=adapters)
             offset = start + (index + number / count) * span
             label = f'Enhance {index + 1}/{len(stages)}, pass {number + 1}/{count}'
-            result = render_cpp_pass(job, cli, edit.request(current), edit, offset, span / count, label)
+            current = edit.request(current)
+            result = render_cpp_pass(job, cli, current, edit, offset, span / count, label)
             if number + 1 == count:
-                task.update(sampling_steps=steps, renderer=sd_cpp.SD_CPP, image_operation='Enhance ' + edit.mode)
+                task.update(sampling_steps=steps, renderer=request.split_backend or sd_cpp.SD_CPP,
+                            image_operation='Enhance ' + edit.mode)
+                if request.split_backend:
+                    task.update(split_model_path=str(request.checkpoint), text_encoder=request.llm.name)
+                if not edit.direct and current.vae_tiling:
+                    task['cpp_tiled_vae'] = True
                 if edit.area:
                     task.update(enhance_separate_objects=separate, enhance_object_count=count)
                 persist = not job.save_final_enhanced_image_only or index + 1 == len(stages)
@@ -1816,7 +1845,8 @@ def worker(queue):
 
         sd_cpp_enhance.process(job, stages, image, modules.config.path_upscale_models, run, show_mask,
                                pipeline.release_models,
-                               modules.config if getattr(args_manager.args, 'sd_cpp_inpaint', None) else None)
+                               modules.config if (not request.split_backend and not request.sd1
+                                                  and getattr(args_manager.args, 'sd_cpp_inpaint', None)) else None)
 
     def sd_cpp_handler(async_task):
         async_task.fal_api_key = async_task.replicate_api_key = ''
@@ -1830,17 +1860,22 @@ def worker(queue):
             raise sd_cpp.BackendError('Use a local model and disable boxes.')
         from modules import sd_cpp_sd1
         split_backend = async_task.renderer if async_task.renderer in sd_cpp.SPLIT_BACKENDS else None
-        llm = vae = None
+        llm = vae = vision = None
         refs = ()
         if split_backend:
             from modules.sd_cpp_split import references, resolve
             refs = references(async_task)
-            if '<lora:' in async_task.prompt.lower():
-                raise sd_cpp.BackendError(f'Remove inline LoRAs for {split_backend}.')
             model, llm, vae = resolve(modules.config, async_task.split_files, split_backend)
+            if refs and split_backend == sd_cpp.KREA_TURBO:
+                from modules.sd_cpp_split import reference_vision
+                vision = reference_vision(modules.config, llm)
             sd1, refiner = False, None
             performance_metrics.update_workload(text_encoder=llm.name, clip_skip=None, refiner_swap=None)
         else:
+            if not compare and async_task.refiner_model_name != 'None' and (
+                    async_task.input_image_checkbox or async_task.enhance_checkbox):
+                async_task.warn('CPP editing uses the base model. The selected refiner applies to text-to-image jobs.')
+                async_task.refiner_model_name = 'None'
             model, sd1, refiner = sd_cpp_sd1.checkpoints(async_task, modules.config.paths_checkpoints, compare)
         if (sd1 or refiner) and Performance.has_restricted_features(async_task.performance_selection):
             raise sd_cpp.BackendError('Use Speed, Quality or Quality 10 with SD 1.5 or a CPP refiner.')
@@ -1881,8 +1916,10 @@ def worker(queue):
                 raise sd_cpp.BackendError('Upload an image and enable Enhance.')
             async_task.image_number = 1
         elif refs:
-            performance_metrics.update_workload(image_operation='FLUX.2 edit', references=len(refs))
+            performance_metrics.update_workload(image_operation=split_backend + ' edit', references=len(refs))
         elif async_task.input_image_checkbox and async_task.current_tab == 'ip':
+            if sd1:
+                raise sd_cpp.BackendError('The installed CPP Image Prompt adapters require SDXL. Use SD 1.5 for masked edits and upscale.')
             from modules import sd_cpp_ip
             progressbar(async_task, 0, 'Preparing local Image Prompt ...')
             image_prompts = sd_cpp_ip.prepare(async_task, modules.config)
@@ -1892,10 +1929,10 @@ def worker(queue):
                 raise EarlyReturnException
         elif async_task.input_image_checkbox:
             progressbar(async_task, 0, 'Preparing input image ...')
-            edit = prepare_cpp_edit(async_task)
+            edit = prepare_cpp_edit(async_task, use_fooocus_head=not (split_backend or sd1))
             if edit.direct:
                 async_task.image_number = 1
-            elif edit.upscale:
+            elif edit.upscale and not split_backend:
                 async_task.steps = async_task.performance_selection.steps_uov()
         image_only = (edit is not None and edit.mask is not None and edit.fooocus is None
                       and not async_task.prompt.strip())
@@ -1916,11 +1953,19 @@ def worker(queue):
         expansion = None
         if async_task.cpp_expansion and not upload and (edit is None or not edit.direct):
             expansion = expand_cpp_prompts(async_task, tasks)
-        if '<lora:' in async_task.prompt:
-            sd_cpp.check_inline_loras(async_task.prompt, modules.config.lora_filenames, loras)
+        available_loras = getattr(modules.config, 'lora_filenames', ())
+        if split_backend:
+            from modules.sd_cpp_split import LORA_FOLDERS, lora_choices
+            available_loras = lora_choices(available_loras, split_backend)
+            if not (edit and edit.direct) and any(name not in available_loras for name, _ in loras):
+                raise sd_cpp.BackendError(f'Select compatible LoRAs from models/loras/{LORA_FOLDERS[split_backend]}.')
+        if edit is not None and edit.direct:
+            loras = []
+        elif '<lora:' in async_task.prompt:
+            sd_cpp.check_inline_loras(async_task.prompt, available_loras, loras)
         adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
         refiner_loras = ()
-        if adapters:
+        if adapters and not split_backend:
             from modules.sd_cpp_loras import route
             loras, adapters, refiner_loras = route(loras, adapters, sd1, refiner, async_task.warn)
             prepared = tasks, loras, prepared[2]
@@ -1930,16 +1975,16 @@ def worker(queue):
         if ucache and (steps < 12 or async_task.input_image_checkbox or async_task.enhance_checkbox):
             async_task.warn('CPP UCache skipped. Use text to image with at least 12 steps and no Enhance.')
             ucache = False
-        tiled_vae = async_task.cpp_tiled_vae and not async_task.input_image_checkbox
+        tiled_vae = async_task.cpp_tiled_vae and not image_prompts and not (edit and (edit.direct or edit.fooocus))
         if async_task.cpp_tiled_vae and not tiled_vae:
-            async_task.warn('CPP tiled VAE only applies to text to image. Input Image keeps its own decode settings.')
+            async_task.warn('This edit uses its own VAE decode settings.')
         # The stock DLL accepts grayscale masks. Fooocus head/patch needs its own companion.
         reuse_edit = (edit is not None and not edit.direct and not edit.fooocus
                       and (edit.mask is not None or edit.tiled or (not edit.upscale and len(tasks) > 1)))
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
-            loras=adapters, vae=vae, llm=llm, split_backend=split_backend, references=refs,
+            loras=adapters, vae=vae, llm=llm, split_backend=split_backend, references=refs, vision=vision,
             image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
             sd1=sd1, trace_cfg=compare, reuse=(not async_task.input_image_checkbox or reuse_edit) and not (
                 compare or async_task.enhance_checkbox or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
@@ -2072,7 +2117,7 @@ def worker(queue):
                             task.update(cpp_switch=switch, cpp_refiner=bridge)
                         task.update(sampling_steps=steps, renderer=split_backend or sd_cpp.SD_CPP)
                         if refs:
-                            task['image_operation'] = f'FLUX.2 edit ({len(refs)} references)'
+                            task['image_operation'] = f'{split_backend.removesuffix(" (CPP)")} edit ({len(refs)} references)'
                         if split_backend:
                             task.update(split_model_path=str(model), text_encoder=llm.name)
                         if request.speed_mode:
@@ -2080,7 +2125,7 @@ def worker(queue):
                                                  if request.cfg_cutoff else request.speed_label)
                         if request.ucache:
                             task['cpp_ucache'] = True
-                        if tiled_vae:
+                        if request.vae_tiling:
                             task['cpp_tiled_vae'] = True
                         if edit is not None:
                             task['image_operation'] = edit.mode
@@ -2748,7 +2793,8 @@ def worker(queue):
     @torch.no_grad()
     @torch.inference_mode()
     def run_generation(job):
-        if not job.base_model_name and job.renderer not in sd_cpp.SPLIT_BACKENDS:
+        from modules.sd_cpp_split import HEADING
+        if (not job.base_model_name or str(job.base_model_name).startswith(HEADING)) and job.renderer not in sd_cpp.SPLIT_BACKENDS:
             raise sd_cpp.BackendError('Select a base model under Advanced > Models before generating.')
         if job.renderer != sd_cpp.SD_CPP and job.sampler_name in sd_cpp.SAMPLERS and job.sampler_name not in flags.sampler_list:
             raise sd_cpp.BackendError(f'Select stable-diffusion.cpp to use the CPP-only sampler {job.sampler_name}.')

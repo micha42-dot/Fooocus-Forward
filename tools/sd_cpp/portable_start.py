@@ -188,9 +188,6 @@ custom = test / 'Modellordner.txt'
 locations = []
 roots = []
 def add_location(path):
-    if (path / 'diffusion_models').is_dir() and not (path / 'checkpoints').is_dir():
-        roots.append(path)
-        return
     if (path / 'checkpoints').is_dir():
         roots.append(path)
         path = path / 'checkpoints'
@@ -215,7 +212,16 @@ if paths:
         path = Path(value)
         if not path.is_absolute() or not path.is_dir():
             raise SystemExit(f'Ungueltiger Modellordner in Modellordner.txt: {value}')
-        add_location(path)
+        is_checkpoint_folder = path.name.lower() == 'checkpoints' or (
+            not any((path / folder).is_dir() for folder in ('checkpoints', 'diffusion_models', 'text_encoders', 'vae'))
+            and any(p.is_file() and p.suffix.lower() in ('.safetensors', '.ckpt', '.pth', '.bin')
+                    for p in path.iterdir()))
+        if is_checkpoint_folder:
+            roots.append(path.parent)
+            add_location(path)
+        else:
+            roots.append(path)
+            add_location(path / 'checkpoints')
 else:
     for host in hosts:
         if (host / 'launch.py').is_file() or host == test.parent / 'Fooocus':
@@ -224,13 +230,9 @@ else:
         add_location(host / 'models' / 'checkpoints')
         roots.append(host / 'models')
 locations = list(dict.fromkeys(locations))
-if not locations and any((root / 'diffusion_models').is_dir() for root in roots):
-    # Keep the split models out of the SD checkpoint dropdown.
-    fallback = test / 'Temp' / 'Leer'
-    fallback.mkdir(parents=True, exist_ok=True)
-    locations.append(str(fallback))
 if not locations:
-    raise SystemExit('Kein Modellordner gefunden. Den vollen Pfad zu models oder checkpoints in Modellordner.txt eintragen.')
+    locations.append(str((roots[0] if paths else app / 'models') / 'checkpoints'))
+    Path(locations[0]).mkdir(parents=True, exist_ok=True)
 print('Checkpoints:', locations)
 
 # Fooocus creates default model directories for missing optional components.
@@ -250,6 +252,10 @@ else:
             loras.extend(configured_folders(host, 'path_loras'))
     loras.extend(root / 'loras' for root in roots)
     loras.extend(host / 'models' / 'loras' for host in hosts)
+if not loras or not any(folder.is_dir() for folder in loras):
+    local_loras = ((roots[0] if paths else app / 'models') / 'loras')
+    local_loras.mkdir(parents=True, exist_ok=True)
+    loras.append(local_loras)
 loras = list(dict.fromkeys(folder.resolve() for folder in loras if folder.is_dir()))
 print('LoRAs:', [str(folder) for folder in loras] or 'Kein Ordner gefunden. Pfad in LoRA-Ordner.txt eintragen.')
 data = {'path_checkpoints': locations, 'path_loras': [str(path) for path in loras or [empty]]}
@@ -265,14 +271,23 @@ for name in ('diffusion_models', 'text_encoders', 'embeddings', 'vae_approx', 'v
              'controlnet', 'clip_vision', 'fooocus_expansion', 'safety_checker', 'sam'):
     subdir = 'prompt_expansion/fooocus_expansion' if name == 'fooocus_expansion' else name
     folders = [p for host in hosts for p in configured_folders(host, 'path_' + name)]
-    folders.extend(root / subdir for root in roots if (root / subdir).is_dir())
-    if name in ('diffusion_models', 'text_encoders'):
-        if folders:
-            data['path_' + name] = list(dict.fromkeys(str(p.resolve()) for p in folders))
-        continue
-    if name == 'vae' and folders:
-        # Keep the existing SD VAE priority while exposing shared FLUX VAEs too.
-        data['path_z_image_vae'] = list(dict.fromkeys(str(p.resolve()) for p in folders))
+    local_folders = [root / subdir for root in roots if (root / subdir).is_dir()]
+    if name in ('diffusion_models', 'text_encoders', 'vae'):
+        preferred = (roots[0] if paths else app / 'models') / subdir
+        if not (paths or local_folders or folders) or paths:
+            preferred.mkdir(parents=True, exist_ok=True)
+            local_folders.insert(0, preferred)
+        split_folders = list(dict.fromkeys(str(p.resolve()) for p in local_folders + folders))
+        if name != 'vae':
+            data['path_' + name] = split_folders
+            continue
+        data['path_z_image_vae'] = split_folders
+    folders.extend(local_folders)
+    if name == 'upscale_models' and not folders:
+        # Model Downloads needs a persistent destination on a clean install.
+        folder = (roots[0] if paths else app / 'models') / subdir
+        folder.mkdir(parents=True, exist_ok=True)
+        folders.append(folder)
     if name == 'inpaint':
         folders.sort(key=lambda p: not (p / 'fooocus_inpaint_head.pth').is_file())
     elif name == 'fooocus_expansion':

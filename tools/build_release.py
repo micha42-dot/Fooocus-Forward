@@ -15,6 +15,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 CUDA_SHA256 = 'bf7bf13990380f3c92289b37deb0bf2281609ad7a1ff5d404c89e6a3fbdc2a53'
 CUDA_ARCHIVE = ROOT / 'release/SDXL-Test/SDXL-Test-CPP-CUDA12-999f489.zip'
+VULKAN_ARCHIVE = ROOT / 'release/SDXL-Test/SDXL-Test-CPP-Vulkan-Optional-999f489.zip'
+VULKAN_SHA256 = 'df059fefa95ca712a886a156c169b1c405900f3973c11cec3482011d3c73aeb4'
 LAUNCHERS = ('Start-CPP.bat', 'Start-CPP-Legacy.bat')
 
 
@@ -28,39 +30,67 @@ def installation_notes(product, version):
 Close Fooocus and extract to a separate directory. Keep both Start-CPP files,
 test_cuda.py, cuda and Fooocus together. Reuse an existing compatible Fooocus
 python_embeded directory here or one directory above the launchers.
-This package contains no Python installation, model directory or model weights.
+The package reuses your Python installation and model library. The CUDA build
+requires a compatible NVIDIA driver. If Windows reports missing MSVCP140.dll
+or VCRUNTIME140.dll, install the Microsoft Visual C++ x64 Redistributable:
+https://aka.ms/vc14/vc_redist.x64.exe
 
 Point Modellordner.txt next to Start-CPP.bat at your existing absolute models
 folder, or use Fooocus\models. Install a local SDXL or SD 1.5 checkpoint in
-checkpoints, or follow Fooocus\docs\local-backends.md for the three FLUX.2
-Klein 4B or Z-Image Turbo files. Each needs its matching VAE.
+checkpoints. For FLUX.2 Klein, FLUX.3 Image Klein, Z-Image Turbo and Krea 2 Turbo,
+use Advanced > Model Downloads or follow Modellinstallation.txt.
 
 Start-CPP.bat --check tests CUDA discovery. Start-CPP.bat opens the UI.
 Start-CPP-Legacy.bat disables experimental SDXL speed options. Select the
-model family under Advanced > Models > Generation backend. Outputs are saved
-under Fooocus\outputs. Refresh the browser after updating.
+model under Advanced > Models > Base Model. Outputs are saved under
+Fooocus\outputs. Refresh the browser after updating.
+
+For Vulkan, extract the separately packaged add-on into this directory and
+start Start-Vulkan.bat.
 """
     return text.replace('\n', '\r\n').encode('ascii')
 
 
-def add_cuda(windows, folder, archive):
+def add_runtime(windows, folder, archive, backend, digest_value):
     with archive.open('rb') as raw:
         digest = hashlib.sha256()
         for block in iter(lambda: raw.read(1024 * 1024), b''):
             digest.update(block)
-        if digest.hexdigest() != CUDA_SHA256:
-            raise ValueError('Wrong CUDA runtime archive for 999f489.')
+        if digest.hexdigest() != digest_value:
+            raise ValueError(f'Wrong {backend} runtime archive for 999f489.')
         raw.seek(0)
         with ZipFile(raw) as cuda:
-            files = [n for n in cuda.namelist() if n.startswith('cuda/') and n.count('/') == 1
-                     and (n == 'cuda/sd-cli.exe' or n.endswith(('.dll', '.txt')))]
-            required = {'cuda/sd-cli.exe', 'cuda/ggml-cuda.dll', 'cuda/stable-diffusion.dll',
-                        'cuda/stable-diffusion.cpp.txt'}
-            if not required.issubset(files):
-                raise ValueError('Incomplete CUDA archive.')
+            files = [n for n in cuda.namelist() if n.startswith(backend + '/') and n.count('/') == 1
+                     and (n in (f'{backend}/sd-cli.exe', f'{backend}/fooocus-cli.exe')
+                          or n.endswith(('.dll', '.txt')))]
+            required = {f'{backend}/sd-cli.exe', f'{backend}/ggml-{backend}.dll',
+                        f'{backend}/stable-diffusion.dll', f'{backend}/stable-diffusion.cpp.txt'}
+            if backend == 'vulkan':
+                required.add('vulkan/fooocus-cli.exe')
+            if not required.issubset(files) or len(set(files)) != len(files):
+                raise ValueError(f'Invalid or incomplete {backend} archive.')
             for name in files:
                 with cuda.open(name) as src, windows.open(folder + name, 'w') as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+
+def add_cuda(windows, folder, archive):
+    add_runtime(windows, folder, archive, 'cuda', CUDA_SHA256)
+
+
+def vulkan_addon(source, folder, archive):
+    starter = source.read('tools/sd_cpp/Start-CPP.bat').replace(b'BACKEND=cuda', b'BACKEND=vulkan')
+    starter = starter.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+    buffer = io.BytesIO()
+    with ZipFile(buffer, 'w', compression=ZIP_DEFLATED, compresslevel=7) as package:
+        package.writestr(folder + 'Start-Vulkan.bat', starter)
+        package.writestr(folder + 'test_vulkan.py', source.read('tools/sd_cpp/portable_start.py'))
+        add_runtime(package, folder, archive, 'vulkan', VULKAN_SHA256)
+    content = buffer.getvalue()
+    with ZipFile(io.BytesIO(content)) as package:
+        if package.testzip() is not None:
+            raise ValueError('Invalid Vulkan add-on archive.')
+    return content
 
 
 def validate_payload(source):
@@ -96,6 +126,7 @@ def main():
     parser.add_argument('--ref', default='HEAD', help='Committed Git revision to package.')
     parser.add_argument('--notes', type=Path, required=True, help='Release notes Markdown file.')
     parser.add_argument('--cuda', type=Path, default=CUDA_ARCHIVE, help='Pinned packaged CUDA runtime.')
+    parser.add_argument('--vulkan', type=Path, help='Add the pinned optional Windows Vulkan runtime.')
     args = parser.parse_args()
     notes = args.notes.read_bytes()
     revision = git('rev-parse', '--verify', f'{args.ref}^{{commit}}').decode().strip()
@@ -112,10 +143,14 @@ def main():
         stem = f'{product} {version}'.replace(' ', '-')
         folder = f'{product} {version}/'
         info = {'product': product, 'version': version, 'commit': revision, 'cpp': '999f489', 'cuda_package_sha256': CUDA_SHA256}
+        if args.vulkan:
+            info['vulkan_package_sha256'] = VULKAN_SHA256
         build_info = (json.dumps(info, indent=2) + '\n').encode('utf-8')
         extras = {name: source.read('tools/sd_cpp/' + name).replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
                   for name in LAUNCHERS}
         extras['test_cuda.py'] = source.read('tools/sd_cpp/portable_start.py')
+        extras['Modellinstallation.txt'] = source.read('docs/model-installation.txt')
+        vulkan_bytes = vulkan_addon(source, folder, args.vulkan) if args.vulkan else None
         app_files = [name for name in source.namelist() if not name.startswith(('models/', 'tests/', 'tools/', '.'))
                      and not name.endswith('/') and name not in ('Dockerfile', 'docker-compose.yml', 'entrypoint.sh')]
         extras.update({'INSTALL.txt': installation_notes(product, version),
@@ -140,6 +175,8 @@ def main():
 
     output = ROOT / 'release' / stem
     assets = {f'{stem}-Source.zip': source_bytes, f'{stem}-Windows-CUDA12-x64.zip': windows_bytes}
+    if vulkan_bytes:
+        assets[f'{stem}-Windows-Vulkan-Optional-x64.zip'] = vulkan_bytes
     checksums = [f'{hashlib.sha256(content).hexdigest()}  {name}' for name, content in sorted(assets.items())]
     assets.update({'BUILD-INFO.json': build_info, 'RELEASE-NOTES.md': notes,
                    'SHA256SUMS.txt': ('\n'.join(checksums) + '\n').encode('ascii')})

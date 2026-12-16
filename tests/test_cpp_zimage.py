@@ -122,29 +122,34 @@ class Turbo(unittest.TestCase):
         config = SimpleNamespace(default_max_lora_number=1, default_controlnet_image_count=0, default_enhance_tabs=0)
         args = SimpleNamespace(sd_cpp='sd-cli', disable_image_log=False, disable_metadata=False)
         inputs = {n.id: False for n in ast.walk(controls) if isinstance(n, ast.Name)}
-        inputs.update(args_manager=SimpleNamespace(args=args), renderer=sd_cpp.Z_IMAGE, z_model=self.names[0],
+        inputs.update(args_manager=SimpleNamespace(args=args), renderer=sd_cpp.SD_CPP,
                       z_encoder=self.names[1], z_vae=self.names[2], style_selections=['V2'], image_seed=42,
                       cpp_tiled_vae=True, cpp_ucache=True, base_model='base.safetensors', guidance_scale=4.,
                       performance_selection='Speed', sampler_name='dpmpp_2m_sde_gpu', scheduler_name='karras',
                       freeu_ctrls=[False]*5, inpaint_ctrls=[False]*8, enhance_ctrls=[], ip_ctrls=[],
-                      lora_ctrls=[True, 'offset', .1], composition_data='boxes', metadata_scheme=flags.MetadataScheme.FOOOCUS.value)
+                      lora_ctrls=[True, 'offset', .1],
+                      z_loras=[True, str(Path('Z-Image') / 'detail.safetensors'), .6],
+                      flux_loras=[True, 'None', 1.], flux3_loras=[True, 'None', 1.], krea_loras=[True, 'None', 1.], composition_data='boxes', metadata_scheme=flags.MetadataScheme.FOOOCUS.value)
         cls = next(node for node in ast.parse((root / 'modules/async_worker.py').read_bytes()).body
                    if isinstance(node, ast.ClassDef) and node.name == 'AsyncTask')
         env = dict(sd_cpp=sd_cpp, modules=SimpleNamespace(config=config), EMPTY_COMPOSITION='empty')
         exec(compile(ast.Module(body=[cls], type_ignores=[]), '<task>', 'exec'), env)
         mocks = {'args_manager': inputs['args_manager'], 'modules.config': config,
                  'modules.guidance': SimpleNamespace(GUIDANCE_STANDARD='Standard'),
-                 'modules.util': SimpleNamespace(get_enabled_loras=lambda rows: [(n, v) for enabled, n, v in rows]),
+                 'modules.util': SimpleNamespace(get_enabled_loras=lambda rows: [(n, v) for enabled, n, v in rows if enabled and n != 'None']),
                  'modules.sdxl_styles': SimpleNamespace(filter_styles=lambda styles, warn: styles)}
         with patch.dict(sys.modules, mocks):
             def task(backend):
-                inputs['renderer'] = backend
+                inputs['base_model'] = (turbo.BASE_PREFIX[backend] + self.names[0] if backend == sd_cpp.Z_IMAGE
+                                        else turbo.BASE_PREFIX[backend] + inputs['flux_model'] if backend == sd_cpp.FLUX_KLEIN
+                                        else 'base.safetensors')
                 exec(compile(controls, '<controls>', 'exec'), inputs)
                 return env['AsyncTask'](inputs['ctrls'][1:])
             z = task(sd_cpp.Z_IMAGE)
             self.assertEqual(list(z.split_files), self.names)
             self.assertEqual((z.steps, z.cfg_scale, z.composition), (8, 1., 'boxes'))
             self.assertTrue(z.cpp_tiled_vae)
+            self.assertEqual(z.loras, [(str(Path('Z-Image') / 'detail.safetensors'), .6)])
             self.assertFalse(z.cpp_ucache)
             inputs.update(flux_model='flux-2-klein-4b.gguf', flux_encoder='qwen_3_4b.safetensors',
                           flux_vae='flux2-vae.safetensors')
@@ -159,8 +164,8 @@ class Turbo(unittest.TestCase):
             self.assertTrue(sd.cpp_ucache)
 
     def test_invalid_recipe_does_not_run(self):
-        for change in (dict(width=72), dict(vae=None), dict(cfg=4.), dict(steps=30), dict(ucache=True),
-                       dict(negative='fog'), dict(loras=((self.model, .5),)), dict(prompt='<lora:test:1>'),
+        for change in (dict(width=72), dict(vae=None), dict(cfg=4.), dict(steps=201), dict(ucache=True),
+                       dict(negative='fog'), dict(prompt='<lora:test:1>'),
                        dict(xl_refiner=self.model), dict(scheduler='karras')):
             with self.subTest(change=change), self.assertRaises(sd_cpp.BackendError):
                 replace(self.req, **change).arguments()

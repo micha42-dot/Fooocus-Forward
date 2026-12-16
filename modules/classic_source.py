@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 PIN = '5ba643c835a4aa7ce8759c275081d812bfd47e6c'
 URL = f'https://codeload.github.com/micha42-dot/Fooocus_Advanced/zip/{PIN}'
@@ -47,7 +47,11 @@ def unpack(data):
         return verify(files)
 
 
-def sources(cache, local):
+def cache_dir():
+    return Path('cache').resolve() / 'classic'
+
+
+def sources(cache, local, *, download=False):
     if local:
         path = Path(local).expanduser().resolve(strict=True)
         names = list(FILES)
@@ -56,21 +60,31 @@ def sources(cache, local):
         return verify({n: (path / n).read_bytes() for n in names if selected(n)})
     archive = cache / f'advanced-{PIN}.zip'
     if archive.is_file():
-        with archive.open('rb') as f:
-            data = f.read(LIMIT + 1)
-    else:
-        print(f'[Classic] Downloading Fooocus Advanced {PIN[:7]} from GitHub.', flush=True)
-        with urlopen(URL, timeout=30) as f:
-            data = f.read(LIMIT + 1)
+        try:
+            with archive.open('rb') as f:
+                data = f.read(LIMIT + 1)
+            if len(data) > LIMIT:
+                raise ValueError('Advanced archive exceeds size limit')
+            return unpack(data)
+        except (BadZipFile, ValueError, OSError) as exc:
+            if not download:
+                raise ValueError('Legacy cache needs repair. Reinstall it under Advanced.') from exc
+    if not download:
+        raise ValueError('Install Fooocus Advanced Legacy under Advanced before selecting it.')
+    print(f'[Classic] Downloading Fooocus Advanced {PIN[:7]} from GitHub.', flush=True)
+    with urlopen(URL, timeout=30) as f:
+        data = f.read(LIMIT + 1)
     if len(data) > LIMIT:
         raise ValueError('Advanced archive exceeds size limit')
-    files = unpack(data)
-    if not archive.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cache) as tmp:
-            candidate = Path(tmp) / 'source.zip'
-            candidate.write_bytes(data)
-            os.replace(candidate, archive)
+    try:
+        files = unpack(data)
+    except BadZipFile as exc:
+        raise ValueError('Invalid Advanced source archive') from exc
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        candidate = Path(tmp) / 'source.zip'
+        candidate.write_bytes(data)
+        os.replace(candidate, archive)
     return files
 
 

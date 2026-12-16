@@ -145,9 +145,8 @@ def download_models(default_model, previous_default_models, checkpoint_downloads
         if selected_model is None and getattr(args, 'sd_cpp', None):
             from modules.sd_cpp_split import initial_backend
             config.default_split_backend = initial_backend(config)
-            if config.default_split_backend:
-                print(f'[Models] Starting with {config.default_split_backend}. No SD checkpoint selected.')
-                return None, {}
+            print('[Models] No SD checkpoint selected. Use Advanced > Model Downloads to install local weights.')
+            return None, {}
         if selected_model is None:
             searched_paths = ', '.join(config.paths_checkpoints)
             raise FileNotFoundError(

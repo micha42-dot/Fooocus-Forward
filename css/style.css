@@ -1,35 +1,170 @@
 /* based on https://github.com/AUTOMATIC1111/stable-diffusion-webui/blob/v1.6.0/style.css */
 
-/* Forward: keep Gradio's layout and control dimensions. */
+/* Keep Gradio's component sizing and the original workspace layout. */
 .gradio-container {
-  --forward-accent: #116b78;
-  --forward-hover: #0c5965;
-  --forward-text: #095b67;
-  --forward-tint: #e4f3f5;
-  --forward-track: #e2e8ee;
-  --forward-stop: #a42e38;
+  --forward-accent: #126d70;
+  --forward-hover: #09595d;
+  --forward-text: #095d60;
+  --forward-tint: #e2f4f2;
+  --forward-track: #dce5e8;
+  --forward-stop: #ab303d;
+  --forward-surface: #fff;
+  --forward-soft: #f5f8f9;
+  --forward-line: #dbe3e7;
+  --forward-field: #c8d3d9;
+  --forward-muted: #526371;
+  --forward-ink: #1d2b37;
+  --forward-on-accent: #fff;
 }
 
 .dark .gradio-container,
 .gradio-container.dark,
 .gradio-container .dark {
-  --forward-accent: #62c6d1;
-  --forward-hover: #82d6df;
-  --forward-text: #99e2eb;
-  --forward-tint: #193840;
-  --forward-track: #343e4c;
-  --forward-stop: #ffa8ad;
+  --forward-accent: #66d2c8;
+  --forward-hover: #88e0d7;
+  --forward-text: #91e5dc;
+  --forward-tint: #183c40;
+  --forward-track: #34414d;
+  --forward-stop: #ffabb0;
+  --forward-surface: #1a2029;
+  --forward-soft: #222b36;
+  --forward-line: #303b48;
+  --forward-field: #455362;
+  --forward-muted: #adbdcc;
+  --forward-ink: #e5ecf2;
+  --forward-on-accent: #0c2628;
 }
 
 gradio-app .gradio-container {
+  --body-text-color: var(--forward-ink);
+  --body-text-color-subdued: var(--forward-muted);
+  --background-fill-primary: var(--forward-surface);
+  --background-fill-secondary: var(--forward-soft);
+  --border-color-primary: var(--forward-line);
+  --border-color-accent: var(--forward-accent);
+  --block-background-fill: var(--forward-surface);
+  --block-border-color: var(--forward-line);
+  --block-label-text-color: var(--forward-ink);
+  --block-title-text-color: var(--forward-ink);
+  --block-info-text-color: var(--forward-muted);
+  --block-title-text-weight: 600;
+  --block-label-text-weight: 600;
+  --block-shadow: none;
+  --block-radius: 6px;
   --button-small-radius: 5px;
   --button-large-radius: 5px;
+  --button-secondary-background-fill: var(--forward-soft);
+  --button-secondary-background-fill-hover: var(--forward-tint);
+  --button-secondary-border-color: var(--forward-field);
+  --button-secondary-border-color-hover: var(--forward-accent);
+  --button-secondary-text-color: var(--forward-ink);
+  --button-shadow: none;
+  --button-shadow-hover: none;
+  --checkbox-label-shadow: none;
+  --checkbox-label-background-fill: var(--forward-soft);
+  --checkbox-label-background-fill-hover: var(--forward-tint);
   --checkbox-label-background-fill-selected: var(--forward-tint);
+  --checkbox-label-border-color: var(--forward-line);
+  --checkbox-label-border-color-hover: var(--forward-accent);
   --checkbox-label-text-color-selected: var(--forward-text);
-  --checkbox-background-color-selected: #116b78;
-  --checkbox-border-color-selected: #116b78;
+  --checkbox-background-color-selected: #116b70;
+  --checkbox-border-color-selected: #116b70;
+  --checkbox-border-color-focus: var(--forward-accent);
+  --input-background-fill: var(--forward-soft);
+  --input-border-color: var(--forward-field);
   --input-border-color-focus: var(--forward-accent);
+  --input-placeholder-color: var(--forward-muted);
+  --input-shadow: none;
+  --input-shadow-focus: 0 0 0 2px var(--forward-tint);
+  --input-radius: 5px;
   --slider-color: var(--forward-accent);
+  --link-text-color: var(--forward-text);
+  --link-text-color-visited: var(--forward-text);
+  --link-text-color-hover: var(--forward-text);
+}
+
+.gradio-container .tab-nav button {
+  padding-inline: 9px;
+  color: var(--forward-muted);
+  border-radius: 5px 5px 0 0;
+}
+
+@media (max-width: 420px) {
+  .gradio-container .tab-nav button {
+    padding-inline: 5px;
+  }
+}
+
+.gradio-container .tab-nav button:hover,
+.gradio-container footer :is(a, button):hover {
+  color: var(--forward-text);
+}
+
+.gradio-container .label-wrap .icon {
+  color: var(--forward-muted);
+  font-size: .75em;
+}
+
+.gradio-container label.selected:has(> input[type="radio"]),
+.gradio-container label.selected:has(> input[type="checkbox"]) {
+  border-color: var(--forward-accent);
+}
+
+.gradio-container :is(input[type="radio"], input[type="checkbox"]):focus-visible {
+  outline: 2px solid var(--forward-accent);
+  outline-offset: 2px;
+}
+
+/* Only the empty gallery gets a texture. Keep image previews neutral. */
+#final_gallery > .empty {
+  background-color: var(--forward-soft);
+  background-image: radial-gradient(var(--forward-line) .8px, transparent 1px);
+  background-size: 20px 20px;
+  background-position: center;
+}
+
+#final_gallery > .empty .icon {
+  background: var(--forward-surface);
+  color: var(--forward-muted);
+  padding: 14px;
+  border: 1px solid var(--forward-line);
+  border-radius: 8px;
+  box-sizing: content-box;
+}
+
+/* Make room for Generate even when Gradio's prompt column wants 320px. */
+.gradio-container .gap:has(> .form > #positive_prompt) {
+  min-width: 0 !important;
+}
+
+.gradio-container .gap:has(> #generate_button) {
+  min-width: 96px !important;
+}
+
+.gradio-container footer {
+  flex-wrap: wrap;
+  row-gap: 6px;
+  color: var(--forward-muted);
+}
+
+.gradio-container footer :is(a, button) {
+  white-space: nowrap;
+  color: var(--forward-muted);
+}
+
+.gradio-container .prose :is(a, code, strong) {
+  overflow-wrap: anywhere;
+}
+
+.gradio-container .styler:has(> div > .model_info_button):has(> .block .prose) {
+  padding: 10px;
+  background: var(--forward-surface);
+  --layout-gap: 8px !important;
+}
+
+.gradio-container .styler:has(> .block .prose) > div > .model_info_button {
+  align-self: center;
+  margin-bottom: 0;
 }
 
 .gradio-container .tab-nav button.selected {
@@ -40,12 +175,8 @@ gradio-app .gradio-container {
 #generate_button {
   background: var(--forward-accent);
   border-color: var(--forward-accent);
-  color: white;
+  color: var(--forward-on-accent);
   box-shadow: none;
-}
-
-.dark #generate_button {
-  color: #0b2228;
 }
 
 #generate_button:hover:enabled {
@@ -101,9 +232,9 @@ gradio-app .gradio-container {
 
 .model_info_button:hover,
 .model_info_button:focus-visible {
-  border-color: var(--primary-500) !important;
+  border-color: var(--forward-accent) !important;
   background: var(--background-fill-secondary) !important;
-  color: var(--primary-500) !important;
+  color: var(--forward-accent) !important;
 }
 
 .model_info_panel {
@@ -169,83 +300,75 @@ gradio-app .gradio-container {
 }
 
 .loader-container {
-  display: flex; /* Use flex to align items horizontally */
-  align-items: center; /* Center items vertically within the container */
-  white-space: nowrap; /* Prevent line breaks within the container */
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 30px;
 }
 
 .loader {
-  border: 8px solid var(--forward-track);
-  border-top: 8px solid var(--forward-accent);
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--forward-track);
+  border-top-color: var(--forward-accent);
   border-radius: 50%;
-  width: 30px;
-  height: 30px;
-  animation: spin 2s linear infinite;
+  animation: forward-spin 1s linear infinite;
 }
 
-@keyframes spin {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
+@keyframes forward-spin {
+  to { transform: rotate(360deg); }
 }
 
-/* Style the progress bar */
-progress {
-  appearance: none; /* Remove default styling */
-  height: 20px; /* Set the height of the progress bar */
-  border-radius: 5px; /* Round the corners of the progress bar */
-  background-color: var(--forward-track);
-  width: 100%;
-  vertical-align: middle !important;
+@media (prefers-reduced-motion: reduce) {
+  .loader { animation: none; }
 }
 
-/* Style the progress bar container */
 .progress-container {
-  margin-left: 20px;
-  margin-right: 20px;
-  flex-grow: 1; /* Allow the progress container to take up remaining space */
+  flex: 1 1 30%;
+  min-width: 40px;
 }
 
-/* Set the color of the progress bar fill */
-progress::-webkit-progress-bar {
-  background-color: var(--forward-track);
+.progress-container progress {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border: none;
+  border-radius: 3px;
+  background: var(--forward-track);
 }
 
-progress::-webkit-progress-value {
-  background-color: var(--forward-accent);
+.progress-container progress::-webkit-progress-bar {
+  background: var(--forward-track);
 }
 
-progress::-moz-progress-bar {
-  background-color: var(--forward-accent);
+.progress-container progress::-webkit-progress-value {
+  background: var(--forward-accent);
 }
 
-/* Style the text on the progress bar */
-progress::after {
-  content: attr(value '%'); /* Display the progress value followed by '%' */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  color: white; /* Set text color */
-  font-size: 14px; /* Set font size */
+.progress-container progress::-moz-progress-bar {
+  background: var(--forward-accent);
 }
 
-/* Style other texts */
 .loader-container > span {
-  margin-left: 5px; /* Add spacing between the progress bar and the text */
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  color: var(--forward-muted);
 }
 
 .progress-bar > .generating {
   display: none !important;
 }
 
-.progress-bar{
+.progress-bar {
   height: 30px !important;
 }
 
-.progress-bar span {
-    text-align: right;
-    width: 215px;
-}
 div:has(> #positive_prompt) {
     border: none;
 }
@@ -266,12 +389,12 @@ div:has(> #positive_prompt) {
 .refresh_button {
   border: none !important;
   background: none !important;
-  font-size: none !important;
+  color: var(--forward-text);
   box-shadow: none !important;
 }
 
 .advanced_check_row {
-  width: 330px !important;
+  width: min(330px, 100%) !important;
 }
 
 .min_check {
@@ -283,20 +406,40 @@ div:has(> #positive_prompt) {
   overflow: auto !important;
 }
 
-.performance_selection label {
-    width: 140px !important;
+.gradio-container :is(.aspect_ratios, .performance_selections) .wrap label {
+  padding: 6px;
+  font-size: 13px;
+  flex: 1 1 calc(50% - 5px);
+  min-width: 0;
+  text-wrap: balance;
+  font-variant-numeric: tabular-nums;
 }
 
-.aspect_ratios label {
-    flex: calc(50% - 5px) !important;
+.gradio-container .performance_selections label > span {
+  margin-inline-start: 4px;
+  letter-spacing: -.01em;
 }
 
-.aspect_ratios label span {
-    white-space: nowrap !important;
+.gradio-container .aspect_ratios label {
+  flex-grow: 0;
 }
 
-.aspect_ratios label input {
-    margin-left: -5px !important;
+.gradio-container .aspect_ratios .ratio-heading {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--forward-text);
+}
+
+.ratio-heading::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--forward-line);
 }
 
 .lora_enable label {
@@ -322,9 +465,9 @@ div:has(> #positive_prompt) {
     position:absolute;
     display:block;
     padding:0px 0;
-    border:2px solid #a55000;
-    border-radius:8px;
-    box-shadow:1px 1px 2px #CE6400;
+    border: 1px solid var(--forward-field);
+    border-radius: 6px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 16%);
     width: 200px;
 }
 
@@ -341,7 +484,8 @@ div:has(> #positive_prompt) {
 }
 
 .context-menu-items a:hover{
-    background: #a55000;
+    background: var(--forward-tint);
+    color: var(--forward-text);
 }
 
 .canvas-tooltip-info {
@@ -603,7 +747,7 @@ div:has(> #positive_prompt) {
 .composition-editor button:disabled { opacity: .45; cursor: default; }
 .composition-editor button:focus-visible, .composition-editor input:focus-visible,
 .composition-editor select:focus-visible, .composition-editor textarea:focus-visible,
-.composition-box:focus-visible { outline: 2px solid #48a7e8; outline-offset: 2px; }
+.composition-box:focus-visible { outline: 2px solid var(--forward-accent); outline-offset: 2px; }
 .composition-toggle { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .composition-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
 #image_output_area { position: relative; isolation: isolate; }

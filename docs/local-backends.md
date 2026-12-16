@@ -1,4 +1,4 @@
-# Local SDXL, SD 1.5, FLUX.2 Klein 4B and Z-Image Turbo backends
+# Local SDXL, SD 1.5, FLUX Klein, Z-Image Turbo and Krea 2 Turbo backends
 
 `Start-CPP.bat` starts the Windows CUDA build. Select Fooocus for the embedded classic engine.
 Starting without `--sd-cpp`
@@ -7,78 +7,88 @@ installation and model folders. With `--sd-cpp`, Forward initializes the embedde
 pipeline and applies its sampler patches on the first **Fooocus** or **Compare SDXL** job.
 PyTorch is still required for GPU memory management and auxiliary operations.
 
-## FLUX.2 Klein 4B (CPP, experimental)
+## Select a Base Model
 
-Open **Start-CPP.bat → Advanced → Models → Generation backend → FLUX.2 Klein 4B (CPP)**.
-Use the distilled 4B model. Klein Base, the 9B variants and FLUX.2 Dev require other settings.
-This mode runs locally without API keys. Place these files under `Fooocus/models/` or your shared
-model root before launching. Preserve the filenames.
+Start with `Start-CPP.bat`. Open **Advanced > Models > Base Model** and select a
+checkpoint from its family section. Choosing FLUX, Z-Image or Krea selects
+the CPP engine automatically. The sampler, encoder and VAE are model-specific.
 
-| Folder | Suggested file for 8 GB VRAM | Download |
-| --- | --- | --- |
-| `diffusion_models/` | [flux-2-klein-4b-Q4_0.gguf](https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/blob/main/flux-2-klein-4b-Q4_0.gguf) | 2.46 GB |
-| `text_encoders/` | [Qwen3-4B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3-4B-GGUF/blob/main/Qwen3-4B-Q4_K_M.gguf) | 2.50 GB |
-| `vae/` | [flux2-vae.safetensors](https://huggingface.co/Comfy-Org/flux2-klein-4B/blob/main/split_files/vae/flux2-vae.safetensors) | 0.34 GB |
+Open **Settings > Sampling Steps** to set the number of steps for a local model.
+**Standard** uses its recipe or the current SD performance preset. Enter an
+integer from 1 to 200 or press **Maximum**. Distilled models are tuned for
+their standard recipe. The selected SD scheduler can impose a lower limit.
 
-Alternatively use [Comfy-Org split weights](https://huggingface.co/Comfy-Org/flux2-klein-4B/tree/main/split_files)
-with `flux-2-klein-4b.safetensors` and `qwen_3_4b.safetensors`. That full text encoder is identical
-to the one in Comfy-Org's Z-Image Turbo repository. For GGUF, use standard Qwen3 4B for Klein.
-The Instruct-2507 encoder recommended for Z-Image and the 16-channel FLUX.1 VAE are excluded.
-Klein requires the 32-channel FLUX.2 VAE. **Refresh All Files** rescans existing folders.
+Install the recommended files under **Advanced > Advanced > Model Downloads**.
+Each model lists its three required components, the destination of missing files,
+and direct links under its **i** button. Downloads start when you click
+**Download missing files**. Already installed compatible files are reused.
+A manually copied file appears after **Refresh All Files**. Configure a shared
+model root with `Modellordner.txt` next to the starter.
 
-Start with a positive prompt and one 1024 × 1024 image. The [CPP recipe](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/dgl-templates/flux2/flux2-klein-4b-txt2img.dgl)
-uses four Euler steps, the flux2 scheduler and CFG 1. Weights are staged from system RAM.
-Text jobs can reuse the runtime, and **CPP tiled VAE** can reduce peak decode memory.
-Keep dimensions divisible by 16. Turn off Enhance, boxes and online translation.
-Negative prompts, SD styles, expansion, LoRAs, refiners and SDXL speed options are inactive.
+| Model | Defaults | Text encoder | VAE | LoRA folder under `models/loras` |
+| --- | --- | --- | --- | --- |
+| FLUX.3 Image Klein | 16 steps, Euler, discrete, CFG 1 | Qwen3-VL 4B | FLUX.2 VAE | `FLUX.3` |
+| FLUX.2 Klein 4B | 4 steps, Euler, flux2, CFG 1 | Qwen3 4B | FLUX.2 VAE | `FLUX.2` |
+| Z-Image Turbo | 8 steps, Euler, discrete, CFG 1 | Qwen3 4B Instruct-2507 or compatible Qwen3 4B | FLUX VAE | `Z-Image` |
+| Krea 2 Turbo | 8 steps, Euler, discrete, CFG 1 | Qwen3-VL 4B | Wan 2.1 VAE | `Krea 2 Turbo` |
 
-For an edit, enable **Input Image → Image Prompt** and use one to four **ImagePrompt**
-references. Describe the change in the main prompt and select the output aspect ratio.
-The CLI receives temporary RGB copies resized to roughly one megapixel at most, with no SDXL
-IP-Adapter. Stop At and Weight do not apply. Reference edits reload weights for each image.
-Start with one reference on smaller GPUs. Masked editing and FaceSwap remain SD workflows.
+The download catalog uses quantized GGUF models and encoders. Klein here
+means the distilled version. For the official FLUX.3 `model.safetensors`,
+rename the file to `flux-3-image-klein.safetensors` in `models/diffusion_models`.
+Only use compatible adapters in each LoRA folder. Use the LoRA controls under
+the selected base model or an inline LoRA tag on the first prompt line.
+The SDXL and SD 1.5 LoRA controls have their own selections.
 
-## Z-Image Turbo (CPP, experimental)
+### Community Models and LoRAs
 
-Use the existing **Start-CPP.bat** and select **Advanced → Models → Generation backend →
-Z-Image Turbo (CPP)**. Forward uses local weights only. No extra Python environment or model
-download runs when you select this backend. The three files below are a suggested 4-bit setup
-for testing with 8 GB of VRAM. Keep their published names.
+**Advanced > Model Downloads > Community Models and LoRAs** contains six optional
+third-party downloads. Each card shows the model family, file size, local destination,
+direct download, and model card. The realism checkpoint appears under **Base Model**.
+The adapters appear in the LoRA controls for their model family.
 
-| Folder under `Fooocus/models/` | File | Size |
-| --- | --- | --- |
-| `diffusion_models/` | [z_image_turbo-Q4_K.gguf](https://huggingface.co/leejet/Z-Image-Turbo-GGUF/blob/main/z_image_turbo-Q4_K.gguf) | 3.86 GB |
-| `text_encoders/` | [Qwen3-4B-Instruct-2507-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/blob/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf) | 2.50 GB |
-| `vae/` | [ae.safetensors](https://huggingface.co/Comfy-Org/z_image_turbo/blob/main/split_files/vae/ae.safetensors) | 0.34 GB |
+Install Z-Image Turbo, the distilled FLUX Klein variants, or Krea 2 Turbo and their
+matching components from the main download section. Consult the card before using an
+adapter. The FLUX.2 Green Screen Outpainting LoRA takes its prepared canvas as an
+Image Prompt reference. The Krea 2 Turbo 4-step adapter was published with the
+simple scheduler. Forward currently uses the discrete scheduler for Krea.
 
-For a shared library, put its absolute models root in `Modellordner.txt` alongside the launcher.
-Create all three folders before starting. **Refresh All Files** rescans existing folders.
-You can also use the [Comfy-Org split weights](https://huggingface.co/Comfy-Org/z_image_turbo/tree/main/split_files)
-(`z_image_turbo_bf16.safetensors`, `qwen_3_4b.safetensors`, `ae.safetensors`).
-Use a single file per slot. GGUF checks cover the container header, with tensor compatibility
-checked by CPP. If there are no SD checkpoints, the portable launcher starts in Turbo mode
-when it finds a Turbo diffusion file.
+### Image editing
 
-Use a descriptive positive prompt. Start with one 1024 × 1024 image and a fixed seed.
-The [pinned Turbo recipe](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/dgl-templates/z_image/z-image-turbo-txt2img.dgl)
-uses eight steps, Euler, the discrete scheduler and CFG 1. Weights are staged from system RAM.
-Both dimensions must be multiples of 16. Try **CPP tiled VAE** if the last step runs low on memory.
-A second image with the same files can reuse the CPP context. The CLI fallback reloads the weights.
+Use **Input Image > Inpaint or Outpaint** for a mask or canvas extension.
+SDXL can use the optional Fooocus patch. SD 1.5, FLUX Klein, Z-Image and Krea use
+the CPP mask path with Fooocus blending around the edit. **Upscale or Variation**
+and **Enhance** use the selected base model for diffusion. The 1.5× and 2×
+options save at the requested scale even when diffusion uses a larger working
+canvas. Install the optional **Fooocus Upscaler** from **Advanced > Model Downloads**
+for Fast Upscale. Enhance uses the existing local SAM or SAM 3 setup for detection.
 
-This first version supports text to image with seeds, arrays, wildcards, previews and normal
-output saving. Turn off Input Image, Enhance, boxes and online translation. Negative prompts,
-SD styles, expansion, LoRAs, refiners, SD sampling overrides, UCache and Sage/Spectrum are inactive.
-Switch back to **stable-diffusion.cpp** for SDXL or SD 1.5. Importing metadata does not select
-the Turbo backend or its three files automatically.
+FLUX Klein also supports instruction-based editing with up to four references
+under **Input Image > Image Prompt**. Select **ImagePrompt** and describe the edit.
+FLUX uses its own reference conditioning. Stop At and Weight apply to SDXL.
+For image editing, CPP uses the base model and reports when it skips a selected refiner.
+CPP refiner combinations apply to text-to-image jobs. Compare requires SDXL.
+
+### Krea 2 Turbo references
+
+Basic generation can reuse the Qwen3-VL 4B encoder from FLUX.3 Image Klein.
+The Q4 diffusion weights and Wan 2.1 VAE add about 7.47 GB on disk.
+**Model Downloads** displays both files and saves them in the configured folders.
+
+For **Image Prompt**, select a compatible Krea Turbo editing LoRA and add your
+reference images. With the GGUF text encoder, install the optional vision
+projector from the Krea card (about 454 MB). A Safetensors encoder that bundles
+the vision model can supply the vision input directly.
+[CPP model guide](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/docs/models/krea2.md)
 
 ## Optional Fooocus Advanced 0.9.4 (experimental)
 
-Start Forward with `Start-CPP.bat`. Under **Generation backend**, choose **Fooocus Advanced 0.9.4**
-and generate a local SDXL or SD 1.5 image. The first job fetches the source archive (about 4.7 MB)
+Start Forward with `Start-CPP.bat`. Open **Advanced > Advanced > Fooocus Advanced Legacy**
+and choose **Install Legacy engine**. Forward fetches the source archive (about 4.7 MB)
 from [the pinned Advanced revision](https://github.com/micha42-dot/Fooocus_Advanced/tree/5ba643c835a4aa7ce8759c275081d812bfd47e6c).
-Forward verifies the combined SHA-256 of the required paths and contents before use.
+It verifies the combined SHA-256 of the required paths and contents before use.
+The verified engine then appears under **Generation backend**.
 The ZIP remains under `Fooocus/cache/classic/` for offline restarts. A corrupt cache or a
-different revision is rejected. To use a clean, matching local checkout instead, set
+different revision is rejected. For a clean, matching local checkout, set
 `FOOOCUS_CLASSIC_PATH` to its absolute folder containing `args_manager.py` before launch.
 A configured local source never falls back to a download.
 

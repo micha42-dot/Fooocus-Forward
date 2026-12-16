@@ -106,7 +106,7 @@ def process(job, operations, image, model_folder, run, show_mask, release, edit_
             job.warn(f'Enhance skipped an empty mask for "{stage.caption}".')
             continue
         if edit_config is None and stage.engine != 'None':
-            job.warn('sd-cli uses SDXL masked diffusion. The Fooocus inpaint head and patch are inactive.')
+            job.warn('sd-cli uses masked diffusion. The Fooocus inpaint head and patch are inactive.')
         if edit_config is None and stage.disable_initial:
             job.warn('sd-cli approximates Disable initial latent by clearing the masked pixels before encoding.')
         last = (stage.prompt or last[0], stage.negative or last[1])

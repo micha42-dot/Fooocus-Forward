@@ -1,6 +1,7 @@
 import os
 import pickle
 from functools import lru_cache
+from math import gcd
 
 
 FAMILY_SD1 = 'sd1'
@@ -42,16 +43,19 @@ def _is_unet_cross_attention_key(key):
 
 
 def _read_safetensors_context_dimensions(checkpoint_path):
-    from safetensors import safe_open
+    from safetensors import SafetensorError, safe_open
 
     dimensions = set()
-    with safe_open(checkpoint_path, framework='pt', device='cpu') as checkpoint:
-        for key in checkpoint.keys():
-            if not _is_unet_cross_attention_key(key):
-                continue
-            shape = checkpoint.get_slice(key).get_shape()
-            if len(shape) == 2:
-                dimensions.add(int(shape[1]))
+    try:
+        with safe_open(checkpoint_path, framework='pt', device='cpu') as checkpoint:
+            for key in checkpoint.keys():
+                if not _is_unet_cross_attention_key(key):
+                    continue
+                shape = checkpoint.get_slice(key).get_shape()
+                if len(shape) == 2:
+                    dimensions.add(int(shape[1]))
+    except SafetensorError:
+        return set()
     return dimensions
 
 
@@ -106,7 +110,10 @@ def detect_checkpoint_family(checkpoint_path):
     if not checkpoint_path or not os.path.isfile(checkpoint_path):
         return FAMILY_UNKNOWN
 
-    stat = os.stat(checkpoint_path)
+    try:
+        stat = os.stat(checkpoint_path)
+    except OSError:
+        return FAMILY_UNKNOWN
     return _detect_checkpoint_family_cached(
         os.path.abspath(checkpoint_path),
         stat.st_size,
@@ -122,6 +129,18 @@ def detect_model_family(model_name, checkpoint_paths):
 
     checkpoint_path = get_file_from_folder_list(model_name, checkpoint_paths)
     return detect_checkpoint_family(checkpoint_path)
+
+
+def resolution_choices(values):
+    """Keep the original API values and put the radios in keyboard navigation order."""
+    landscape, portrait, square = [], [], []
+    for value in values:
+        size = value.split()[0]
+        width, height = map(int, size.split('×'))
+        group = landscape if width > height else portrait if height > width else square
+        divisor = gcd(width, height)
+        group.append((f'{size} · {width // divisor}:{height // divisor}', value))
+    return landscape + portrait + square
 
 
 def choose_resolution(current_value, choices, preferred_value):

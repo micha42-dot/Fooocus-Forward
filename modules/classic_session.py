@@ -131,7 +131,7 @@ class Classic:
         self.release()
         self.directory = tempfile.TemporaryDirectory(prefix='forward-classic-')
         folder = Path(self.directory.name).resolve()
-        cache = Path('cache').resolve() / 'classic'
+        cache = classic_source.cache_dir()
         classic_source.install(folder, cache, os.getenv('FOOOCUS_CLASSIC_PATH'))
         cmd, env = setup(folder, config, args)
         env['FOOOCUS_CLASSIC_CACHE'] = str(cache)

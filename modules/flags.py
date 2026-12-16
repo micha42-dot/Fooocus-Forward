@@ -286,4 +286,5 @@ for name, value in Performance.list():
     restricted_text = ''
     if Performance.has_restricted_features(value):
         restricted_text = '*'
-    performance_selections.append((f'{value} <span style="color: grey;"> \U00002223  {Steps[name].value} steps {restricted_text}</span>', Performance[name].value))
+    label = 'Quality (AYS)' if value == Performance.QUALITY_10.value else value
+    performance_selections.append((f'{label} · {Steps[name].value} steps{restricted_text}', value))

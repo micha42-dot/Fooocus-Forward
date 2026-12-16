@@ -36,6 +36,17 @@ QWEN3_VL_4B = Download(
     'Qwen/Qwen3-VL-4B-Instruct-GGUF', '1cd86afb9a95c410a6038ab3b40d8b578c892266',
     'Qwen3VL-4B-Instruct-Q4_K_M.gguf', 2497281664, '66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a',
 )
+ATOMICCHAT_ENCODERS = {
+    variant: Download('AtomicChat/FLUX-3-Image-Klein-TE-Uncensored-GGUF',
+                      '84746e03e397cb042bd264c0cb9e40db9398c001',
+                      f'Qwen3-VL-4B-Instruct-Uncensored-{variant}.gguf', size, digest)
+    for variant, size, digest in (
+        ('AD-Q4_K', 2488824256, '6839783f1d21a9f45ec0aa652749185c082f0bf6ba6d00c230307fd9055cec68'),
+        ('AD-Q6_K', 3677270976, '5e2345e245407d574dc3358f1dd54345d3cab8077c11ecae06d511e53d847628'),
+        ('Q8_0', 4280406688, '6440e871673bb414c0e026c39147ca2f453d3a8a7492cf53230693b02ee7ad8e'),
+        ('BF16', 8051286688, 'aab54af86ba60d821b4f61a074544c3a4eee2523abcb04c105741efebe6995d1'),
+    )
+}
 FOOOCUS_UPSCALER = Download(
     'lllyasviel/misc', '71f7a66a7affe631c64af469fe647217d422cac0',
     'fooocus_upscaler_s409985e5.bin', 33636613, 'b2a66d21d2e44d2b59c53414419279763a423a61f05bc43d7c24e0489aeca5a3',
@@ -241,6 +252,8 @@ def compatible_assets(slot, backend):
     yield CATALOG[backend][slot]
     if backend == sd_cpp.Z_IMAGE and slot == 1:
         yield QWEN3_INSTRUCT
+    if slot == 1 and backend in (sd_cpp.FLUX3_KLEIN, sd_cpp.KREA_TURBO):
+        yield from ATOMICCHAT_ENCODERS.values()
 
 
 def catalog_match(path, slot, backend, signature=None):
@@ -263,6 +276,26 @@ def model_target(config, backend, slot):
     if slot == 0:
         relative = Path(sd_cpp_split.LORA_FOLDERS[backend]) / relative
     return _target(sd_cpp_split.model_folders(config)[slot][0], relative)
+
+
+def encoder_location(config, asset):
+    """Match this particular quantization, including renamed copies in shared libraries."""
+    target = _target(config.paths_text_encoders[0], asset.filename)
+    for folder in config.paths_text_encoders:
+        root = Path(folder).resolve()
+        for candidate in root.rglob('*'):
+            if candidate.suffix.lower() != '.gguf':
+                continue
+            try:
+                path = candidate.resolve()
+                if not path.is_relative_to(root) or path.suffix.lower() != '.gguf' or not path.is_file():
+                    continue
+                signature = file_signature(path)
+                if signature[0] == asset.size and _file_digest(path, signature) == asset.sha256:
+                    return target, path
+            except (OSError, RuntimeError):
+                continue
+    return target, None
 
 
 def checkpoint_location(config, family, asset):

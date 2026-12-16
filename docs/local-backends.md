@@ -100,6 +100,28 @@ projector from the Krea card (about 454 MB). A Safetensors encoder that bundles
 the vision model can supply the vision input directly.
 [CPP model guide](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/docs/models/krea2.md)
 
+**LoRA formats:** The engine reads Kohya-style Krea 2 LoRAs
+(`lora_unet_*` keys; the pinned build includes the text-fusion name fix from
+PR #2301) and native `diffusion_model.*` key names. LoRAs from the
+[fal.ai Krea 2 trainer](https://fal.ai/models/fal-ai/krea-2-trainer) use the
+fal-PEFT wrapper (`base_model.model.*` keys), which maps to zero tensors and
+fails with `LoRA has no diffusion or text-encoder targets`. In Fooocus open
+**Advanced → fal.ai LoRA Converter** (bottom of the Advanced tab), pick
+the file and convert — or run
+`python tools/convert_fal_lora.py "<lora>.safetensors"`. Both rewrite the
+prefix to the native names without touching tensor bytes and write a
+converted `(sd-cpp)` file; select it under Models.
+
+**Train against the exact local variant.** fal.ai also offers *Base*
+trainers (FLUX.2 Klein 9B Base, FLUX.3 Klein Base) that train the pretrained
+base checkpoints — not the aligned variants Forward ships (the file catalog
+excludes `base` weights on purpose). A LoRA from a different size fails to
+load even after conversion; a LoRA from the same-size Base line loads
+cleanly, but its subject transfers only weakly to the aligned model. Use
+the [FLUX.2 klein 4B trainer](https://fal.ai/models/fal-ai/flux-2/klein/4b/lora)
+for the local FLUX.2, the non-Base FLUX.3 Klein trainer for FLUX.3, and the
+Krea 2 trainer for Krea (it trains RAW and officially applies to Turbo).
+
 ## Optional Fooocus Advanced 0.9.4 (experimental)
 
 Start Forward with `Start-CPP.bat`. Open **Advanced > Advanced > Fooocus Advanced Legacy**

@@ -16,6 +16,7 @@ import modules.external_api as external_api
 import modules.gradio_hijack as grh
 import modules.model_families as model_families
 from modules import sd_cpp, sd_cpp_split
+import modules.sd_cpp_lora_convert as sd_cpp_lora_convert
 import modules.style_sorter as style_sorter
 import modules.meta_parser
 from modules.composition import EMPTY_COMPOSITION
@@ -1976,6 +1977,16 @@ with shared.gradio_root:
                                             queue=False, show_progress=False).then(
                             split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
 
+                        with gr.Accordion('FLUX.3 Image Klein · AtomicChat Text Encoders', open=False):
+                            gr.Markdown('Optional **Qwen3-VL 4B Instruct Uncensored** variants. Choose one '
+                                        'and select it under **Models → Model Settings → Qwen3-VL 4B**. '
+                                        'The original encoder stays available. These files contain no image model.')
+                            for variant, encoder in sd_cpp_downloads.ATOMICCHAT_ENCODERS.items():
+                                with gr.Group():
+                                    add_file_download(encoder, lambda asset=encoder:
+                                                      sd_cpp_downloads.encoder_location(modules.config, asset),
+                                                      variant)
+
                         with gr.Accordion('SDXL and SD 1.5 Checkpoints', open=True):
                             gr.Markdown('Each checkpoint includes its text encoder and VAE. '
                                         'Choose an installed checkpoint under **Base Model**.')
@@ -2042,6 +2053,48 @@ with shared.gradio_root:
 
                         legacy_button.click(install_legacy, outputs=[renderer, legacy_button, legacy_status],
                                             queue=True, show_progress=True)
+
+                    with gr.Accordion('fal.ai LoRA Converter', open=False):
+                        gr.Markdown('fal.ai trainer LoRAs (Krea 2, FLUX 2, ...) use `base_model.model.*` PEFT '
+                                    'keys the local engine cannot map (`LoRA has no diffusion or '
+                                    'text-encoder targets`). Convert writes a `(sd-cpp)` copy with native '
+                                    '`diffusion_model.*` names beside the original; tensor bytes stay untouched.')
+                        fal_convert_choice = gr.Dropdown(label='LoRA in models/loras (FLUX.2 / FLUX.3 / Z-Image / Krea 2 Turbo)',
+                                                         choices=sd_cpp_lora_convert.split_lora_files(modules.config))
+                        fal_convert_button = gr.Button('Nach sd.cpp konvertieren', size='sm')
+                        fal_convert_status = gr.Markdown('Wähle eine Datei und klicke auf Konvertieren.')
+
+                        def convert_fal_lora_clicked(name):
+                            if not name:
+                                return gr.update(), 'Wähle zuerst eine LoRA-Datei aus.'
+                            try:
+                                source = sd_cpp_lora_convert.resolve(modules.config, name)
+                                target = source.with_name(source.stem + sd_cpp_lora_convert.SDCPP_SUFFIX
+                                                          + source.suffix)
+                                report = sd_cpp_lora_convert.convert(source, target)
+                            except (OSError, ValueError) as error:
+                                return gr.update(), escape(f'Konvertierung fehlgeschlagen: {error}')
+                            status = (f'**{target.name}** geschrieben: {report["mapped"]} Schlüssel umbenannt '
+                                      f'(`base_model.model.` → `diffusion_model.`), '
+                                      f'davon {report["layerwise"]} Textfusions-Blöcke.')
+                            if report['unmapped']:
+                                preview = ', '.join(report['unmapped'][:3])
+                                status += (f' {len(report["unmapped"])} Schlüssel ohne fal-Präfix blieben '
+                                           f'unverändert ({preview}).')
+                            if not report['mapped']:
+                                status += ' Keine fal-PEFT-Schlüssel gefunden — die Datei nutzt vermutlich ' \
+                                          'ein anderes Format.'
+                            status += ' Wähle die `(sd-cpp)`-Datei unter Models → LoRAs im passenden Backend.'
+                            return gr.update(choices=sd_cpp_lora_convert.split_lora_files(modules.config)), status
+
+                        fal_convert_button.click(
+                            convert_fal_lora_clicked,
+                            [fal_convert_choice], [fal_convert_choice, fal_convert_status],
+                            queue=False, show_progress=True).then(
+                            refresh_files_clicked, refresh_inputs, refresh_outputs,
+                            queue=False, show_progress=False).then(
+                            split_lora_updates, adapter_fields, adapter_fields,
+                            queue=False, show_progress=False)
 
             with gr.Tab(label='Audio'):
                 play_notification = gr.Checkbox(label='Play notification after rendering', value=False)

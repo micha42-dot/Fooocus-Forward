@@ -35,6 +35,8 @@ def payload():
         files[f'Model Downloads/{folder}/{filename}.url'] = (
             f'[InternetShortcut]\r\nURL={asset.url}\r\n'.encode('utf-8'))
 
+    for asset in downloads.ATOMICCHAT_ENCODERS.values():
+        link('FLUX.3 Image Klein/AtomicChat', asset.filename, asset)
     for family, entries in downloads.CHECKPOINTS.items():
         for _, asset in entries:
             link(family, asset.filename, asset)

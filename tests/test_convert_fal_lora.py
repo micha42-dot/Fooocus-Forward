@@ -1,0 +1,97 @@
+"""The fal-PEFT key rewrite must stay byte-faithful and report what it mapped."""
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from safetensors.numpy import load_file, save_file
+
+import tools.convert_fal_lora as cli
+from modules.sd_cpp_lora_convert import convert, resolve, split_lora_files
+
+
+class ConvertFalLoraTest(unittest.TestCase):
+    def test_renames_fal_prefix_and_preserves_tensor_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source = folder / 'tiabe.safetensors'
+            save_file({
+                'base_model.model.blocks.0.attn.wq.lora_A.weight':
+                    np.arange(8, dtype=np.float32).reshape(2, 4),
+                'base_model.model.blocks.0.attn.wq.lora_B.weight': np.ones((2, 4), np.float32),
+                'base_model.model.txtfusion.layerwise_blocks.1.attn.wo.lora_A.weight':
+                    np.zeros((3, 2), np.float32),
+                'foreign.key': np.full((2,), 7., np.float32),
+            }, source, metadata={'format': 'pt'})
+            target = folder / 'out.safetensors'
+
+            report = convert(source, target)
+
+            self.assertEqual(report['mapped'], 3)
+            self.assertEqual(report['layerwise'], 1)
+            self.assertEqual(report['unmapped'], ['foreign.key'])
+            tensors = load_file(target)
+            self.assertEqual(set(tensors), {
+                'diffusion_model.blocks.0.attn.wq.lora_A.weight',
+                'diffusion_model.blocks.0.attn.wq.lora_B.weight',
+                'diffusion_model.txtfusion.layerwise_blocks.1.attn.wo.lora_A.weight',
+                'foreign.key'})
+            # The untouched tensor bytes survive the header rewrite.
+            self.assertEqual(tensors['foreign.key'].tolist(), [7., 7.])
+            self.assertEqual(tensors['diffusion_model.blocks.0.attn.wq.lora_A.weight'].ravel().tolist(),
+                             [0., 1., 2., 3., 4., 5., 6., 7.])
+
+    def test_rejects_colliding_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'both.safetensors'
+            save_file({
+                'base_model.model.blocks.0.attn.wq.lora_A.weight': np.zeros((1,), np.float32),
+                'diffusion_model.blocks.0.attn.wq.lora_A.weight': np.zeros((1,), np.float32),
+            }, source)
+            with self.assertRaises(ValueError):
+                convert(source, source.with_name('out.safetensors'))
+
+    def test_leaves_files_without_fal_keys_reported_as_unmapped(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'kohya.safetensors'
+            save_file({'lora_unet_blocks.0.attn.wq.lora_down.weight': np.zeros((1,), np.float32)},
+                      source)
+            target = source.with_name('out.safetensors')
+
+            report = convert(source, target)
+
+            self.assertEqual(report['mapped'], 0)
+            self.assertEqual(report['layerwise'], 0)
+            self.assertEqual(report['unmapped'], ['lora_unet_blocks.0.attn.wq.lora_down.weight'])
+            self.assertEqual(set(load_file(target)), {'lora_unet_blocks.0.attn.wq.lora_down.weight'})
+
+    def test_folder_listing_covers_every_split_family(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'loras'
+            krea = root / 'Krea 2 Turbo'
+            flux2 = root / 'FLUX.2'
+            krea.mkdir(parents=True)
+            flux2.mkdir()
+            save_file({'base_model.model.blocks.0.attn.wq.lora_A.weight': np.zeros((1,), np.float32)},
+                      krea / 'Tiabe.safetensors')
+            save_file({'base_model.model.blocks.0.attn.gate.lora_A.weight': np.zeros((1,), np.float32)},
+                      flux2 / 'Tiabe-FLUX2.safetensors')
+            (root / 'SDXL').mkdir()
+            save_file({'x': np.zeros((1,), np.float32)}, root / 'SDXL' / 'Other.safetensors')
+            config = SimpleNamespace(paths_loras=[str(root)])
+
+            names = split_lora_files(config)
+
+            self.assertEqual(names, ['FLUX.2/Tiabe-FLUX2.safetensors', 'Krea 2 Turbo/Tiabe.safetensors'])
+            self.assertEqual(resolve(config, names[1]), krea / 'Tiabe.safetensors')
+            with self.assertRaises(FileNotFoundError):
+                resolve(config, 'Krea 2 Turbo/fehlt.safetensors')
+
+    def test_cli_wrapper_shares_the_module_entry_points(self):
+        self.assertIs(cli.convert, convert)
+        self.assertTrue(callable(cli.main))
+
+
+if __name__ == '__main__':
+    unittest.main()

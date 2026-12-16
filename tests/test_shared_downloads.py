@@ -129,6 +129,38 @@ class SharedDownloads(unittest.TestCase):
             other.replace(path)
             self.assertNotEqual(downloads._file_digest(path, downloads.file_signature(path)), expected)
 
+    def test_atomicchat_optional_variants_and_shared_libraries(self):
+        family = sd_cpp.FLUX3_KLEIN
+        variants = downloads.ATOMICCHAT_ENCODERS
+        self.assertEqual(list(variants), ['AD-Q4_K', 'AD-Q6_K', 'Q8_0', 'BF16'])
+        self.assertEqual(downloads.CATALOG[family][1].filename, downloads.QWEN3_VL_4B.filename)
+        stock = downloads.CATALOG[family][1]
+        self.shared.mkdir()
+        (self.shared / stock.filename).write_bytes(self.content[stock.url])
+        assets = {}
+        for variant, asset in variants.items():
+            data = self.content[stock.url] + variant.encode()
+            self.content[asset.url] = data
+            assets[variant] = replace(asset, size=len(data), sha256=sha256(data).hexdigest())
+        with patch.object(downloads, 'ATOMICCHAT_ENCODERS', assets):
+            for variant, asset in assets.items():
+                target, existing = downloads.encoder_location(self.config, asset)
+                self.assertIsNone(existing)
+                self.assertEqual(target, self.config.paths_text_encoders[0] / asset.filename)
+                with patch.object(downloads, 'urlopen', return_value=BytesIO(self.content[asset.url])):
+                    downloads.download_one(asset, target, Mock())
+                self.assertEqual(downloads.encoder_location(self.config, asset), (target, target))
+                names = split.choices(self.config, family)[1]
+                self.assertEqual(names[0], stock.filename)
+                self.assertIn(asset.filename, names)
+                nested = self.shared / 'nested' / (variant + '.gguf')
+                nested.parent.mkdir(exist_ok=True)
+                target.replace(nested)
+                self.assertEqual(downloads.encoder_location(self.config, asset), (target, nested))
+                self.assertIn(str(nested.relative_to(self.shared)), split.choices(self.config, family)[1])
+            self.assertFalse(split.choices(self.config, sd_cpp.FLUX_KLEIN)[1])
+            self.assertFalse(split.choices(self.config, sd_cpp.Z_IMAGE)[1])
+
     def test_instruct_is_valid_for_z_image_only(self):
         asset = downloads.QWEN3_INSTRUCT
         self.shared.mkdir()

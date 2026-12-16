@@ -846,8 +846,10 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
     cli = executable(cli)
     command = [str(cli), *request.arguments()]
     if request.llm:
+        lora_names = ', '.join(path.name for path, _ in request.loras)
         print(f'[CPP files] model={request.checkpoint.name}, encoder={request.llm.name}, '
-              f'vae={request.vae.name}, size={request.width}x{request.height}, LoRAs={len(request.loras)}', flush=True)
+              f'vae={request.vae.name}, size={request.width}x{request.height}, '
+              f'LoRAs={len(request.loras)}' + (f' ({lora_names})' if lora_names else ''), flush=True)
         print(f'[CPP] {request.split_backend}, Euler/{request.cpp_scheduler}, {request.steps} steps, '
               f'CFG 1, CPU weight offload, {len(request.references)} reference(s).', flush=True)
     if request.cfg_cutoff:

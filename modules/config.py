@@ -98,6 +98,13 @@ def try_load_deprecated_user_path_config():
 
 try_load_deprecated_user_path_config()
 
+# Keep the bundled presets available for startup and --preset, but omit them from the UI.
+bundled_presets = {
+    'anime', 'default', 'hyper-sd', 'lcm', 'lightning', 'playground_v2.5',
+    'pony_v6', 'realistic', 'sai', 'turbo',
+}
+
+
 def get_presets():
     preset_folder = 'presets'
     presets = ['initial']
@@ -105,7 +112,9 @@ def get_presets():
         print('No presets found.')
         return presets
 
-    return presets + [f[:f.index(".json")] for f in os.listdir(preset_folder) if f.endswith('.json')]
+    names = (filename.removesuffix('.json') for filename in os.listdir(preset_folder)
+             if filename.endswith('.json'))
+    return presets + [name for name in names if name.casefold() not in bundled_presets]
 
 def update_presets():
     global available_presets
@@ -624,6 +633,9 @@ default_overwrite_switch = get_config_item_or_set_default(
     validator=lambda x: isinstance(x, int),
     expected_type=int
 )
+# Older installations allowed step overrides up to 200.
+default_overwrite_step = min(default_overwrite_step, modules.flags.MAX_SAMPLING_STEPS)
+default_overwrite_switch = min(default_overwrite_switch, modules.flags.MAX_SAMPLING_STEPS)
 default_overwrite_upscale = get_config_item_or_set_default(
     key='default_overwrite_upscale',
     default_value=-1,

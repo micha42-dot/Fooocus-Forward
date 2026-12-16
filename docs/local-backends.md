@@ -11,17 +11,25 @@ PyTorch is still required for GPU memory management and auxiliary operations.
 
 Start with `Start-CPP.bat`. Open **Advanced > Models > Base Model** and select a
 checkpoint from its family section. Choosing FLUX, Z-Image or Krea selects
-the CPP engine automatically. The sampler, encoder and VAE are model-specific.
+the CPP engine automatically. Open **Model Settings** below the base model
+to change the backend, text encoder, VAE or refiner where available. Collapsing
+the panel preserves your selections. LoRA controls remain outside the panel.
 
 Open **Settings > Sampling Steps** to set the number of steps for a local model.
 **Standard** uses its recipe or the current SD performance preset. Enter an
-integer from 1 to 200 or press **Maximum**. Distilled models are tuned for
+integer from 1 to 60 or press **Maximum**. Distilled models are tuned for
 their standard recipe. The selected SD scheduler can impose a lower limit.
 
 Install the recommended files under **Advanced > Advanced > Model Downloads**.
 Each model lists its three required components, the destination of missing files,
 and direct links under its **i** button. Downloads start when you click
-**Download missing files**. Already installed compatible files are reused.
+**Download missing files**. Use **Check installed model files** to refresh all base model cards without
+downloading. Forward checks the configured folders and their subfolders before
+each transfer. The Windows launcher also searches the local model folders and
+legacy `clip` folders for encoders. Renamed catalog files with the same extension
+can be identified by size and SHA-256. FLUX.2 and Z-Image now share the default
+Qwen3 4B download. An existing Instruct-2507 encoder works for Z-Image only.
+FLUX.3 and Krea require a separate Qwen3-VL 4B encoder.
 A manually copied file appears after **Refresh All Files**. Configure a shared
 model root with `Modellordner.txt` next to the starter.
 
@@ -177,7 +185,7 @@ resolved prompts with each checkpoint's own CLIP. Results can differ.
    python launch.py --disable-model-download --sd-cpp "C:\sd-cpp\sd-cli.exe" --performance-log compare.jsonl --performance-run-label sdxl
    ```
 
-3. Under **Models → Generation backend**, choose **Compare SDXL (one pair)**.
+3. Under **Models → Model Settings → Generation backend**, choose **Compare SDXL (one pair)**.
    Start with seed 42, 1024 × 1024, Speed, Euler, Karras, CFG 5, CLIP skip 2
    and Standard guidance. For a baseline, disable LoRAs. Disable the
    refiner, Input Image, Enhance, boxes, translation, FreeU, DeepCache and
@@ -755,7 +763,7 @@ The launcher writes its settings beside the BAT files and keeps
 sampler and scheduler choices saved with **Set as default**. Use **Reset to
 factory defaults** to restore `dpmpp_2m_sde_gpu` with Karras.
 
-Enable **Advanced → Models → Generation backend** to switch in one session.
+Enable **Advanced → Models → Model Settings → Generation backend** to switch in one session.
 The CPP default maps to `dpm++2m_sde_bt` with Brownian tree noise. The pinned
 build exposes 21 distinct sampling methods. The additional `ddim` entry follows
 Fooocus's Euler path for unmasked images only. Use native Fooocus for masked

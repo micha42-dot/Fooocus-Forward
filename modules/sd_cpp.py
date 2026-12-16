@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from PIL import Image
+from modules.flags import MAX_SAMPLING_STEPS
 from modules.sd_cpp_session import library_for, session
 
 
@@ -484,7 +485,7 @@ class RenderRequest:
             raise BackendError('For masked DDIM use Fooocus, or choose the separate CPP sampler ddim_trailing.')
         if not all(64 <= n <= 4096 and n % 8 == 0 for n in (self.width, self.height)):
             raise BackendError('Use dimensions from 64 to 4096, divisible by 8.')
-        if not (1 <= self.steps <= 200 and 0 <= self.seed < 2**63 and math.isfinite(self.cfg)
+        if not (1 <= self.steps <= MAX_SAMPLING_STEPS and 0 <= self.seed < 2**63 and math.isfinite(self.cfg)
                 and 1 <= self.clip_skip <= 12):
             raise BackendError('Invalid steps, seed, guidance scale or CLIP skip.')
         if self.init_image is None and not self.image_prompts and not self.prompt.strip():
@@ -809,8 +810,16 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                    'Restart with Start-CPP.bat to use the standard CUDA path.')
         if process.returncode:
             if '--diffusion-model' in command:
-                raise BackendError(f'CPP failed (exit {process.returncode}). Check the diffusion model, '
-                                   'the text encoder and matching VAE files. Try 1024 x 1024 and CPP tiled VAE.')
+                reader.seek(max(0, reader.tell() - 16_384))
+                diagnostics = [
+                    line.strip() for line in reader.read().decode('utf-8', 'replace').splitlines()
+                    if re.search(r'\[(?:E|W|ERROR|WARN(?:ING)?)\]|^\s*(?:error|fatal):', line, re.I)
+                ]
+                for line in diagnostics[-5:]:
+                    print(f'[sd-cli] {line[:1000]}', flush=True)
+                detail = ('See the sd-cli messages in the launcher console.' if diagnostics
+                          else 'sd-cli returned no error details. Check the model, text encoder, VAE and runtime.')
+                raise BackendError(f'CPP failed (exit {process.returncode}). {detail}')
             if 'refiner.dgl' in command:
                 raise BackendError(f'CPP SDXL refiner failed (exit {process.returncode}). '
                                    'Check that both checkpoints are full SDXL models and the LoRAs match.')

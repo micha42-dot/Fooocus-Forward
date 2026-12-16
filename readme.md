@@ -25,7 +25,7 @@ Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.
 **The Windows package requires a compatible Python environment, even when using stable-diffusion.cpp.**
 The Forward ZIP does not include Python. The interface runs on Python and the CUDA launcher reuses the CUDA libraries bundled with PyTorch.
 
-1. Extract the Fooocus Forward Windows CUDA 12 ZIP into a new folder.
+1. [Download the Windows CUDA 12 ZIP](https://github.com/micha42-dot/Fooocus-Forward/releases/latest) and extract it into a new folder.
 2. Choose one of the following options.
    - **Already using Fooocus Advanced?** Reuse your existing `python_embeded` folder. If you extract Forward into a new subfolder next to `python_embeded`, the launcher finds it one level up. No second download or copy is needed.
    - **New installation?** [Download python_embeded.7z from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) (1.57 GB). Extract the archive into the folder containing `Start-CPP.bat`. You only need the Python archive from Advanced.
@@ -48,23 +48,48 @@ Fooocus Forward/
 
 Put the absolute path to your existing models directory in `Modellordner.txt` next to
 `Start-CPP.bat`, or supply `Fooocus/models`. Run `Start-CPP.bat --check` to check CUDA.
-Open `Start-CPP.bat` and choose **Advanced → Models → Generation backend**.
+Open `Start-CPP.bat` and choose **Advanced → Models → Model Settings → Generation backend**.
 `Start-CPP-Legacy.bat` disables the experimental SDXL speed options. The portable launcher
 uses the existing Python installation and disables automatic model downloads.
 
 See [local backends](docs/local-backends.md) for model downloads, supported LoRAs and image editing. To run a source checkout with installed dependencies and a local SD checkpoint,
 use `python launch.py --disable-model-download`.
 
+### Local model and LoRA folders
+
+The CPP backend creates these family folders when Fooocus starts. By default the
+model root is `Fooocus/models`. To use your existing model library, put its
+absolute path in `Modellordner.txt` next to the Windows launcher.
+
+| Model family | Base model or refiner | LoRA files |
+| --- | --- | --- |
+| SDXL | `checkpoints/SDXL/` | `loras/SDXL/` |
+| Stable Diffusion 1.5 | `checkpoints/SD15/` | `loras/SD15/` |
+| FLUX.2 Klein 4B | `diffusion_models/FLUX.2/` | `loras/FLUX.2/` |
+| FLUX.3 Image Klein | `diffusion_models/FLUX.3/` | `loras/FLUX.3/` |
+| Z-Image Turbo | `diffusion_models/Z-Image/` | `loras/Z-Image/` |
+| Krea 2 Turbo | `diffusion_models/Krea 2 Turbo/` | `loras/Krea 2 Turbo/` |
+
+The paths in the table are relative to your model root. Put text encoder files in
+`text_encoders/` and VAE files in `vae/`. These folders are shared by all families.
+Keep LoRAs in the folder for their matching model family. Existing models in the
+top-level `checkpoints/` or `diffusion_models/` folder are still detected, as are
+existing SDXL and SD 1.5 LoRAs in `loras/`.
+
+Use **Model Downloads** in the **Advanced** tab to download supported weights
+into the configured folders. After copying files manually while Fooocus is
+running, click **Refresh All Files** and select the checkpoint under **Base Model**.
+
 ### Optional Vulkan backend on Windows
 
 Use this add-on with the main Windows x64 package from the **same release**.
 You need a Vulkan-capable GPU and an up-to-date driver from AMD, Intel, or NVIDIA.
 The add-on reuses the Python environment and model folders set up above.
-[Download the Windows packages for 0.9.6 Experimental](https://github.com/micha42-dot/Fooocus-Forward/releases/tag/v0.9.6-experimental)
+[Download the latest Windows packages](https://github.com/micha42-dot/Fooocus-Forward/releases/latest)
 
 1. Close Fooocus. Extract the main **Windows-CUDA12-x64.zip** first. Then extract
    **Windows-Vulkan-Optional-x64.zip** and merge the two top-level
-   `Fooocus Forward 0.9.6 Experimental` folders.
+   `Fooocus Forward 0.9.7 Experimental` folders.
 2. Check that `Start-Vulkan.bat`, `test_vulkan.py`, and the `vulkan` folder sit
    beside the existing `Fooocus` folder and `Start-CPP.bat`. Keep the `cuda` and
    `vulkan` runtime folders separate.

@@ -1,0 +1,106 @@
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from struct import pack
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+from safetensors.numpy import save
+
+from modules import sd_cpp, sd_cpp_downloads as downloads, sd_cpp_split as split
+
+
+class SharedDownloads(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.shared = root / 'shared'
+        self.config = SimpleNamespace(paths_diffusion_models=[root / 'models'],
+                                      paths_text_encoders=[root / 'encoders', self.shared],
+                                      path_vae=root / 'vae')
+        self.content = {}
+
+        def fixture(asset):
+            if asset.filename.endswith('.gguf'):
+                data = pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(32) + asset.filename.encode()
+            elif 'wan' in asset.filename:
+                data = save({'decoder.conv1.weight': np.zeros((1, 16, 1, 1, 1), np.float32)})
+            else:
+                channels = 32 if 'flux2' in asset.filename else 16
+                data = save({'decoder.conv_in.weight': np.zeros((1, channels, 1, 1), np.float32)})
+            self.content[asset.url] = data
+            return replace(asset, size=len(data), sha256=sha256(data).hexdigest())
+
+        catalog = {key: tuple(map(fixture, assets)) for key, assets in downloads.CATALOG.items()}
+        for context in (patch.dict(downloads.CATALOG, catalog),
+                        patch.object(downloads, 'QWEN3_INSTRUCT', fixture(downloads.QWEN3_INSTRUCT))):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_each_shared_asset_transfers_only_once(self):
+        with patch.object(downloads, 'urlopen', side_effect=lambda url, timeout: BytesIO(self.content[url])) as fetch:
+            for family in (sd_cpp.Z_IMAGE, sd_cpp.FLUX_KLEIN, sd_cpp.KREA_TURBO, sd_cpp.FLUX3_KLEIN):
+                downloads.download_model(self.config, family, Mock())
+                names = [name for _, name, _ in downloads.model_files(self.config, family)]
+                self.assertTrue(all(path.is_file() for path in split.resolve(self.config, names, family)))
+                self.assertEqual(downloads.download_model(self.config, family, Mock()), 0)
+            urls = [call.args[0] for call in fetch.call_args_list]
+            self.assertEqual(len(urls), 9)  # Four checkpoints, two encoders, three VAEs.
+            self.assertEqual(len(set(urls)), len(urls))
+
+    def test_renamed_nested_encoder_is_verified_and_usable(self):
+        asset = downloads.CATALOG[sd_cpp.FLUX_KLEIN][1]
+        name = Path('nested') / 'my encoder.gguf'
+        path = self.shared / name
+        path.parent.mkdir(parents=True)
+        data = self.content[asset.url]
+        path.write_bytes(data)
+        for family in (sd_cpp.FLUX_KLEIN, sd_cpp.Z_IMAGE):
+            installed = list(downloads.model_files(self.config, family))[1][1]
+            self.assertEqual(installed, str(name))
+            self.assertEqual(split.resolve_file(self.config.paths_text_encoders, installed, 1, family), path)
+        self.assertFalse(split.choices(self.config, sd_cpp.FLUX3_KLEIN)[1])
+        path.unlink()
+        path.write_bytes(data[:-1] + b'?')
+        downloads._file_digest.cache_clear()
+        self.assertFalse(split.choices(self.config, sd_cpp.FLUX_KLEIN)[1])
+
+    def test_incomplete_copy_does_not_hide_a_complete_shared_encoder(self):
+        family = sd_cpp.FLUX_KLEIN
+        asset = downloads.CATALOG[family][1]
+        local, shared = self.config.paths_text_encoders
+        local.mkdir()
+        shared.mkdir()
+        (local / asset.filename).write_bytes(self.content[asset.url][:-1])
+        (shared / asset.filename).write_bytes(self.content[asset.url])
+        _, installed, path = list(downloads.model_files(self.config, family))[1]
+        self.assertEqual(installed, asset.filename)
+        self.assertEqual(path, shared / asset.filename)
+        self.assertEqual(split.resolve_file([local, shared], installed, 1, family), path)
+
+    def test_instruct_is_valid_for_z_image_only(self):
+        asset = downloads.QWEN3_INSTRUCT
+        self.shared.mkdir()
+        (self.shared / asset.filename).write_bytes(self.content[asset.url])
+        for family in downloads.CATALOG:
+            installed = list(downloads.model_files(self.config, family))[1][1]
+            self.assertEqual(installed, asset.filename if family == sd_cpp.Z_IMAGE else None)
+
+    def test_copy_during_checkpoint_transfer_skips_encoder(self):
+        family = sd_cpp.FLUX_KLEIN
+        model, encoder, vae = downloads.CATALOG[family]
+
+        def fetch(url, timeout):
+            if url == model.url:
+                self.shared.mkdir()
+                (self.shared / encoder.filename).write_bytes(self.content[encoder.url])
+            return BytesIO(self.content[url])
+
+        with patch.object(downloads, 'urlopen', side_effect=fetch) as remote:
+            self.assertEqual(downloads.download_model(self.config, family, Mock()), model.size + vae.size)
+            self.assertEqual([call.args[0] for call in remote.call_args_list], [model.url, vae.url])

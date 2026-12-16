@@ -824,9 +824,9 @@ with shared.gradio_root:
                     return f'Standard ({count})' if count else 'Standard'
 
                 with gr.Accordion('Sampling Steps', open=False):
-                    overwrite_step = gr.Number(label='Steps', minimum=-1, maximum=200, precision=0,
+                    overwrite_step = gr.Number(label='Steps', minimum=-1, maximum=flags.MAX_SAMPLING_STEPS, precision=0,
                                                value=modules.config.default_overwrite_step,
-                                               info='Enter 1 to 200 steps, or choose Standard to use the model or performance preset.')
+                                               info=f'Enter 1 to {flags.MAX_SAMPLING_STEPS} steps, or choose Standard to use the model or performance preset.')
                     with gr.Row():
                         standard_steps_button = gr.Button(value=standard_step_label(initial_base_choice, initial_performance_value),
                                                           size='sm')
@@ -955,6 +955,7 @@ with shared.gradio_root:
                     native_defaults = (modules.config.default_sampler, modules.config.default_scheduler)
                     initial_samplers, initial_schedulers, initial_sampler, initial_scheduler = backend_sampling(
                         initial_renderer, *native_defaults)
+                with gr.Accordion('Model Settings', open=False):
                     if args_manager.args.sd_cpp:
                         from modules import classic_source
 
@@ -996,68 +997,58 @@ with shared.gradio_root:
                                                       value=next(iter(row), None))
                                           for label, row in zip(['Qwen3-VL 4B' if backend in (sd_cpp.FLUX3_KLEIN, sd_cpp.KREA_TURBO) else 'Qwen3 4B',
                                                                 vae_label], names[1:])]
-                                lora_fields = []
-                                with gr.Accordion('LoRAs', open=False):
-                                    folder = sd_cpp_split.LORA_FOLDERS[backend]
-                                    gr.Markdown(f'Place compatible adapters in models/loras/{folder}/.')
-                                    choices = sd_cpp_split.lora_choices(modules.config.lora_filenames, backend)
-                                    for i in range(modules.config.default_max_lora_number):
-                                        with gr.Row():
-                                            enabled = gr.Checkbox(label='Enable', value=True, scale=1)
-                                            model = gr.Dropdown(label=f'LoRA {i + 1}', choices=['None', *choices],
-                                                                value='None', scale=5)
-                                            weight = gr.Slider(label='Weight', minimum=-2, maximum=2, step=.01,
-                                                               value=1., scale=4)
-                                        lora_fields.extend([enabled, model, weight])
-                            return group, *fields, lora_fields
+                            return group, *fields
 
-                        z_models, z_encoder, z_vae, z_loras = split_controls(
+                        z_models, z_encoder, z_vae = split_controls(
                             sd_cpp.Z_IMAGE, '**Z-Image Turbo** · 8 steps · Euler / discrete · CFG 1  \n'
                             'Use Inpaint or Outpaint for masked editing.', 'FLUX VAE')
-                        flux_models, flux_encoder, flux_vae, flux_loras = split_controls(
+                        flux_models, flux_encoder, flux_vae = split_controls(
                             sd_cpp.FLUX_KLEIN, '**FLUX.2 Klein 4B** · 4 steps · Euler / flux2 · CFG 1  \n'
                             'For edits, add 1–4 references under Input Image → Image Prompt. '
                             'Use ImagePrompt. Stop At and Weight are inactive.', 'FLUX.2 VAE')
 
-                        flux3_models, flux3_encoder, flux3_vae, flux3_loras = split_controls(
+                        flux3_models, flux3_encoder, flux3_vae = split_controls(
                             sd_cpp.FLUX3_KLEIN, '**FLUX.3 Image Klein** / 16 steps / Euler / discrete / CFG 1. '
                             'Use Input Image > Image Prompt to edit with references.', 'FLUX.2 VAE')
 
-                        krea_models, krea_encoder, krea_vae, krea_loras = split_controls(
+                        krea_models, krea_encoder, krea_vae = split_controls(
                             sd_cpp.KREA_TURBO, '**Krea 2 Turbo** / 8 steps by default / Euler / discrete / CFG 1. '
                             'Image Prompt requires a Krea Turbo editing LoRA and a Qwen3-VL vision projector '
                             'when using a separate GGUF encoder.', 'Wan 2.1 VAE')
 
-                with gr.Group(visible=not start_split) as sd_models:
-                    with gr.Row():
-                        refiner_model = gr.Dropdown(
-                            label='Refiner (Optional, SDXL or SD 1.5)',
-                            choices=['None'] + modules.config.model_filenames,
-                            value=initial_refiner_model,
-                            interactive=not initial_sd1_mode,
-                            show_label=True)
+                    with gr.Group(visible=not start_split) as sd_models:
+                        with gr.Row():
+                            refiner_model = gr.Dropdown(
+                                label='Refiner (Optional, SDXL or SD 1.5)',
+                                choices=['None'] + modules.config.model_filenames,
+                                value=initial_refiner_model,
+                                interactive=not initial_sd1_mode,
+                                show_label=True)
 
-                    refiner_switch = gr.Slider(label='Refiner Switch At', minimum=0.1, maximum=1.0, step=0.0001,
-                                               info='Use 0.4 for SD1.5 realistic models; '
-                                                    'or 0.667 for SD1.5 anime models; '
-                                                    'or 0.8 for XL-refiners; '
-                                                    'or any value for switching two SDXL models.',
-                                               value=modules.config.default_refiner_switch,
-                                               visible=initial_refiner_model != 'None' and not initial_api_mode)
+                        refiner_switch = gr.Slider(label='Refiner Switch At', minimum=0.1, maximum=1.0, step=0.0001,
+                                                   info='Use 0.4 for SD1.5 realistic models; '
+                                                        'or 0.667 for SD1.5 anime models; '
+                                                        'or 0.8 for XL-refiners; '
+                                                        'or any value for switching two SDXL models.',
+                                                   value=modules.config.default_refiner_switch,
+                                                   visible=initial_refiner_model != 'None' and not initial_api_mode)
 
-                    with gr.Column(visible=initial_api_mode) as api_model_group:
-                        api_model = gr.Dropdown(
-                            label='External API Model',
-                            choices=external_api.get_model_choices(external_api.PROVIDER_FAL),
-                            value=external_api.get_default_model_label(external_api.PROVIDER_FAL))
-                        api_refine_strength = gr.Slider(
-                            label='Local SDXL Refine Strength',
-                            minimum=0.05,
-                            maximum=0.6,
-                            step=0.01,
-                            value=0.25,
-                            visible=initial_api_mode and initial_refiner_model != 'None',
-                            info='Uses the selected full SDXL checkpoint as a local low-denoise image pass.')
+                        with gr.Column(visible=initial_api_mode) as api_model_group:
+                            api_model = gr.Dropdown(
+                                label='External API Model',
+                                choices=external_api.get_model_choices(external_api.PROVIDER_FAL),
+                                value=external_api.get_default_model_label(external_api.PROVIDER_FAL))
+                            api_refine_strength = gr.Slider(
+                                label='Local SDXL Refine Strength',
+                                minimum=0.05,
+                                maximum=0.6,
+                                step=0.01,
+                                value=0.25,
+                                visible=initial_api_mode and initial_refiner_model != 'None',
+                                info='Uses the selected full SDXL checkpoint as a local low-denoise image pass.')
+
+                        vae_name = gr.Dropdown(label='VAE', choices=[flags.default_vae] + modules.config.vae_filenames,
+                                               value=modules.config.default_vae, show_label=True)
 
                     def update_model_controls(base_name, refiner_name):
                         is_api = base_name == external_api.API_BASE_MODEL
@@ -1124,6 +1115,33 @@ with shared.gradio_root:
                         refiner_switch, api_refine_strength,
                         aspect_ratios_selection, performance_selection,
                     ]
+
+                if args_manager.args.sd_cpp:
+                    # LoRAs stay accessible while the model settings are collapsed.
+                    split_lora_groups = {}
+
+                    def split_lora_controls(backend):
+                        with gr.Group(visible=initial_split == backend) as panel:
+                            split_lora_groups[backend] = panel
+                            lora_fields = []
+                            with gr.Accordion('LoRAs', open=False):
+                                folder = sd_cpp_split.LORA_FOLDERS[backend]
+                                gr.Markdown(f'Place compatible adapters in models/loras/{folder}/.')
+                                choices = sd_cpp_split.lora_choices(modules.config.lora_filenames, backend)
+                                for i in range(modules.config.default_max_lora_number):
+                                    with gr.Row():
+                                        enabled = gr.Checkbox(label='Enable', value=True, scale=1)
+                                        model = gr.Dropdown(label=f'LoRA {i + 1}', choices=['None', *choices],
+                                                            value='None', scale=5)
+                                        weight = gr.Slider(label='Weight', minimum=-2, maximum=2, step=.01,
+                                                           value=1., scale=4)
+                                    lora_fields.extend([enabled, model, weight])
+                        return lora_fields
+
+                    z_loras = split_lora_controls(sd_cpp.Z_IMAGE)
+                    flux_loras = split_lora_controls(sd_cpp.FLUX_KLEIN)
+                    flux3_loras = split_lora_controls(sd_cpp.FLUX3_KLEIN)
+                    krea_loras = split_lora_controls(sd_cpp.KREA_TURBO)
 
                 with gr.Group(visible=not start_split) as sd_loras:
                     lora_ctrls = []
@@ -1470,9 +1488,13 @@ with shared.gradio_root:
                                             outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
                                             queue=False, show_progress=False)
 
+                            model_outputs = [z_models, flux_models, flux3_models, krea_models, sd_models, sd_loras,
+                                             renderer, cpp_ucache, cpp_tiled_vae, performance_selection, negative_prompt,
+                                             *split_lora_groups.values()]
+
                             def show_model_controls(base, backend, performance):
                                 if isinstance(base, str) and base.startswith(sd_cpp_split.HEADING):
-                                    return tuple(gr.update() for _ in range(11))
+                                    return tuple(gr.update() for _ in model_outputs)
                                 family, _ = sd_cpp_split.base_selection(base)
                                 sd = family is None
                                 cpp = backend in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
@@ -1483,11 +1505,11 @@ with shared.gradio_root:
                                         gr.update(visible=sd), gr.update(visible=sd),
                                         gr.update(visible=sd), gr.update(visible=cpp and sd),
                                         gr.update(visible=cpp or not sd), gr.update(visible=sd),
-                                        gr.update(visible=sd and not flags.Performance.has_restricted_features(performance)))
+                                        gr.update(visible=sd and not flags.Performance.has_restricted_features(performance)),
+                                        *(gr.update(visible=family == key) for key in split_lora_groups))
 
                             base_model.change(show_model_controls, inputs=[base_model, renderer, performance_selection],
-                                              outputs=[z_models, flux_models, flux3_models, krea_models, sd_models, sd_loras, renderer,
-                                                       cpp_ucache, cpp_tiled_vae, performance_selection, negative_prompt],
+                                              outputs=model_outputs,
                                               queue=False, show_progress=False)
 
                         def sampling_defaults_status(message, sampler, scheduler):
@@ -1587,15 +1609,12 @@ with shared.gradio_root:
                             queue=False,
                             show_progress=False)
 
-                        vae_name = gr.Dropdown(label='VAE', choices=[modules.flags.default_vae] + modules.config.vae_filenames,
-                                                     value=modules.config.default_vae, show_label=True)
-
                         generate_image_grid = gr.Checkbox(label='Generate Image Grid for Each Batch',
                                                           info='(Experimental) This may cause performance problems on some computers and certain internet conditions.',
                                                           value=False)
 
                         overwrite_switch = gr.Slider(label='Forced Overwrite of Refiner Switch Step',
-                                                     minimum=-1, maximum=200, step=1,
+                                                     minimum=-1, maximum=flags.MAX_SAMPLING_STEPS, step=1,
                                                      value=modules.config.default_overwrite_switch,
                                                      info='Set as -1 to disable. For developer debugging.')
                         overwrite_width = gr.Slider(label='Forced Overwrite of Generating Width',
@@ -1779,15 +1798,29 @@ with shared.gradio_root:
 
                     def model_file_status(backend):
                         rows = []
+                        missing_bytes = 0
                         for folder, (asset, installed, target) in zip(
                                 sd_cpp_downloads.FOLDERS, sd_cpp_downloads.model_files(modules.config, backend)):
                             if installed:
-                                rows.append(f'- Installed: **{escape(installed)}** ({folder})')
+                                rows.append(f'- Reuse · {folder} · <code>{escape(str(target))}</code>')
                             else:
+                                missing_bytes += asset.size
                                 size = f'{asset.size / 10**9:.2f} GB'
                                 rows.append(f'- Missing: **{asset.filename}** ({size})  ' + chr(10)
                                              + f'  Save to: <code>{escape(str(target))}</code>')
-                        return chr(10).join(rows)
+                        summary = (f'{missing_bytes / 10**9:.2f} GB to download' if missing_bytes
+                                   else 'All required files found locally')
+                        return '**' + summary + '**\n\n' + chr(10).join(rows)
+
+                    def all_model_statuses():
+                        return [model_file_status(key) for key in sd_cpp_downloads.CATALOG]
+
+                    def rescan_models(*current):
+                        return [gr.update(choices=base_model_choices()), *refresh_split_models(*current),
+                                *all_model_statuses()]
+
+                    model_cards = []
+                    model_buttons = []
 
                     def add_model_download(backend):
                         with gr.Row():
@@ -1802,18 +1835,18 @@ with shared.gradio_root:
                             vision_asset = sd_cpp_downloads.KREA_VISION
                             direct_links += f'\n- [{vision_asset.filename}]({vision_asset.url}) (optional for Image Prompt)'
                         attach_model_info(info, direct_links)
-                        refresh_files.click(lambda: model_file_status(backend), outputs=file_status,
-                                            queue=False, show_progress=False)
+                        model_cards.append(file_status)
 
                         def download(current_base, z_text, z_decoder, flux_text, flux_decoder,
                                      flux3_text, flux3_decoder, krea_text, krea_decoder, progress=gr.Progress()):
                             current = (z_text, z_decoder, flux_text, flux_decoder, flux3_text, flux3_decoder,
                                        krea_text, krea_decoder)
                             try:
-                                sd_cpp_downloads.download_model(
+                                transferred = sd_cpp_downloads.download_model(
                                     modules.config, backend,
                                     lambda fraction, name: progress(fraction, desc=name))
-                                status = 'Model files are ready.'
+                                status = ('Model files are ready.' if transferred
+                                          else 'Already installed. No files downloaded.')
                             except sd_cpp.BackendError as error:
                                 status = escape(str(error))
                             except (OSError, ValueError, HTTPException) as error:
@@ -1823,12 +1856,10 @@ with shared.gradio_root:
                             if current_base not in valid:
                                 names = sd_cpp_split.choices(modules.config, backend)[0]
                                 current_base = sd_cpp_split.BASE_PREFIX[backend] + names[0] if names else None
-                            return [gr.update(choices=choices, value=current_base), model_file_status(backend),
-                                    status, *refresh_split_models(*current)]
+                            return [gr.update(choices=choices, value=current_base), status,
+                                    *refresh_split_models(*current), *all_model_statuses()]
 
-                        button.click(download, inputs=[base_model, *split_fields],
-                                     outputs=[base_model, file_status, message, *split_fields],
-                                     queue=True, show_progress=True)
+                        model_buttons.append((button, download, message))
 
                         if backend == sd_cpp.KREA_TURBO:
                             vision_button = gr.Button('Download vision projector', size='sm')
@@ -1849,10 +1880,21 @@ with shared.gradio_root:
                             vision_button.click(install_vision, outputs=message, queue=True, show_progress=True)
 
                     with gr.Accordion('Model Downloads', open=False):
+                        gr.Markdown('FLUX.2 and Z-Image can share Qwen3 4B. FLUX.3 and Krea share Qwen3-VL 4B. '
+                                    'The two encoders are different files of almost the same size.')
+                        check_models = gr.Button('Check installed model files', size='sm')
                         for backend in sd_cpp_downloads.CATALOG:
                             with gr.Group():
                                 gr.Markdown('**' + backend.removesuffix(' (CPP)') + '**')
                                 add_model_download(backend)
+
+                        for model_button, handler, model_message in model_buttons:
+                            model_button.click(handler, inputs=[base_model, *split_fields],
+                                               outputs=[base_model, model_message, *split_fields, *model_cards],
+                                               queue=True, show_progress=True)
+                        check_models.click(rescan_models, inputs=split_fields,
+                                           outputs=[base_model, *split_fields, *model_cards], queue=False)
+                        refresh_files.click(all_model_statuses, outputs=model_cards, queue=False, show_progress=False)
 
                         with gr.Group():
                             gr.Markdown('**Fooocus Upscaler** · Fast Upscale for all local models')
@@ -1927,6 +1969,8 @@ with shared.gradio_root:
                                     return file_status()
 
                                 download_event = button.click(install, outputs=status, queue=True, show_progress=True)
+                                download_event.then(all_model_statuses, outputs=model_cards,
+                                                    queue=False, show_progress=False)
                                 download_event.then(refresh_files_clicked, [], refresh_files_output + lora_ctrls,
                                                     queue=False, show_progress=False).then(
                                     split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
@@ -2100,7 +2144,7 @@ with shared.gradio_root:
             family, _ = sd_cpp_split.base_selection(base)
             if not family and scheduler == 'turbo':
                 return 10 - int(sampler == 'dpm_2')
-            return 200
+            return flags.MAX_SAMPLING_STEPS
 
         step_limit_inputs = [base_model, sampler_name, scheduler_name]
         maximum_steps_button.click(maximum_sampling_steps, inputs=step_limit_inputs, outputs=overwrite_step,
@@ -2109,6 +2153,8 @@ with shared.gradio_root:
         def step_limit_label(base, sampler, scheduler):
             return f'Maximum ({maximum_sampling_steps(base, sampler, scheduler)})'
 
+        shared.gradio_root.load(step_limit_label, inputs=step_limit_inputs, outputs=maximum_steps_button,
+                                queue=False, show_progress=False)
         for control in step_limit_inputs:
             control.change(step_limit_label, inputs=step_limit_inputs, outputs=maximum_steps_button,
                            queue=False, show_progress=False)

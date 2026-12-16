@@ -79,6 +79,19 @@ assert label == 'cuda-mmap-cuda-1247', label
         self.assertEqual(data['path_vae'], str(root / 'vae'))
         self.assertNotIn(str(root), data['path_checkpoints'])
 
+    def test_shared_library_keeps_local_and_legacy_encoder_paths(self):
+        import json
+        root = self.root / 'shared'
+        local = self.root / 'Fooocus/models/text_encoders'
+        local.mkdir()
+        (root / 'clip').mkdir(parents=True)
+        (self.root / 'Modellordner.txt').write_text(str(root), encoding='utf-8')
+        result = self.start('cuda-1247')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads((self.root / 'Test-Konfiguration-CUDA.txt').read_text())
+        self.assertEqual(list(map(Path, data['path_text_encoders'])),
+                         [root / 'text_encoders', local, root / 'clip'])
+
     def test_runtime_folder_is_explicit_and_labeled(self):
         result = self.start('cuda-1247')
         self.assertEqual(result.returncode, 0, result.stderr)

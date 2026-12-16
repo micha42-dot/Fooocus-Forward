@@ -96,6 +96,11 @@ if args.hf_mirror is not None:
 from modules import config
 from modules.hash_cache import init_cache
 
+if getattr(args, 'sd_cpp', None):
+    from modules.sd_cpp_split import prepare_model_folders
+
+    prepare_model_folders(config)
+
 model_downloads_disabled = (
     getattr(args, 'disable_model_download', False)
     or getattr(config, 'disable_model_download', False)

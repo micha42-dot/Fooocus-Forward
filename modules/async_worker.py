@@ -20,6 +20,7 @@ import modules.model_families as model_families
 class AsyncTask:
     def __init__(self, args):
         from modules.flags import (
+            MAX_SAMPLING_STEPS,
             Performance,
             MetadataScheme,
             disabled,
@@ -114,7 +115,7 @@ class AsyncTask:
         if performance_scheduler_name is not None:
             self.scheduler_name = performance_scheduler_name
         self.vae_name = args.pop()
-        self.overwrite_step = int(args.pop() or -1)
+        self.overwrite_step = min(int(args.pop() or -1), MAX_SAMPLING_STEPS)
         self.overwrite_switch = args.pop()
         self.overwrite_width = args.pop()
         self.overwrite_height = args.pop()

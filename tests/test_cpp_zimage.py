@@ -164,7 +164,7 @@ class Turbo(unittest.TestCase):
             self.assertTrue(sd.cpp_ucache)
 
     def test_invalid_recipe_does_not_run(self):
-        for change in (dict(width=72), dict(vae=None), dict(cfg=4.), dict(steps=201), dict(ucache=True),
+        for change in (dict(width=72), dict(vae=None), dict(cfg=4.), dict(steps=61), dict(ucache=True),
                        dict(negative='fog'), dict(prompt='<lora:test:1>'),
                        dict(xl_refiner=self.model), dict(scheduler='karras')):
             with self.subTest(change=change), self.assertRaises(sd_cpp.BackendError):

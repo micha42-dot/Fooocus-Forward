@@ -79,7 +79,7 @@ class Klein(unittest.TestCase):
             z = replace(self.req, split_backend=sd_cpp.Z_IMAGE, scheduler='normal', steps=8)
             self.assertNotEqual(key, prepare(Path(sys.executable), z, True, True)[0])
             self.assertTrue(self.req.can_reuse)
-        for change in (dict(steps=201), dict(scheduler='normal'), dict(llm=None), dict(width=72),
+        for change in (dict(steps=61), dict(scheduler='normal'), dict(llm=None), dict(width=72),
                        dict(negative='fog'), dict(ucache=True), dict(split_backend=None)):
             with self.assertRaises(sd_cpp.BackendError):
                 replace(self.req, **change).arguments()

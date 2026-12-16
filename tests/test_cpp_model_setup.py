@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from struct import pack
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,38 @@ from modules.sd_cpp_session import prepare
 
 
 class ModelSetup(unittest.TestCase):
+    def test_family_folders_and_catalog_discovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = SimpleNamespace(
+                paths_checkpoints=[root / 'checkpoints'], paths_loras=[root / 'loras'],
+                paths_diffusion_models=[root / 'diffusion_models'],
+                paths_text_encoders=[root / 'text_encoders'], path_vae=root / 'vae')
+            split.prepare_model_folders(config)
+            split.prepare_model_folders(config)
+            families = {'FLUX.2', 'FLUX.3', 'Z-Image', 'Krea 2 Turbo'}
+            for directory, expected in (
+                ('checkpoints', {'SDXL', 'SD15'}),
+                ('diffusion_models', families),
+                ('loras', families | {'SDXL', 'SD15'}),
+            ):
+                self.assertEqual({p.name for p in (root / directory).iterdir() if p.is_dir()}, expected)
+
+            backend = sd_cpp.FLUX_KLEIN
+            asset, installed, target = next(downloads.model_files(config, backend))
+            self.assertIsNone(installed)
+            self.assertEqual(target, root / 'diffusion_models' / 'FLUX.2' / asset.filename)
+            contents = pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(25)
+            legacy = target.parent.parent / target.name
+            target.write_bytes(contents)
+            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents) + 1),)}):
+                self.assertIsNone(next(downloads.model_files(config, backend))[1])
+            with patch.dict(downloads.CATALOG, {backend: (replace(asset, size=len(contents)),)}):
+                self.assertEqual(next(downloads.model_files(config, backend))[1],
+                                 str(target.relative_to(target.parent.parent)))
+                target.replace(legacy)
+                self.assertEqual(next(downloads.model_files(config, backend))[1], legacy.name)
+
     def test_community_downloads_land_in_the_matching_model_and_lora_folders(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -30,12 +63,18 @@ class ModelSetup(unittest.TestCase):
                 self.assertEqual(len(entry.file.sha256), 64)
                 self.assertNotIn(target, filenames)
                 filenames.add(target)
+                relative = Path(split.LORA_FOLDERS[entry.backend]) / entry.filename
                 if entry.lora_name:
-                    relative = Path(split.LORA_FOLDERS[entry.backend]) / entry.filename
                     self.assertEqual(target, root / 'loras' / relative)
                     self.assertEqual(split.lora_choices([str(relative)], entry.backend), [str(relative)])
                 else:
-                    self.assertEqual(target, root / 'diffusion_models' / entry.filename)
+                    self.assertEqual(target, root / 'diffusion_models' / relative)
+                    old_path = target.parent.parent / entry.filename
+                    old_path.parent.mkdir(exist_ok=True)
+                    old_path.write_bytes(b'model')
+                    existing = replace(entry, file=replace(entry.file, size=5))
+                    self.assertEqual(downloads.community_file(config, existing), (old_path, True))
+                    old_path.unlink()
                     self.assertTrue(split._matches(entry.filename, 0, entry.backend))
                 with patch.object(downloads, '_download_assets') as transfer:
                     downloads.download_community(config, entry, Mock())

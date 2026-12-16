@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from modules.sd_cpp import RenderRequest
+from modules.sd_cpp import BackendError, RenderRequest
 from modules.sd_cpp_helper import measure_schedule
 from modules.sd_cpp_session import prepare
 from tools.sd_cpp.package_windows import launchers
@@ -21,6 +21,12 @@ class TestSpeed(unittest.TestCase):
         self.file = Path(__file__)
         self.req = RenderRequest(self.file, 'positive', 'negative', 1152, 896, 42, 30, 4,
                                  'dpmpp_2m_sde_gpu', 'karras', 2, reuse=True)
+
+    def test_sampling_step_limit(self):
+        args = replace(self.req, steps=60).arguments()
+        self.assertEqual(args[args.index('--steps') + 1], '60')
+        with self.assertRaises(BackendError):
+            replace(self.req, steps=61).arguments()
 
     def test_schedule_matches_cli_and_keeps_noise_seed_steps_and_preview(self):
         expected = 'brownian_tree_rng=cuda,guidance_schedule=4x18+1x12'

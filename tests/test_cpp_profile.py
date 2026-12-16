@@ -5,19 +5,28 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from modules.sd_cpp_helper import Engine, Event, Sampling, collect_profile, collect_sampling
-from modules.sd_cpp import RenderRequest, _report_timings
+from modules.sd_cpp import BackendError, RenderRequest, _report_timings, _run
 from modules.sd_cpp_profile import Profile, report_weights, trace_native
 from modules.sd_cpp_session import Session
 from tools.sd_cpp import build_cuda_graphs, cuda_trace
 
 
 class TestForward(unittest.TestCase):
+    def test_failed_split_cli_reports_native_error_in_console(self):
+        script = "print('[E] tensor shape mismatch'); raise SystemExit(1)"
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as console:
+            with self.assertRaisesRegex(BackendError, r'exit 1.*launcher console'):
+                _run([sys.executable, '-c', script, '--diffusion-model'], Path(temp),
+                     lambda: False, Mock(), 4, 10)
+        self.assertIn('[sd-cli] [E] tensor shape mismatch', console.getvalue())
+
     def test_pair_native_hook_counts_joint_calls_and_detaches(self):
         model = Mock()
         register = model.model.diffusion_model.register_forward_pre_hook

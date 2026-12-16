@@ -12,7 +12,7 @@ import modules.config
 import modules.sdxl_styles
 from modules import external_api
 from PIL import Image
-from modules.flags import MetadataScheme, Performance, Steps
+from modules.flags import MAX_SAMPLING_STEPS, MetadataScheme, Performance, Steps
 from modules.flags import SAMPLERS, CIVITAI_NO_KARRAS
 from modules.hash_cache import sha256_from_cache
 from modules.util import quote, unquote, extract_styles_from_prompt, get_file_from_folder_list, HASH_SHA256_LENGTH
@@ -89,7 +89,8 @@ def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, i
     get_list('styles', 'Styles', loaded_parameter_dict, results)
     performance = get_str('performance', 'Performance', loaded_parameter_dict, results)
     get_steps('steps', 'Steps', loaded_parameter_dict, results)
-    get_number('overwrite_switch', 'Overwrite Switch', loaded_parameter_dict, results, cast_type=int)
+    get_number('overwrite_switch', 'Overwrite Switch', loaded_parameter_dict, results,
+               cast_type=lambda value: min(int(value), MAX_SAMPLING_STEPS))
     get_resolution('resolution', 'Resolution', loaded_parameter_dict, results)
     get_number('guidance_scale', 'Guidance Scale', loaded_parameter_dict, results)
     get_number('sharpness', 'Sharpness', loaded_parameter_dict, results)
@@ -212,7 +213,7 @@ def get_image_number(key: str, fallback: str | None, source_dict: dict, results:
 def get_steps(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
         h = source_dict.get(key, source_dict.get(fallback, default))
-        h = int(h)
+        h = min(int(h), MAX_SAMPLING_STEPS)
         name = source_dict.get('performance', source_dict.get('Performance'))
         results.append(-1 if name in Performance.values() and Performance(name).steps() == h else h)
     except (ValueError, TypeError, OverflowError):

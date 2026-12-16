@@ -208,6 +208,9 @@ class PerformanceLoRA(Enum):
     HYPER_SD = 'sdxl_hyper_sd_4step_lora.safetensors'
 
 
+MAX_SAMPLING_STEPS = 60
+
+
 class Steps(IntEnum):
     QUALITY = 60
     QUALITY_10 = 10

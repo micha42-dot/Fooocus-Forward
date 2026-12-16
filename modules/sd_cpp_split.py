@@ -46,6 +46,13 @@ def model_folders(config):
             getattr(config, 'paths_z_image_vae', [config.path_vae]))
 
 
+def _compatible_path(path, slot, backend):
+    if _matches(path.name, slot, backend):
+        return True
+    from modules.sd_cpp_downloads import renamed_asset
+    return renamed_asset(path, slot, backend)
+
+
 def choices(config, backend=Z_IMAGE):
     rows = []
     for slot, roots in enumerate(model_folders(config)):
@@ -53,9 +60,14 @@ def choices(config, backend=Z_IMAGE):
         for folder in roots:
             root = Path(folder).resolve()
             for path in root.rglob('*'):
-                if (_matches(path.name, slot, backend) and path.is_file()
-                        and path.resolve().is_relative_to(root)):
-                    names.add(str(path.relative_to(root)))
+                if path.suffix.lower() not in ('.gguf', '.safetensors', '.sft'):
+                    continue
+                try:
+                    if (path.is_file() and path.resolve().is_relative_to(root)
+                            and _compatible_path(path, slot, backend)):
+                        names.add(str(path.relative_to(root)))
+                except OSError:
+                    continue
         preferred = _SLOTS[backend][slot][3].lower()
         rows.append(sorted(names, key=lambda n: (Path(n).name.lower() != preferred, n.lower())))
     return rows
@@ -112,8 +124,10 @@ def _check_header(path, slot, backend):
 def resolve_file(roots, name, slot, backend):
     label, folder, _, example = _SLOTS[backend][slot]
     if (not isinstance(name, str) or not name or Path(name).anchor or '..' in Path(name).parts
-            or ':' in name or '\0' in name or not _matches(name, slot, backend)):
+            or ':' in name or '\0' in name):
         raise BackendError(f'Select {label} from models/{folder} (e.g. {example}). Refresh All Files after copying.')
+    from modules.sd_cpp_downloads import expected_size
+    size = expected_size(name, slot, backend)
     try:
         for configured in roots:
             root = Path(configured).resolve()
@@ -121,7 +135,12 @@ def resolve_file(roots, name, slot, backend):
             if not path.is_relative_to(root):
                 raise BackendError(f'{label} must stay inside its configured folder.')
             if path.is_file():
-                if path.suffix.lower() != Path(name).suffix.lower() or not _check_header(path, slot, backend):
+                # An incomplete copy in an earlier library must not hide a
+                # complete file of the same name in another configured root.
+                if size is not None and len(roots) > 1 and path.stat().st_size != size:
+                    continue
+                if (path.suffix.lower() != Path(name).suffix.lower()
+                        or not _compatible_path(path, slot, backend) or not _check_header(path, slot, backend)):
                     raise BackendError(f'Incompatible {label} file. Try {example}.')
                 return path
     except BackendError:
@@ -139,6 +158,22 @@ def resolve(config, selection, backend=Z_IMAGE):
 BASE_PREFIX = {backend: backend.removesuffix(' (CPP)') + ' | ' for backend in SPLIT_BACKENDS}
 LORA_FOLDERS = {FLUX_KLEIN: 'FLUX.2', FLUX3_KLEIN: 'FLUX.3', Z_IMAGE: 'Z-Image', KREA_TURBO: 'Krea 2 Turbo'}
 HEADING = '\u2500\u2500 '
+
+
+def prepare_model_folders(config):
+    split_families = tuple(LORA_FOLDERS.values())
+    checkpoint_families = ('SDXL', 'SD15')
+    for roots, families in (
+        (config.paths_checkpoints, checkpoint_families),
+        (config.paths_diffusion_models, split_families),
+        (config.paths_loras, checkpoint_families + split_families),
+    ):
+        for family in families:
+            folder = Path(roots[0]) / family
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                print(f'[Models] Could not create {folder}: {exc}')
 
 
 def base_selection(value):

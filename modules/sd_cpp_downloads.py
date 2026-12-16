@@ -1,5 +1,6 @@
 """Catalog and explicit downloads for local CPP models."""
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
@@ -27,6 +28,10 @@ class Download:
         return f'https://huggingface.co/{self.repo}/resolve/{self.revision}/{self.path}'
 
 
+QWEN3_4B = Download('unsloth/Qwen3-4B-GGUF', '22c9fc8a8c7700b76a1789366280a6a5a1ad1120',
+    'Qwen3-4B-Q4_K_M.gguf', 2497281312, 'f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a')
+QWEN3_INSTRUCT = Download('unsloth/Qwen3-4B-Instruct-2507-GGUF', 'a06e946bb6b655725eafa393f4a9745d460374c9',
+    'Qwen3-4B-Instruct-2507-Q4_K_M.gguf', 2497281120, '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597')
 QWEN3_VL_4B = Download(
     'Qwen/Qwen3-VL-4B-Instruct-GGUF', '1cd86afb9a95c410a6038ab3b40d8b578c892266',
     'Qwen3VL-4B-Instruct-Q4_K_M.gguf', 2497281664, '66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a',
@@ -44,8 +49,7 @@ CATALOG = {
     sd_cpp.FLUX_KLEIN: (
         Download('leejet/FLUX.2-klein-4B-GGUF', '3b1f5a9dc3abb32238b053aeb3d823c30afdacbd',
                  'flux-2-klein-4b-Q4_0.gguf', 2460378560, 'd1023499ef3f2f82ff7c50e6778495195c1b6cc34835741778868428111f9ff4'),
-        Download('unsloth/Qwen3-4B-GGUF', '22c9fc8a8c7700b76a1789366280a6a5a1ad1120',
-                 'Qwen3-4B-Q4_K_M.gguf', 2497281312, 'f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a'),
+        QWEN3_4B,
         Download('Comfy-Org/flux2-klein-4B', '5b3abca5c0dc1ecd4eaf3340868d09063fc1c965',
                  'split_files/vae/flux2-vae.safetensors', 336211292, '868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3'),
     ),
@@ -68,8 +72,7 @@ CATALOG = {
     sd_cpp.Z_IMAGE: (
         Download('leejet/Z-Image-Turbo-GGUF', 'c61c0e422dc8b541b7548cf33a4ef8302b0f8085',
                  'z_image_turbo-Q4_K.gguf', 3864250304, '14b375ab4f226bc5378f68f37e899ef3c2242b8541e61e2bc1aff40976086fbd'),
-        Download('unsloth/Qwen3-4B-Instruct-2507-GGUF', 'a06e946bb6b655725eafa393f4a9745d460374c9',
-                 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf', 2497281120, '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597'),
+        QWEN3_4B,
         Download('Comfy-Org/z_image_turbo', '6fc90a3b1b653e935a0d175e260736de25b84df5',
                  'split_files/vae/ae.safetensors', 335304388, 'afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38'),
     ),
@@ -142,6 +145,49 @@ FOLDERS = ('diffusion_models', 'text_encoders', 'vae')
 _download_lock = Lock()
 
 
+def _target(folder, relative):
+    root = Path(folder).resolve()
+    target = root / relative
+    if not target.resolve().is_relative_to(root):
+        raise sd_cpp.BackendError('The download must stay inside its configured model folder.')
+    return target
+
+
+@lru_cache(maxsize=128)
+def _file_digest(path, size, modified, changed, inode):
+    # The stat fields invalidate the cache when a file is replaced or edited.
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compatible_assets(slot, backend):
+    yield CATALOG[backend][slot]
+    if backend == sd_cpp.Z_IMAGE and slot == 1:
+        yield QWEN3_INSTRUCT
+
+
+def expected_size(name, slot, backend):
+    filename = Path(name).name.casefold()
+    return next((asset.size for asset in compatible_assets(slot, backend)
+                 if asset.filename.casefold() == filename), None)
+
+
+def renamed_asset(path, slot, backend):
+    # Only hash unknown names with the right extension and exact byte count.
+    for asset in compatible_assets(slot, backend):
+        if path.suffix.lower() != Path(asset.filename).suffix.lower():
+            continue
+        stat = path.stat()
+        if stat.st_size == asset.size:
+            digest = _file_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+            if digest == asset.sha256:
+                return True
+    return False
+
+
 def model_files(config, backend):
     rows = sd_cpp_split.choices(config, backend)
     for slot, (asset, names, roots) in enumerate(zip(CATALOG[backend], rows, sd_cpp_split.model_folders(config))):
@@ -149,13 +195,17 @@ def model_files(config, backend):
         for name in names:
             try:
                 path = sd_cpp_split.resolve_file(roots, name, slot, backend)
-                if name == asset.filename and path.stat().st_size != asset.size:
+                size = expected_size(name, slot, backend)
+                if size is not None and path.stat().st_size != size:
                     continue
                 installed = name
                 break
             except (OSError, sd_cpp.BackendError):
                 continue
-        yield asset, installed, Path(roots[0]).resolve() / asset.filename
+        relative = Path(asset.filename)
+        if slot == 0:
+            relative = Path(sd_cpp_split.LORA_FOLDERS[backend]) / relative
+        yield asset, installed, path if installed else _target(roots[0], relative)
 
 
 def _download_file(asset, target, progress):
@@ -188,13 +238,19 @@ def _download_file(asset, target, progress):
         partial.unlink(missing_ok=True)
 
 
-def _download_assets(missing, progress):
+def _download_assets(missing, progress, *, still_missing=None):
     if not _download_lock.acquire(blocking=False):
         raise sd_cpp.BackendError('A model download is already running.')
     try:
         total = sum(asset.size for asset, _ in missing)
         completed = 0
+        transferred = 0
         for asset, target in missing:
+            # A large checkpoint may have taken minutes. Check shared files again
+            # while holding the download lock, before opening another connection.
+            if still_missing is not None and not still_missing(target):
+                completed += asset.size
+                continue
             progress(completed / total, asset.filename)
             next_update = 0
 
@@ -205,8 +261,10 @@ def _download_assets(missing, progress):
                     next_update = size + 8 * 1024 * 1024
 
             _download_file(asset, target, update)
+            transferred += asset.size
             completed += asset.size
         progress(1., 'Ready')
+        return transferred
     finally:
         _download_lock.release()
 
@@ -214,7 +272,12 @@ def _download_assets(missing, progress):
 
 def download_model(config, backend, progress):
     missing = [(asset, target) for asset, installed, target in model_files(config, backend) if installed is None]
-    _download_assets(missing, progress)
+
+    def still_missing(target):
+        return any(path == target and installed is None
+                   for _, installed, path in model_files(config, backend))
+
+    return _download_assets(missing, progress, still_missing=still_missing)
 
 
 def download_vision(config, progress):
@@ -241,19 +304,11 @@ def download_upscaler(config, progress):
 
 
 def community_paths(config, entry):
-    if entry.lora_name:
-        roots = config.paths_loras
-        relative = Path(sd_cpp_split.LORA_FOLDERS[entry.backend]) / entry.filename
-    else:
-        roots = sd_cpp_split.model_folders(config)[0]
-        relative = Path(entry.filename)
-    paths = []
-    for configured in roots:
-        root = Path(configured).resolve()
-        target = root / relative
-        if not target.resolve().is_relative_to(root):
-            raise sd_cpp.BackendError('The community file must stay inside its configured model folder.')
-        paths.append(target)
+    roots = config.paths_loras if entry.lora_name else sd_cpp_split.model_folders(config)[0]
+    relative = Path(sd_cpp_split.LORA_FOLDERS[entry.backend]) / entry.filename
+    paths = [_target(root, relative) for root in roots]
+    if not entry.lora_name:
+        paths.extend(_target(root, entry.filename) for root in roots)
     return paths
 
 
@@ -261,7 +316,8 @@ def community_file(config, entry):
     paths = community_paths(config, entry)
     for path in paths:
         if path.exists() or path.is_symlink():
-            return path, path.is_file() and path.stat().st_size == entry.file.size
+            if path.is_file() and path.stat().st_size == entry.file.size:
+                return path, True
     return paths[0], False
 
 

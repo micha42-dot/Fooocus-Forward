@@ -277,7 +277,13 @@ for name in ('diffusion_models', 'text_encoders', 'embeddings', 'vae_approx', 'v
         if not (paths or local_folders or folders) or paths:
             preferred.mkdir(parents=True, exist_ok=True)
             local_folders.insert(0, preferred)
-        split_folders = list(dict.fromkeys(str(p.resolve()) for p in local_folders + folders))
+        # A shared library remains the download destination. Also look for
+        # previously installed local components and ComfyUI's legacy clip folder.
+        search_roots = [*roots, app / 'models']
+        fallback = [root / subdir for root in search_roots if (root / subdir).is_dir()]
+        if name == 'text_encoders':
+            fallback.extend(root / 'clip' for root in search_roots if (root / 'clip').is_dir())
+        split_folders = list(dict.fromkeys(str(p.resolve()) for p in local_folders + folders + fallback))
         if name != 'vae':
             data['path_' + name] = split_folders
             continue

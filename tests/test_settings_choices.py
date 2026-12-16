@@ -1,3 +1,5 @@
+import ast
+from pathlib import Path
 import unittest
 
 from modules import flags, model_families
@@ -27,3 +29,15 @@ class SettingsChoices(unittest.TestCase):
                     self.assertEqual(label.split()[0], value.split()[0])
         self.assertEqual(choices[0][0], '960×512 · 15:8')
         self.assertEqual(choices[-1][0], '768×768 · 1:1')
+
+    def test_model_settings_collapse_without_hiding_loras(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / 'webui.py').read_text(encoding='utf8'))
+        panel, = [node for node in ast.walk(tree) if isinstance(node, ast.With)
+                  and any(isinstance(item.context_expr, ast.Call) and
+                          ast.unparse(item.context_expr.func) == 'gr.Accordion' and
+                          item.context_expr.args and ast.unparse(item.context_expr.args[0]) == "'Model Settings'"
+                          for item in node.items)]
+        self.assertIn('open=False', ast.unparse(panel.items[0].context_expr))
+        fields = {n.id for n in ast.walk(panel) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        self.assertTrue({'vae_name', 'renderer', 'cpp_tiled_vae', 'z_models', 'flux_models'} <= fields)
+        self.assertFalse({'base_model', 'sd_loras', 'split_lora_groups'} & fields)

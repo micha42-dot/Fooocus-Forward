@@ -1,24 +1,32 @@
-"""Local split weights for the pinned stable-diffusion.cpp Z-Image Turbo recipe."""
+"""Local split weights for the pinned stable-diffusion.cpp Z-Image Turbo and FLUX.2 Klein 4B recipes."""
 from pathlib import Path
 import re
 import struct
 
-from modules.sd_cpp import BackendError
+from modules.sd_cpp import BackendError, FLUX_KLEIN, SPLIT_BACKENDS, Z_IMAGE
 
 # Match the published leejet, unsloth and Comfy-Org filenames. Never offer an
 # arbitrary SD checkpoint, the non-distilled Z-Image base or a control adapter.
-_SLOTS = (
+_Z_IMAGE = (
     ('Z-Image Turbo', 'diffusion_models', r'zimageturbo.*', 'z_image_turbo-Q4_K.gguf'),
     ('Qwen3 4B', 'text_encoders', r'qwen34b.*', 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf'),
     ('FLUX VAE', 'vae', r'(ae|flux1?ae|flux1?vae).*', 'ae.safetensors'),
 )
 
 
-def _matches(name, slot):
+_FLUX = (
+    ('FLUX.2 Klein 4B', 'diffusion_models', r'flux2klein4b(?!.*base).*', 'flux-2-klein-4b-Q4_0.gguf'),
+    ('Qwen3 4B', 'text_encoders', r'qwen34b(?!.*(instruct|thinking)).*', 'Qwen3-4B-Q4_K_M.gguf'),
+    ('FLUX.2 VAE', 'vae', r'flux2(ae|vae).*', 'flux2-vae.safetensors'),
+)
+_SLOTS = {Z_IMAGE: _Z_IMAGE, FLUX_KLEIN: _FLUX}
+
+
+def _matches(name, slot, backend):
     path = Path(name)
     suffixes = ('.safetensors', '.sft') if slot == 2 else ('.safetensors', '.gguf')
     stem = re.sub(r'[^a-z0-9]', '', path.stem.lower())
-    return (path.suffix.lower() in suffixes and re.fullmatch(_SLOTS[slot][2], stem)
+    return (path.suffix.lower() in suffixes and re.fullmatch(_SLOTS[backend][slot][2], stem)
             and not any(word in stem for word in ('lora', 'control', 'patch', 'mmproj')))
 
 
@@ -27,22 +35,34 @@ def _folders(config):
             getattr(config, 'paths_z_image_vae', [config.path_vae]))
 
 
-def choices(config):
+def choices(config, backend=Z_IMAGE):
     rows = []
     for slot, roots in enumerate(_folders(config)):
         names = set()
         for folder in roots:
             root = Path(folder).resolve()
             for path in root.rglob('*'):
-                if (_matches(path.name, slot) and path.is_file()
+                if (_matches(path.name, slot, backend) and path.is_file()
                         and path.resolve().is_relative_to(root)):
                     names.add(str(path.relative_to(root)))
-        preferred = _SLOTS[slot][3].lower()
+        preferred = _SLOTS[backend][slot][3].lower()
         rows.append(sorted(names, key=lambda n: (Path(n).name.lower() != preferred, n.lower())))
     return rows
 
 
-def _check_header(path, slot):
+def initial_backend(config):
+    # Prefer a complete set. If a file is missing, let the UI show which slot.
+    partial = None
+    for backend in SPLIT_BACKENDS:
+        rows = choices(config, backend)
+        if all(rows):
+            return backend
+        if rows[0] and not partial:
+            partial = backend
+    return partial
+
+
+def _check_header(path, slot, backend):
     if path.suffix.lower() == '.gguf':
         with path.open('rb') as f:
             magic, version, tensors, fields = struct.unpack('<4sIQQ', f.read(24))
@@ -52,22 +72,26 @@ def _check_header(path, slot):
     from safetensors import safe_open
     with safe_open(str(path), framework='np') as weights:
         for key in weights.keys():
+            if slot == 0 and backend == FLUX_KLEIN:
+                if key.endswith(('txt_in.weight', 'context_embedder.weight')):
+                    return list(weights.get_slice(key).get_shape()) == [3072, 7680]
+                continue
             if slot == 0 and key.endswith(('cap_embedder.1.weight', 'caption_embedder.1.weight')):
                 return weights.get_slice(key).get_shape()[-1] == 2560
             if slot == 1 and key.endswith('embed_tokens.weight'):
                 return weights.get_slice(key).get_shape()[-1] == 2560
             if slot == 2 and key.endswith('decoder.conv_in.weight'):
-                return weights.get_slice(key).get_shape()[1] == 16
+                return weights.get_slice(key).get_shape()[1] == (32 if backend == FLUX_KLEIN else 16)
     return False
 
 
-def resolve(config, selection):
+def resolve(config, selection, backend=Z_IMAGE):
     paths = []
     for slot, roots in enumerate(_folders(config)):
-        label, folder, _, example = _SLOTS[slot]
+        label, folder, _, example = _SLOTS[backend][slot]
         name = selection[slot]
         if (not isinstance(name, str) or not name or Path(name).anchor or '..' in Path(name).parts
-                or ':' in name or '\0' in name or not _matches(name, slot)):
+                or ':' in name or '\0' in name or not _matches(name, slot, backend)):
             raise BackendError(f'Select {label} from models/{folder} (e.g. {example}). Refresh All Files after copying.')
         try:
             for configured in roots:
@@ -76,7 +100,7 @@ def resolve(config, selection):
                 if not path.is_relative_to(root):
                     raise BackendError(f'{label} must stay inside its configured folder.')
                 if path.is_file():
-                    if path.suffix.lower() != Path(name).suffix.lower() or not _check_header(path, slot):
+                    if path.suffix.lower() != Path(name).suffix.lower() or not _check_header(path, slot, backend):
                         raise BackendError(f'Incompatible {label} file. Try {example}.')
                     paths.append(path)
                     break
@@ -94,16 +118,51 @@ def configure(job, selection):
     from modules.flags import Performance
     from modules.guidance import GUIDANCE_STANDARD
 
-    job.z_image_files = selection
+    steps, scheduler = SPLIT_BACKENDS[job.renderer]
+    job.split_files = selection
     job.base_model_name, _, job.vae_name = selection
     job.refiner_model_name = 'None'
     job.loras, job.performance_loras, job.style_selections = [], [], []
     job.negative_prompt = ''
     job.performance_selection = Performance.SPEED
-    job.steps = job.original_steps = 8
+    job.steps = job.original_steps = steps
     job.overwrite_step = job.overwrite_switch = -1
     job.cfg_scale, job.clip_skip = 1., 1
-    job.sampler_name, job.scheduler_name = 'euler', 'normal'
+    job.sampler_name, job.scheduler_name = 'euler', scheduler
     job.guidance_mode = GUIDANCE_STANDARD
     job.freeu_enabled = job.cpp_ucache = False
     job.deep_cache_profile = job.tomesd_profile = 'off'
+
+
+def references(job):
+    """Use native Klein references, without invoking the SDXL IP-Adapter."""
+    from modules import flags
+    import numpy as np
+    from PIL import Image
+
+    if job.enhance_checkbox:
+        raise BackendError(f'Turn off Enhance for {job.renderer}.')
+    if not job.input_image_checkbox:
+        return ()
+    if job.renderer != FLUX_KLEIN:
+        raise BackendError('Z-Image Turbo supports text to image. Turn off Input Image.')
+    rows = job.cn_tasks.get(flags.cn_ip, ())
+    if (job.current_tab != 'ip' or not rows or len(rows) > 4
+            or any(items for kind, items in job.cn_tasks.items() if kind != flags.cn_ip)):
+        raise BackendError('Use Input Image > Image Prompt with 1 to 4 ImagePrompt references for FLUX.2.')
+    images = []
+    for pixels, stop, weight in rows:
+        if (not isinstance(pixels, np.ndarray) or pixels.dtype != np.uint8 or pixels.ndim != 3
+                or pixels.shape[2] not in (3, 4) or min(pixels.shape[:2]) < 16):
+            raise BackendError('Use an RGB reference image at least 16 pixels across.')
+        if (stop, weight) != flags.default_parameters[flags.cn_ip]:
+            job.warn('FLUX.2 uses native references and ignores IP-Adapter Stop At and Weight.')
+        image = Image.fromarray(pixels).convert('RGB')
+        scale = min(1., (1048576 / (image.width * image.height)) ** .5)
+        dimensions = tuple(max(16, 16 * round(d * scale / 16)) for d in image.size)
+        if max(dimensions) > 4096:
+            raise BackendError('Use a less extreme aspect ratio for the FLUX.2 reference.')
+        if image.size != dimensions:
+            image = image.resize(dimensions, Image.Resampling.BILINEAR)
+        images.append(np.asarray(image))
+    return tuple(images)

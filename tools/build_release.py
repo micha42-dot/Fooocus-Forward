@@ -7,72 +7,64 @@ import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHERS = {
-    'run.bat': '',
-    'run_anime.bat': ' --preset anime',
-    'run_realistic.bat': ' --preset realistic',
-    'run_no_download.bat': ' --disable-model-download',
-}
+CUDA_SHA256 = 'bf7bf13990380f3c92289b37deb0bf2281609ad7a1ff5d404c89e6a3fbdc2a53'
+CUDA_ARCHIVE = ROOT / 'release/SDXL-Test/SDXL-Test-CPP-CUDA12-999f489.zip'
+LAUNCHERS = ('Start-CPP.bat', 'Start-CPP-Legacy.bat')
 
 
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=ROOT)
 
 
-def launcher(options):
-    text = rf'''@echo off
-setlocal
-pushd "%~dp0" || exit /b 1
-set "FOOOCUS_PYTHON=python_embeded\python.exe"
-if not exist "%FOOOCUS_PYTHON%" set "FOOOCUS_PYTHON=.venv\Scripts\python.exe"
-if not exist "%FOOOCUS_PYTHON%" (
-    echo Python runtime missing. See INSTALL.txt for setup.
-    popd
-    pause
-    exit /b 1
-)
-"%FOOOCUS_PYTHON%" -s "Fooocus\launch.py"{options} %*
-set "FOOOCUS_EXIT_CODE=%ERRORLEVEL%"
-popd
-pause
-exit /b %FOOOCUS_EXIT_CODE%
-'''
-    return text.replace('\n', '\r\n').encode('ascii')
-
-
 def installation_notes(product, version):
-    text = rf'''{product} {version}
+    text = rf"""{product} {version} - Windows x64, CUDA 12
 
-1. Extract the ZIP and open the folder containing run.bat.
-2. Place your compatible python_embeded folder next to run.bat and Fooocus.
-   Alternatively, install 64-bit Python 3.12 and run these commands here:
+Close Fooocus and extract to a separate directory. Keep both Start-CPP files,
+test_cuda.py, cuda and Fooocus together. Reuse an existing compatible Fooocus
+python_embeded directory here or one directory above the launchers.
+This package contains no Python installation, model directory or model weights.
 
-       py -3.12 -m venv .venv
-       .venv\Scripts\python.exe -m pip install packaging==24.1
+Point Modellordner.txt next to Start-CPP.bat at your existing absolute models
+folder, or use Fooocus\models. Install a local SDXL or SD 1.5 checkpoint in
+checkpoints, or follow Fooocus\docs\local-backends.md for the three FLUX.2
+Klein 4B or Z-Image Turbo files. Each needs its matching VAE.
 
-3. Start run.bat. On first launch, Fooocus installs missing dependencies
-   and may download the default model.
-
-run_anime.bat and run_realistic.bat select their respective presets.
-run_no_download.bat disables automatic model downloads. Place a checkpoint
-in Fooocus\models\checkpoints first. Dependency installation may need internet.
-
-UPGRADE
-Close Fooocus. Copy the new Fooocus folder into your existing installation
-and replace files. Update both modules and ldm_patched. Your local config.txt,
-.env, checkpoints and generated images are excluded from this update.
-Restart Fooocus and reload the browser.
-'''
+Start-CPP.bat --check tests CUDA discovery. Start-CPP.bat opens the UI.
+Start-CPP-Legacy.bat disables experimental SDXL speed options. Select the
+model family under Advanced > Models > Generation backend. Outputs are saved
+under Fooocus\outputs. Refresh the browser after updating.
+"""
     return text.replace('\n', '\r\n').encode('ascii')
+
+
+def add_cuda(windows, folder, archive):
+    with archive.open('rb') as raw:
+        digest = hashlib.sha256()
+        for block in iter(lambda: raw.read(1024 * 1024), b''):
+            digest.update(block)
+        if digest.hexdigest() != CUDA_SHA256:
+            raise ValueError('Wrong CUDA runtime archive for 999f489.')
+        raw.seek(0)
+        with ZipFile(raw) as cuda:
+            files = [n for n in cuda.namelist() if n.startswith('cuda/') and n.count('/') == 1
+                     and (n == 'cuda/sd-cli.exe' or n.endswith(('.dll', '.txt')))]
+            required = {'cuda/sd-cli.exe', 'cuda/ggml-cuda.dll', 'cuda/stable-diffusion.dll',
+                        'cuda/stable-diffusion.cpp.txt'}
+            if not required.issubset(files):
+                raise ValueError('Incomplete CUDA archive.')
+            for name in files:
+                with cuda.open(name) as src, windows.open(folder + name, 'w') as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
 
 
 def validate_payload(source):
-    excluded = {'.git', '.agents', '.codex', '.venv', '__pycache__', 'tmp', 'outputs', 'cache', 'release'}
+    excluded = {'.git', '.github', '.agents', '.codex', '.venv', '__pycache__', 'tmp', 'outputs', 'cache', 'release'}
     excluded_names = {'config.txt', 'config_modification_tutorial.txt', 'auth.json', 'ui-config.json'}
     for entry in source.infolist():
         path = PurePosixPath(entry.filename)
@@ -103,10 +95,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ref', default='HEAD', help='Committed Git revision to package.')
     parser.add_argument('--notes', type=Path, required=True, help='Release notes Markdown file.')
+    parser.add_argument('--cuda', type=Path, default=CUDA_ARCHIVE, help='Pinned packaged CUDA runtime.')
     args = parser.parse_args()
     notes = args.notes.read_bytes()
     revision = git('rev-parse', '--verify', f'{args.ref}^{{commit}}').decode().strip()
-    source_bytes = git('archive', '--format=zip', revision)
+    source_bytes = git('archive', '--format=zip', revision, '--', '.', ':(exclude).github',
+                       ':(exclude)AGENTS.md', ':(exclude)FOOOCUS Advanced Bat-Files.zip')
 
     with ZipFile(io.BytesIO(source_bytes)) as source:
         validate_payload(source)
@@ -117,27 +111,35 @@ def main():
         product, version = metadata['product_name'], metadata['version']
         stem = f'{product} {version}'.replace(' ', '-')
         folder = f'{product} {version}/'
-        info = {'product': product, 'version': version, 'commit': revision}
+        info = {'product': product, 'version': version, 'commit': revision, 'cpp': '999f489', 'cuda_package_sha256': CUDA_SHA256}
         build_info = (json.dumps(info, indent=2) + '\n').encode('utf-8')
-        extras = {name: launcher(options) for name, options in LAUNCHERS.items()}
+        extras = {name: source.read('tools/sd_cpp/' + name).replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+                  for name in LAUNCHERS}
+        extras['test_cuda.py'] = source.read('tools/sd_cpp/portable_start.py')
+        app_files = [name for name in source.namelist() if not name.startswith(('models/', 'tests/', 'tools/', '.'))
+                     and not name.endswith('/') and name not in ('Dockerfile', 'docker-compose.yml', 'entrypoint.sh')]
         extras.update({'INSTALL.txt': installation_notes(product, version),
                        'RELEASE-NOTES.md': notes, 'BUILD-INFO.json': build_info})
         windows_buffer = io.BytesIO()
         with ZipFile(windows_buffer, 'w', compression=ZIP_DEFLATED, compresslevel=7) as windows:
-            for entry in source.infolist():
-                windows.writestr(folder + 'Fooocus/' + entry.filename, source.read(entry))
+            for name in app_files:
+                windows.writestr(folder + 'Fooocus/' + name, source.read(name))
+            add_cuda(windows, folder, args.cuda)
             for name, content in extras.items():
                 windows.writestr(folder + name, content)
         windows_bytes = windows_buffer.getvalue()
         with ZipFile(io.BytesIO(windows_bytes)) as windows:
             if windows.testzip() is not None:
                 raise ValueError('Invalid Windows archive.')
-            for name in source.namelist():
+            for name, content in extras.items():
+                if windows.read(folder + name) != content:
+                    raise ValueError(f'Windows launcher mismatch: {name}')
+            for name in app_files:
                 if windows.read(folder + 'Fooocus/' + name) != source.read(name):
                     raise ValueError(f'Windows/source mismatch: {name}')
 
     output = ROOT / 'release' / stem
-    assets = {f'{stem}-Source.zip': source_bytes, f'{stem}-Windows.zip': windows_bytes}
+    assets = {f'{stem}-Source.zip': source_bytes, f'{stem}-Windows-CUDA12-x64.zip': windows_bytes}
     checksums = [f'{hashlib.sha256(content).hexdigest()}  {name}' for name, content in sorted(assets.items())]
     assets.update({'BUILD-INFO.json': build_info, 'RELEASE-NOTES.md': notes,
                    'SHA256SUMS.txt': ('\n'.join(checksums) + '\n').encode('ascii')})

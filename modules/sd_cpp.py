@@ -23,6 +23,9 @@ NATIVE = 'Fooocus'
 ADVANCED = 'Fooocus Advanced 0.9.4'
 SD_CPP = 'stable-diffusion.cpp'
 Z_IMAGE = 'Z-Image Turbo (CPP)'
+FLUX_KLEIN = 'FLUX.2 Klein 4B (CPP)'
+# Model-specific defaults. The flux2 scheduler is not an SDXL scheduler.
+SPLIT_BACKENDS = {Z_IMAGE: (8, 'normal'), FLUX_KLEIN: (4, 'flux2')}
 COMPARE = 'Compare SDXL (one pair)'
 
 # Shared by the CLI and C API. Use conservative UCache settings on SDXL.
@@ -262,7 +265,18 @@ class RenderRequest:
     split_sigmas: tuple = ()
     xl_refiner: Path | None = None
     xl_switch: int = 0
-    z_image_llm: Path | None = None
+    llm: Path | None = None
+    split_backend: str | None = None
+    references: tuple[np.ndarray, ...] = field(default=(), repr=False, compare=False)
+
+    @property
+    def cpp_scheduler(self):
+        return 'flux2' if self.split_backend == FLUX_KLEIN else SCHEDULERS[self.scheduler]
+
+    def sigmas(self, steps):
+        if self.split_backend:
+            return None
+        return self.split_sigmas or custom_sigmas(self.scheduler, steps, self.sampler)
 
     @property
     def sampling_steps(self):
@@ -275,12 +289,12 @@ class RenderRequest:
 
     @property
     def can_reuse(self):
-        return (self.reuse and not self.xl_refiner and not self.trace_cfg and not self.fooocus and not self.image_prompts
+        return (self.reuse and not self.references and not self.xl_refiner and not self.trace_cfg and not self.fooocus and not self.image_prompts
                 and not self.batch_cfg and not self.conv_off)
 
     @property
     def conv_off(self):
-        return (not self.z_image_llm and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None
+        return (not self.llm and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None
                 and not self.image_prompts and os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1' and not self.batch_cfg)
 
     @property
@@ -290,7 +304,7 @@ class RenderRequest:
         # the default. 'vae-off' only switches the VAE decode convolutions: the
         # CUDA auto probe enables implicit GEMM unconditionally, and the direct
         # VAE path allocates a 3.7 GiB decode workspace on an 8 GiB card.
-        mode = None if self.z_image_llm else os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
+        mode = None if self.llm else os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
         return mode if mode in ('on', 'off', 'vae-off') else None
 
     @property
@@ -298,21 +312,21 @@ class RenderRequest:
         # The engine batches compatible CFG branches by default. On the RTX 4060 with
         # SDXL shapes the batched UNet path measured slower than two separate calls,
         # so opting out is a pure speed lever without a quality trade-off.
-        return not self.z_image_llm and os.environ.get('FOOOCUS_CPP_UNBATCH') == '1'
+        return not self.llm and os.environ.get('FOOOCUS_CPP_UNBATCH') == '1'
 
     @property
     def linear_i8(self):
         # Optional runtime INT8 quantization of the diffusion linear layers: weights and
         # activations rotate through a Hadamard matrix before the INT32-accumulated GEMM.
         # Orthogonal to the attention and spectrum experiments; image details may change.
-        return 'i8' if not self.z_image_llm and os.environ.get('FOOOCUS_CPP_LINEAR') == 'i8' else None
+        return 'i8' if not self.llm and os.environ.get('FOOOCUS_CPP_LINEAR') == 'i8' else None
 
     @property
     def unet_quant(self):
         # Optional load-time UNet-only weight quantization. The tensor rule leaves CLIP,
         # VAE and small precision-sensitive tensors untouched; conversion repeats on
         # every cold context. Quality changes, so this stays strictly opt-in.
-        type = None if self.z_image_llm else os.environ.get('FOOOCUS_CPP_QUANT')
+        type = None if self.llm else os.environ.get('FOOOCUS_CPP_QUANT')
         return type if type in ('q8_0', 'q6_K', 'q5_K', 'q4_K') else None
 
     def unet_quant_rules(self):
@@ -340,7 +354,7 @@ class RenderRequest:
     def speed_mode(self):
         # The portable experiments are limited to ordinary CUDA text jobs.
         if (os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda' or not self.reuse or self.trace_cfg
-                or self.z_image_llm or self.sd1 or not self.plain_text
+                or self.llm or self.sd1 or not self.plain_text
                 or self.batch_cfg or os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1'):
             return None
         mode = self.test_speed if self.test_speed is not None else os.environ.get('FOOOCUS_CPP_SPEED')
@@ -411,7 +425,7 @@ class RenderRequest:
 
     @property
     def kv_enabled(self):
-        return (not self.z_image_llm and os.environ.get('FOOOCUS_CPP_KV') == '1' and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
+        return (not self.llm and os.environ.get('FOOOCUS_CPP_KV') == '1' and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
                 and not self.sd1 and not self.split_sigmas and not self.xl_refiner and (self.trace_cfg or self.reuse) and self.plain_text and not self.batch_cfg and self.speed_mode is None
                 and os.environ.get('FOOOCUS_CPP_CONV_OFF') != '1')
 
@@ -458,7 +472,7 @@ class RenderRequest:
     def arguments(self):
         if self.sampler not in SAMPLERS:
             raise BackendError(f'Sampler {self.sampler} is unavailable in sd-cli. Select Fooocus to use it.')
-        if self.scheduler not in SCHEDULERS:
+        if self.split_backend != FLUX_KLEIN and self.scheduler not in SCHEDULERS:
             raise BackendError(f'Scheduler {self.scheduler} is unavailable in sd-cli. Select Fooocus to use it.')
         if self.sampler == 'ddim' and self.mask is not None:
             raise BackendError('For masked DDIM use Fooocus, or choose the separate CPP sampler ddim_trailing.')
@@ -469,14 +483,19 @@ class RenderRequest:
             raise BackendError('Invalid steps, seed, guidance scale or CLIP skip.')
         if self.init_image is None and not self.image_prompts and not self.prompt.strip():
             raise BackendError('Enter a prompt for stable-diffusion.cpp.')
-        if self.z_image_llm:
+        if self.references and self.split_backend != FLUX_KLEIN:
+            raise BackendError('Reference editing requires FLUX.2 Klein 4B.')
+        if self.split_backend or self.llm:
+            if self.split_backend not in SPLIT_BACKENDS or not self.llm:
+                raise BackendError('Choose a split model and its Qwen3 4B encoder.')
+            steps, scheduler = SPLIT_BACKENDS[self.split_backend]
             if (not self.vae or self.loras or self.negative or self.sd1 or self.xl_refiner or self.split_sigmas
                     or self.init_image is not None or self.mask is not None or self.image_prompts or self.fooocus
                     or self.ucache or self.trace_cfg or self.test_speed is not None or self.detail is not None
-                    or (self.sampler, self.scheduler, self.steps, self.cfg) != ('euler', 'normal', 8, 1.)):
-                raise BackendError('Use the Z-Image Turbo text-to-image recipe with Qwen3 and FLUX VAE.')
+                    or (self.sampler, self.scheduler, self.steps, self.cfg) != ('euler', scheduler, steps, 1.)):
+                raise BackendError(f'Use the {self.split_backend} recipe, Qwen3 4B and the matching VAE.')
             if self.width % 16 or self.height % 16:
-                raise BackendError('Z-Image Turbo requires width and height divisible by 16.')
+                raise BackendError(f'{self.split_backend} requires width and height divisible by 16.')
         extra = []
         if self.trace_cfg and compare_diagnostics():
             extra.extend(['--log-level', 'debug'])
@@ -538,7 +557,7 @@ class RenderRequest:
             extra.extend(['--cache-mode', 'spectrum', '--cache-option', options])
         if any(re.search(r'<\s*lora\s*:', p, re.I) for p in (self.prompt, self.negative)):
             raise BackendError('Select LoRAs in Models or use <lora:name:weight> on the first positive prompt line.')
-        sigmas = self.split_sigmas or custom_sigmas(self.scheduler, schedule_steps, self.sampler)
+        sigmas = self.sigmas(schedule_steps)
         if self.xl_refiner:
             if (self.sd1 or self.init_image is not None or self.image_prompts or self.ucache
                     or self.split_sigmas or self.test_speed is not None):
@@ -557,12 +576,14 @@ class RenderRequest:
         if self.sampler == 'tcd':
             extra.extend(['--eta', '0.3'])
         if sigmas is None:
-            extra.extend(['--scheduler', SCHEDULERS[self.scheduler]])
+            extra.extend(['--scheduler', self.cpp_scheduler])
         else:
             extra.extend(['--sigmas', ','.join(format(sigma, '.9g') for sigma in sigmas)])
-        if self.z_image_llm:
-            model_args = ['--diffusion-model', str(self.checkpoint.resolve()), '--llm', str(self.z_image_llm.resolve()),
+        if self.llm:
+            model_args = ['--diffusion-model', str(self.checkpoint.resolve()), '--llm', str(self.llm.resolve()),
                           '--offload-to-cpu']
+            for index in range(len(self.references)):
+                model_args.extend(['--ref-image', f'reference-{index}.png'])
         else:
             model_args = ['--model', str(self.checkpoint.resolve()), '--negative-prompt-file', 'negative.txt',
                           '--clip-skip', str(self.clip_skip)]
@@ -773,8 +794,8 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                    'Restart with Start-CPP.bat to use the standard CUDA path.')
         if process.returncode:
             if '--diffusion-model' in command:
-                raise BackendError(f'Z-Image Turbo failed (exit {process.returncode}). Check the Turbo model, '
-                                   'Qwen3 4B and FLUX VAE files. Try 1024 x 1024 and CPP tiled VAE.')
+                raise BackendError(f'CPP failed (exit {process.returncode}). Check the diffusion model, '
+                                   'Qwen3 4B and matching VAE files. Try 1024 x 1024 and CPP tiled VAE.')
             if 'refiner.dgl' in command:
                 raise BackendError(f'CPP SDXL refiner failed (exit {process.returncode}). '
                                    'Check that both checkpoints are full SDXL models and the LoRAs match.')
@@ -794,8 +815,9 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
     """Reuse a local context for supported jobs, with isolated CLI fallback."""
     cli = executable(cli)
     command = [str(cli), *request.arguments()]
-    if request.z_image_llm:
-        print('[CPP] Z-Image Turbo, Euler/discrete, 8 steps, CFG 1, CPU weight offload.', flush=True)
+    if request.llm:
+        print(f'[CPP] {request.split_backend}, Euler/{request.cpp_scheduler}, {request.steps} steps, '
+              f'CFG 1, CPU weight offload, {len(request.references)} reference(s).', flush=True)
     if request.cfg_cutoff:
         print(f'[CPP speed] CFG {request.cfg:g} for steps 1-{request.cfg_cutoff}, '
               f'positive only for {request.cfg_cutoff + 1}-{request.steps}.', flush=True)
@@ -827,7 +849,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                   'step than F16 with merged LoRAs.', flush=True)
     if request.spectrum_enabled:
         print(f'[CPP speed] {request.speed_label} requested. Image details may change.', flush=True)
-    elif not request.z_image_llm and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
+    elif not request.llm and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
         if request.trace_cfg:
             # Compare keeps the standard path so both engines run the same recipe.
             # The detail starter renders the speed variants side by side instead.
@@ -889,6 +911,10 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                           'a negative prompt, default VAE, UCache and tiling off.', flush=True)
                 (directory / 'prompt.txt').write_text(request.cli_prompt(), encoding='utf-8')
                 (directory / 'negative.txt').write_text(request.negative, encoding='utf-8')
+            for index, pixels in enumerate(request.references):
+                if cancelled():
+                    raise Cancelled()
+                Image.fromarray(pixels).save(directory / f'reference-{index}.png', compress_level=1)
             if request.init_image is not None:
                 # This lossless intermediate is read once by the local CLI.
                 Image.fromarray(request.init_image).save(directory / 'init.png', compress_level=0)

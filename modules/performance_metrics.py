@@ -231,8 +231,10 @@ def begin_generation(task):
 
         import args_manager
         label = getattr(args_manager.args, 'performance_run_label', 'default')
-        if hasattr(task, 'z_image_files'):
-            label = 'z-image-turbo-' + os.environ.get('FOOOCUS_CPP_DEVICE', 'cpp')
+        if hasattr(task, 'split_files'):
+            from modules.sd_cpp import FLUX_KLEIN
+            prefix = 'flux2-klein-4b-' if task.renderer == FLUX_KLEIN else 'z-image-turbo-'
+            label = prefix + os.environ.get('FOOOCUS_CPP_DEVICE', 'cpp')
         _state.metrics = GenerationMetrics(task, label)
         return _state.metrics
     except Exception as error:

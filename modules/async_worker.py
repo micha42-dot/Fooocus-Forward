@@ -167,11 +167,12 @@ class AsyncTask:
         if args_manager.args.sd_cpp:
             self.renderer = args.pop()
             self.cpp_ucache = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
-            self.cpp_tiled_vae = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE, sd_cpp.Z_IMAGE)
-            z_files = (args.pop(), args.pop(), args.pop())
-            if self.renderer == sd_cpp.Z_IMAGE:
-                from modules.sd_cpp_zimage import configure
-                configure(self, z_files)
+            self.cpp_tiled_vae = args.pop() and self.renderer in (sd_cpp.SD_CPP, sd_cpp.COMPARE, *sd_cpp.SPLIT_BACKENDS)
+            selections = {sd_cpp.Z_IMAGE: (args.pop(), args.pop(), args.pop()),
+                          sd_cpp.FLUX_KLEIN: (args.pop(), args.pop(), args.pop())}
+            if self.renderer in selections:
+                from modules.sd_cpp_split import configure
+                configure(self, selections[self.renderer])
         self.enhance_ctrls = []
         for _ in range(modules.config.default_enhance_tabs):
             enhance_enabled = args.pop()
@@ -742,7 +743,7 @@ def worker(queue):
                 if n != 'None':
                     d.append((f'LoRA {li + 1}', f'lora_combined_{li + 1}', f'{n} : {w}'))
 
-            if task.get('renderer') in (sd_cpp.SD_CPP, sd_cpp.Z_IMAGE):
+            if task.get('renderer') in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS):
                 d = [field for field in d if field[1] not in (
                     'sharpness', 'adm_guidance', 'adaptive_cfg', 'refiner_switch', 'refiner_swap_method')]
                 if 'cpp_switch' in task:
@@ -758,7 +759,7 @@ def worker(queue):
                     d.append(('Image operation', 'image_operation', task['image_operation']))
                     if 'strength' in task:
                         d.append(('Denoising strength', 'denoising_strength', task['strength']))
-            if task.get('renderer') == sd_cpp.Z_IMAGE:
+            if task.get('renderer') in sd_cpp.SPLIT_BACKENDS:
                 d = [field for field in d if field[1] not in ('clip_skip', 'refiner_model', 'tiled_detail_upscale')]
                 d.append(('Text encoder', 'text_encoder', task['text_encoder']))
             if task.get('detail_label'):
@@ -779,7 +780,7 @@ def worker(queue):
                     metadata_parser.set_data(
                         task['log_positive_prompt'], task['positive'],
                         task['log_negative_prompt'], task['negative'],
-                        sampling_steps, task.get('z_image_path', metadata_base_model), metadata_refiner_model,
+                        sampling_steps, task.get('split_model_path', metadata_base_model), metadata_refiner_model,
                         loras, async_task.vae_name)
             d.append(('Metadata Scheme', 'metadata_scheme',
                       async_task.metadata_scheme.value if metadata_parser is not None else False))
@@ -1828,15 +1829,15 @@ def worker(queue):
                 or parse_composition(async_task.composition)['enabled']):
             raise sd_cpp.BackendError('Use a local model and disable boxes.')
         from modules import sd_cpp_sd1
-        z_image = async_task.renderer == sd_cpp.Z_IMAGE
+        split_backend = async_task.renderer if async_task.renderer in sd_cpp.SPLIT_BACKENDS else None
         llm = vae = None
-        if z_image:
-            from modules.sd_cpp_zimage import resolve
-            if async_task.input_image_checkbox or async_task.enhance_checkbox:
-                raise sd_cpp.BackendError('Z-Image Turbo supports text to image. Turn off Input Image and Enhance.')
+        refs = ()
+        if split_backend:
+            from modules.sd_cpp_split import references, resolve
+            refs = references(async_task)
             if '<lora:' in async_task.prompt.lower():
-                raise sd_cpp.BackendError('Remove inline LoRAs for Z-Image Turbo.')
-            model, llm, vae = resolve(modules.config, async_task.z_image_files)
+                raise sd_cpp.BackendError(f'Remove inline LoRAs for {split_backend}.')
+            model, llm, vae = resolve(modules.config, async_task.split_files, split_backend)
             sd1, refiner = False, None
             performance_metrics.update_workload(text_encoder=llm.name, clip_skip=None, refiner_swap=None)
         else:
@@ -1866,7 +1867,7 @@ def worker(queue):
                 async_task.warn('Fooocus V2 prompt expansion is skipped for Compare and SD 1.5 base models.')
         if compare:
             async_task.image_number = 1
-        if not z_image and async_task.vae_name != flags.default_vae:
+        if not split_backend and async_task.vae_name != flags.default_vae:
             vae = sd_cpp.resolve_vae(async_task.vae_name, modules.config.path_vae)
         stages = []
         upload = async_task.input_image_checkbox and async_task.current_tab == 'enhance'
@@ -1879,6 +1880,8 @@ def worker(queue):
             if not stages or async_task.enhance_input_image is None:
                 raise sd_cpp.BackendError('Upload an image and enable Enhance.')
             async_task.image_number = 1
+        elif refs:
+            performance_metrics.update_workload(image_operation='FLUX.2 edit', references=len(refs))
         elif async_task.input_image_checkbox and async_task.current_tab == 'ip':
             from modules import sd_cpp_ip
             progressbar(async_task, 0, 'Preparing local Image Prompt ...')
@@ -1936,7 +1939,8 @@ def worker(queue):
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
-            loras=adapters, vae=vae, z_image_llm=llm, image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
+            loras=adapters, vae=vae, llm=llm, split_backend=split_backend, references=refs,
+            image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
             sd1=sd1, trace_cfg=compare, reuse=(not async_task.input_image_checkbox or reuse_edit) and not (
                 compare or async_task.enhance_checkbox or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
             for t in tasks]
@@ -2066,9 +2070,11 @@ def worker(queue):
                             image = render_cpp_pass(async_task, cli, request, edit, start, span, label)
                         if refiner:
                             task.update(cpp_switch=switch, cpp_refiner=bridge)
-                        task.update(sampling_steps=steps, renderer=sd_cpp.Z_IMAGE if z_image else sd_cpp.SD_CPP)
-                        if z_image:
-                            task.update(z_image_path=str(model), text_encoder=llm.name)
+                        task.update(sampling_steps=steps, renderer=split_backend or sd_cpp.SD_CPP)
+                        if refs:
+                            task['image_operation'] = f'FLUX.2 edit ({len(refs)} references)'
+                        if split_backend:
+                            task.update(split_model_path=str(model), text_encoder=llm.name)
                         if request.speed_mode:
                             task['cpp_speed'] = (f'CFG through step {request.cfg_cutoff}/{steps}, then CFG 1'
                                                  if request.cfg_cutoff else request.speed_label)
@@ -2742,7 +2748,7 @@ def worker(queue):
     @torch.no_grad()
     @torch.inference_mode()
     def run_generation(job):
-        if not job.base_model_name and job.renderer != sd_cpp.Z_IMAGE:
+        if not job.base_model_name and job.renderer not in sd_cpp.SPLIT_BACKENDS:
             raise sd_cpp.BackendError('Select a base model under Advanced > Models before generating.')
         if job.renderer != sd_cpp.SD_CPP and job.sampler_name in sd_cpp.SAMPLERS and job.sampler_name not in flags.sampler_list:
             raise sd_cpp.BackendError(f'Select stable-diffusion.cpp to use the CPP-only sampler {job.sampler_name}.')
@@ -2756,7 +2762,7 @@ def worker(queue):
             classic.render(task, modules.config, args_manager.args, manager)
 
         backend = {sd_cpp.NATIVE: handler, sd_cpp.ADVANCED: advanced, sd_cpp.SD_CPP: sd_cpp_handler,
-                   sd_cpp.COMPARE: sd_cpp_handler, sd_cpp.Z_IMAGE: sd_cpp_handler}.get(job.renderer)
+                   sd_cpp.COMPARE: sd_cpp_handler, **dict.fromkeys(sd_cpp.SPLIT_BACKENDS, sd_cpp_handler)}.get(job.renderer)
         if backend is None:
             raise sd_cpp.BackendError('Unknown generation backend.')
         manager = ldm_patched.modules.model_management
@@ -2765,7 +2771,7 @@ def worker(queue):
                 return
             manager.interrupt_current_processing(False)
             job.processing = True
-        if (job.renderer not in (sd_cpp.SD_CPP, sd_cpp.Z_IMAGE) or job.input_image_checkbox or job.enhance_checkbox
+        if (job.renderer not in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS) or job.input_image_checkbox or job.enhance_checkbox
                 or job.black_out_nsfw or modules.config.default_black_out_nsfw):
             sd_cpp.session.release()
         if job.renderer != sd_cpp.ADVANCED:

@@ -1,11 +1,42 @@
-# Local SDXL, SD 1.5 and Z-Image Turbo backends
+# Local SDXL, SD 1.5, FLUX.2 Klein 4B and Z-Image Turbo backends
 
-`run.bat` starts classic Fooocus. The Windows CPP starter selects CUDA by default.
+`Start-CPP.bat` starts the Windows CUDA build. Select Fooocus for the embedded classic engine.
 Starting without `--sd-cpp`
 keeps the existing model preload and hides the selector. The runtime ZIPs reuse the existing Python
 installation and model folders. With `--sd-cpp`, Forward initializes the embedded diffusion
 pipeline and applies its sampler patches on the first **Fooocus** or **Compare SDXL** job.
 PyTorch is still required for GPU memory management and auxiliary operations.
+
+## FLUX.2 Klein 4B (CPP, experimental)
+
+Open **Start-CPP.bat → Advanced → Models → Generation backend → FLUX.2 Klein 4B (CPP)**.
+Use the distilled 4B model. Klein Base, the 9B variants and FLUX.2 Dev require other settings.
+This mode runs locally without API keys. Place these files under `Fooocus/models/` or your shared
+model root before launching. Preserve the filenames.
+
+| Folder | Suggested file for 8 GB VRAM | Download |
+| --- | --- | --- |
+| `diffusion_models/` | [flux-2-klein-4b-Q4_0.gguf](https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/blob/main/flux-2-klein-4b-Q4_0.gguf) | 2.46 GB |
+| `text_encoders/` | [Qwen3-4B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3-4B-GGUF/blob/main/Qwen3-4B-Q4_K_M.gguf) | 2.50 GB |
+| `vae/` | [flux2-vae.safetensors](https://huggingface.co/Comfy-Org/flux2-klein-4B/blob/main/split_files/vae/flux2-vae.safetensors) | 0.34 GB |
+
+Alternatively use [Comfy-Org split weights](https://huggingface.co/Comfy-Org/flux2-klein-4B/tree/main/split_files)
+with `flux-2-klein-4b.safetensors` and `qwen_3_4b.safetensors`. That full text encoder is identical
+to the one in Comfy-Org's Z-Image Turbo repository. For GGUF, use standard Qwen3 4B for Klein.
+The Instruct-2507 encoder recommended for Z-Image and the 16-channel FLUX.1 VAE are excluded.
+Klein requires the 32-channel FLUX.2 VAE. **Refresh All Files** rescans existing folders.
+
+Start with a positive prompt and one 1024 × 1024 image. The [CPP recipe](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/dgl-templates/flux2/flux2-klein-4b-txt2img.dgl)
+uses four Euler steps, the flux2 scheduler and CFG 1. Weights are staged from system RAM.
+Text jobs can reuse the runtime, and **CPP tiled VAE** can reduce peak decode memory.
+Keep dimensions divisible by 16. Turn off Enhance, boxes and online translation.
+Negative prompts, SD styles, expansion, LoRAs, refiners and SDXL speed options are inactive.
+
+For an edit, enable **Input Image → Image Prompt** and use one to four **ImagePrompt**
+references. Describe the change in the main prompt and select the output aspect ratio.
+The CLI receives temporary RGB copies resized to roughly one megapixel at most, with no SDXL
+IP-Adapter. Stop At and Weight do not apply. Reference edits reload weights for each image.
+Start with one reference on smaller GPUs. Masked editing and FaceSwap remain SD workflows.
 
 ## Z-Image Turbo (CPP, experimental)
 

@@ -41,6 +41,23 @@ class TestReleaseAssets(unittest.TestCase):
                         self.assertIn(f'BACKEND={backend}"\r\n'.encode(), result.read(name))
             self.assertTrue(packaged['cuda'].isdisjoint(packaged['vulkan']))
 
+    def test_forward_release_pins_runtime_and_ignores_old_starters(self):
+        from tools import build_release
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'pinned.zip'
+            files = {'cuda/sd-cli.exe', 'cuda/ggml-cuda.dll', 'cuda/stable-diffusion.dll',
+                     'cuda/stable-diffusion.cpp.txt'}
+            with ZipFile(source, 'w') as archive:
+                for name in files | {'Start-CUDA.bat', 'test_cuda.py', 'cuda/other.exe'}:
+                    archive.writestr(name, b'file')
+            with ZipFile(Path(temporary) / 'out.zip', 'w') as archive:
+                with self.assertRaises(ValueError):
+                    build_release.add_cuda(archive, '', source)
+                with patch.object(build_release, 'CUDA_SHA256', hashlib.sha256(source.read_bytes()).hexdigest()):
+                    build_release.add_cuda(archive, '', source)
+                self.assertEqual(set(archive.namelist()), files)
+            self.assertEqual(set(build_release.LAUNCHERS), {'Start-CPP.bat', 'Start-CPP-Legacy.bat'})
+
     def test_conflict_preserves_existing_release_and_allows_retry(self):
         assets = {'source.zip': b'source', 'windows.zip': b'windows', 'RELEASE-NOTES.md': b'notes',
                   'BUILD-INFO.json': b'new info'}

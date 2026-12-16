@@ -197,7 +197,7 @@ class CppModels(unittest.TestCase):
         return job, env
 
     def test_worker_z_image_separate_weights_and_metadata(self):
-        from modules import sd_cpp_zimage
+        from modules import sd_cpp_split
         job, env = self.worker()
         job.renderer = sd_cpp.Z_IMAGE
         job.style_selections = ['V2']
@@ -209,9 +209,9 @@ class CppModels(unittest.TestCase):
         vae = self.root / 'ae.safetensors'
         job.refiner_model_name = self.sd1.name
         with patch.dict(sys.modules, {'modules.guidance': SimpleNamespace(GUIDANCE_STANDARD='Standard')}):
-            sd_cpp_zimage.configure(job, (self.base.name, llm.name, vae.name))
+            sd_cpp_split.configure(job, (self.base.name, llm.name, vae.name))
         env['prepare_prompt_tasks'].return_value[0][0]['negative'] = ['']
-        with patch.object(sd_cpp_zimage, 'resolve', return_value=(self.base, llm, vae)), \
+        with patch.object(sd_cpp_split, 'resolve', return_value=(self.base, llm, vae)), \
                 patch.object(sd_cpp, 'render', return_value=np.zeros((64, 64, 3), np.uint8)) as render, \
                 patch.object(sd_cpp, 'report_vram'), patch.object(sd_cpp, 'local_checkpoint') as sd:
             env['sd_cpp_handler'](job)
@@ -219,7 +219,7 @@ class CppModels(unittest.TestCase):
             self.assertEqual(job.refiner_model_name, 'None')
             self.assertEqual((job.loras, job.style_selections, job.negative_prompt), ([], [], ''))
             request = render.call_args.args[1]
-            self.assertEqual((request.z_image_llm, request.vae), (llm, vae))
+            self.assertEqual((request.llm, request.vae), (llm, vae))
             self.assertEqual((request.steps, request.cfg, request.sampler, request.scheduler), (8, 1, 'euler', 'normal'))
             self.assertTrue(request.vae_tiling)
             self.assertFalse(request.ucache)
@@ -227,11 +227,34 @@ class CppModels(unittest.TestCase):
             task = env['save_and_log'].call_args.args[3]
             self.assertEqual(task['renderer'], sd_cpp.Z_IMAGE)
             self.assertEqual(task['text_encoder'], llm.name)
-            self.assertEqual(task['z_image_path'], str(self.base))
+            self.assertEqual(task['split_model_path'], str(self.base))
             for change in (dict(input_image_checkbox=True), dict(enhance_checkbox=True), dict(prompt='<lora:test:1>')):
                 with self.assertRaises(sd_cpp.BackendError):
                     env['sd_cpp_handler'](SimpleNamespace(**(vars(job) | change)))
             render.assert_called_once()
+
+    def test_worker_klein_uses_native_references_without_sd_adapters(self):
+        from modules import sd_cpp_split
+        job, env = self.worker()
+        job.renderer = sd_cpp.FLUX_KLEIN
+        job.input_image_checkbox, job.current_tab = True, 'ip'
+        image = np.zeros((64, 64, 3), np.uint8)
+        job.cn_tasks = {'ImagePrompt': [(image, .5, .6)]}
+        paths = (self.root / 'flux-2-klein-4b.gguf', self.root / 'Qwen3-4B.gguf', self.root / 'flux2-vae.safetensors')
+        with patch.dict(sys.modules, {'modules.guidance': SimpleNamespace(GUIDANCE_STANDARD='Standard')}):
+            sd_cpp_split.configure(job, tuple(p.name for p in paths))
+        env['prepare_prompt_tasks'].return_value[0][0]['negative'] = ['']
+        with patch.object(sd_cpp_split, 'resolve', return_value=paths) as resolve, \
+                patch.object(sd_cpp, 'render', return_value=image) as render, patch.object(sd_cpp, 'report_vram'):
+            env['sd_cpp_handler'](job)
+            resolve.assert_called_once_with(env['modules'].config, job.split_files, sd_cpp.FLUX_KLEIN)
+            req = render.call_args.args[1]
+            self.assertFalse(req.can_reuse)
+            self.assertIn('--ref-image', req.arguments())
+            self.assertEqual((req.steps, req.scheduler), (4, 'flux2'))
+            task = env['save_and_log'].call_args.args[3]
+            self.assertEqual(task['renderer'], sd_cpp.FLUX_KLEIN)
+            self.assertIn('FLUX.2 edit', task['image_operation'])
 
     def test_worker_stops_at_bridge(self):
         job, env = self.worker()

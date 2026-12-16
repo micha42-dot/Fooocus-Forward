@@ -84,7 +84,7 @@ class TestSession(unittest.TestCase):
         vae = root / 'ae.safetensors'
         encoder.touch()
         vae.touch()
-        req = replace(self.req, z_image_llm=encoder, vae=vae, steps=8, cfg=1., sampler='euler',
+        req = replace(self.req, split_backend=sd_cpp.Z_IMAGE, llm=encoder, vae=vae, steps=8, cfg=1., sampler='euler',
                       negative='', scheduler='normal', clip_skip=1)
         preview = Mock()
         self.draw(req, preview=preview)

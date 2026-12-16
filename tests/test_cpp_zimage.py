@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 from safetensors.numpy import save_file
 
-from modules import sd_cpp, sd_cpp_zimage as turbo
+from modules import sd_cpp, sd_cpp_split as turbo
 from modules.sd_cpp_session import prepare
 
 
@@ -36,7 +36,7 @@ class Turbo(unittest.TestCase):
             path.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 1, 0) + bytes(64))
         save_file({'decoder.conv_in.weight': np.zeros((1, 16, 1, 1), np.float32)}, str(self.vae))
         self.req = sd_cpp.RenderRequest(self.model, 'local tree', '', 64, 80, 31, 8, 1., 'euler', 'normal',
-                                        1, vae=self.vae, reuse=True, z_image_llm=self.encoder)
+                                        1, vae=self.vae, reuse=True, split_backend=sd_cpp.Z_IMAGE, llm=self.encoder)
 
     def test_discovery_and_split_weights(self):
         for name in ('z_image_bf16.safetensors', 'z_image_turbo_patch_lora.safetensors', 'other.gguf'):
@@ -142,10 +142,16 @@ class Turbo(unittest.TestCase):
                 exec(compile(controls, '<controls>', 'exec'), inputs)
                 return env['AsyncTask'](inputs['ctrls'][1:])
             z = task(sd_cpp.Z_IMAGE)
-            self.assertEqual(list(z.z_image_files), self.names)
+            self.assertEqual(list(z.split_files), self.names)
             self.assertEqual((z.steps, z.cfg_scale, z.composition), (8, 1., 'boxes'))
             self.assertTrue(z.cpp_tiled_vae)
             self.assertFalse(z.cpp_ucache)
+            inputs.update(flux_model='flux-2-klein-4b.gguf', flux_encoder='qwen_3_4b.safetensors',
+                          flux_vae='flux2-vae.safetensors')
+            flux = task(sd_cpp.FLUX_KLEIN)
+            self.assertEqual(flux.split_files, (inputs['flux_model'], inputs['flux_encoder'], inputs['flux_vae']))
+            self.assertEqual((flux.steps, flux.scheduler_name, flux.composition), (4, 'flux2', 'boxes'))
+            self.assertEqual(task(sd_cpp.Z_IMAGE).steps, 8)
             sd = task(sd_cpp.SD_CPP)
             self.assertEqual((sd.steps, sd.cfg_scale, sd.composition), (30, 4., 'boxes'))
             self.assertEqual((sd.sampler_name, sd.scheduler_name), ('dpmpp_2m_sde_gpu', 'karras'))

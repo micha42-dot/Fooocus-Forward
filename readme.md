@@ -1,6 +1,6 @@
 ## Fooocus Forward
 
-Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.9.4 Experimental, based on mashb1t's Fooocus 1-Up Edition. It pairs the classic Fooocus workflow with an experimental [local SDXL backend](docs/local-backends.md). The Windows CPP launcher uses CUDA 12 by default. Vulkan is available separately.
+Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.9.4 Experimental, based on mashb1t's Fooocus 1-Up Edition. It pairs the classic Fooocus workflow with an experimental [local CPP backend for SDXL, SD 1.5, FLUX.2 Klein 4B and Z-Image Turbo](docs/local-backends.md). The Windows CPP launcher uses CUDA 12 by default. Vulkan is available separately.
 
 ### Features inherited from Fooocus Advanced
 
@@ -22,32 +22,31 @@ Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.
 
 ### Windows installation
 
-For a source checkout, use your existing Fooocus Python environment. From the repository root, run `python launch.py --disable-model-download` with a local checkpoint. See [local backends](docs/local-backends.md) for the CPP launch options.
-
-For a portable build, keep the existing Windows launchers and compatible `python_embeded` environment next to the `Fooocus` source folder. The [Python Embedded archive from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) is also compatible.
+For the Windows CUDA 12 package, reuse your compatible Fooocus Python environment.
+The [Python Embedded archive from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) is also compatible.
 
 ```text
 Fooocus Forward/
 |-- Fooocus/
 |   |-- launch.py
-|   |-- models/
 |   `-- modules/
+|-- cuda/
 |-- python_embeded/
 |   `-- python.exe
-|-- run.bat
-|-- run_anime.bat
-|-- run_realistic.bat
-`-- run_no_download.bat
+|-- test_cuda.py
+|-- Start-CPP.bat
+`-- Start-CPP-Legacy.bat
 ```
 
-Keep the folder names exactly as shown. The spelling `python_embeded` is intentional and is expected by the Windows launchers.
+Put the absolute path to your existing models directory in `Modellordner.txt` next to
+`Start-CPP.bat`, or supply `Fooocus/models`. Run `Start-CPP.bat --check` to check CUDA.
+Open `Start-CPP.bat` and choose **Advanced → Models → Generation backend**.
+`Start-CPP-Legacy.bat` disables the experimental SDXL speed options. The portable launcher
+uses the existing Python installation and disables automatic model downloads.
 
-You can also use 64-bit Python 3.12. In the directory containing `run.bat`, run `py -3.12 -m venv .venv`
-and `.venv\Scripts\python.exe -m pip install packaging==24.1`. The Windows launchers can use this environment.
-
-Start Fooocus Forward with `run.bat`. On its first launch, Fooocus checks the bundled Python environment, installs missing dependencies, and may download the default model. Use `run_no_download.bat` to prevent all automatic model downloads; in that mode, place an SDXL checkpoint in `Fooocus/models/checkpoints` before starting.
-
-For local development builds with [experimental SDXL support in stable-diffusion.cpp](docs/local-backends.md), use `Start-CPP.bat` for CUDA 12. Vulkan is packaged separately. Both reuse your existing Fooocus Python environment.
+See [local backends](docs/local-backends.md) for the FLUX.2 Klein 4B and Z-Image Turbo
+model files. To run a source checkout with installed dependencies and a local SD checkpoint,
+use `python launch.py --disable-model-download`.
 
 ### External API models
 

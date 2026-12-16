@@ -54,8 +54,8 @@ def identity(path):
 
 
 def prepare(library, req, preview, mmap):
-    from modules.sd_cpp import (SAMPLERS, SCHEDULERS, UCACHE_THRESHOLD, UCACHE_START, UCACHE_END,
-                                VAE_TILE_SIZE, VAE_TILE_OVERLAP, custom_sigmas)
+    from modules.sd_cpp import (SAMPLERS, UCACHE_THRESHOLD, UCACHE_START, UCACHE_END,
+                                VAE_TILE_SIZE, VAE_TILE_OVERLAP)
 
     context = {'model_path': str(req.checkpoint.resolve()), 'run_once': False, 'enable_mmap': mmap}
     if req.vae:
@@ -64,9 +64,9 @@ def prepare(library, req, preview, mmap):
     image = {'width': req.width, 'height': req.height, 'seed': req.seed, 'clip_skip': req.clip_skip,
              'prompt': req.prompt, 'negative_prompt': req.negative, 'sample.method': SAMPLERS[req.sampler],
              'sample.steps': schedule_steps, 'sample.guidance.txt_cfg': float(req.cfg)}
-    if req.z_image_llm:
+    if req.llm:
         context['diffusion_model_path'] = context.pop('model_path')
-        context.update(llm_path=str(req.z_image_llm.resolve()), params_backend='*=cpu')
+        context.update(llm_path=str(req.llm.resolve()), params_backend='*=cpu')
         image.pop('clip_skip')
         image.pop('negative_prompt')
     if req.init_image is not None:
@@ -113,16 +113,16 @@ def prepare(library, req, preview, mmap):
         image['sample.args'] = sample_args
     if req.sampler == 'tcd':
         image['sample.eta'] = .3
-    levels = req.split_sigmas or custom_sigmas(req.scheduler, schedule_steps, req.sampler)
+    levels = req.sigmas(schedule_steps)
     if levels is None:
-        image['sample.scheduler'] = SCHEDULERS[req.scheduler]
+        image['sample.scheduler'] = req.cpp_scheduler
     else:
         image['sample.sigmas'] = levels
     key = (identity(library), identity(req.checkpoint), identity(req.vae) if req.vae else None,
            tuple((identity(path), weight) for path, weight in req.loras), mmap, context.get('attn_type'),
            context.get('conv_direct_mode'), context.get('linear_type'), context.get('tensor_type_rules'),
            context.get('batched_cfg'), req.detail, req.test_speed is not None,
-           identity(req.z_image_llm) if req.z_image_llm else None)
+           req.split_backend, identity(req.llm) if req.llm else None)
     return key, dict(context=context, image=image, preview=req.preview_interval if preview else 0,
                      masked=req.mask is not None)
 

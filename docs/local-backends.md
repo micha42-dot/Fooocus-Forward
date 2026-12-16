@@ -3,7 +3,49 @@
 `run.bat` starts classic Fooocus. The Windows CPP starter selects CUDA by default.
 Starting without `--sd-cpp`
 keeps the existing model preload and hides the selector. The runtime ZIPs reuse the existing Python
-installation and model folders.
+installation and model folders. With `--sd-cpp`, Forward initializes the embedded diffusion
+pipeline and applies its sampler patches on the first **Fooocus** or **Compare SDXL** job.
+PyTorch is still required for GPU memory management and auxiliary operations.
+
+## Optional Fooocus Advanced 0.9.4 (experimental)
+
+Start Forward with `Start-CPP.bat`. Under **Generation backend**, choose **Fooocus Advanced 0.9.4**
+and generate a local SDXL or SD 1.5 image. The first job fetches the source archive (about 4.7 MB)
+from [the pinned Advanced revision](https://github.com/micha42-dot/Fooocus_Advanced/tree/5ba643c835a4aa7ce8759c275081d812bfd47e6c).
+Forward verifies the combined SHA-256 of the required paths and contents before use.
+The ZIP remains under `Fooocus/cache/classic/` for offline restarts. A corrupt cache or a
+different revision is rejected. To use a clean, matching local checkout instead, set
+`FOOOCUS_CLASSIC_PATH` to its absolute folder containing `args_manager.py` before launch.
+A configured local source never falls back to a download.
+
+Forward runs the verified files with the existing Python interpreter and installed dependencies.
+No second UI starts. Models, LoRAs, temp and outputs use Forward's configured locations.
+Automatic model downloads are disabled. The original engine can require local supporting files
+such as Fooocus V2 expansion for SDXL even when a style is disabled.
+Forward passes its style definitions, LoRA limit, VRAM policy, attention settings, SAM 3
+endpoint and tiled upscale batch size to Advanced. Refreshing the file list in Forward
+refreshes the running child on the next job. If a batch fails, the gallery keeps its
+completed images even when intermediate results are hidden. The original PyTorch and
+safetensors loaders leave the shared model files in place on load errors.
+
+Successive Advanced jobs share the child. Its idle timeout follows `FOOOCUS_CPP_IDLE`
+(default 60 seconds, range 15 to 900). Verified model hashes persist under
+`Fooocus/cache/classic/hash_cache.txt` across process restarts. Starting a job with another
+backend closes the child before loading the next renderer. The original **Fooocus** option and **Compare SDXL** still use
+the embedded reference. The latter preserves shared prepared prompts for a controlled comparison.
+`Start-CPP-Legacy.bat` continues to run unoptimized CPP.
+
+For a hardware check, use one fixed seed and checkpoint, then run Advanced twice and CPP once.
+Check previews, Skip in a series, Stop, output paths and console memory readings. Repeat with
+an SD 1.5 base and a compatible LoRA, then test SDXL with an SD 1.5 refiner. Compare the same
+settings with **Fooocus** before retiring the embedded reference. Advanced timings use
+the `advanced-0.9.4` run label. Total time now includes initial source verification, download if
+needed, process startup and first checkpoint load. Look for `advanced_startup` on a cold job
+and `advanced_dispatch` on a warm job. Compare warm jobs separately.
+
+The CPP detail ladder always uses Spectrum Light, even if the regular profile is Medium
+or Bold. A detail run requires the runtime to confirm the requested SageAttention or INT8
+mode when creating the context. Individual layers may still use the runtime's fallback.
 
 ## Check a local executable
 

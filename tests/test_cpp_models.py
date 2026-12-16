@@ -38,6 +38,50 @@ class CppModels(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_skip_at_any_base_and_stage_accounting(self):
+        for skipped in range(3):
+            with self.subTest(skipped=skipped):
+                job, env = self.worker()
+                job.image_number = 3
+                tasks = [dict(positive=['tree'], negative=['fog'], task_seed=42+i) for i in range(3)]
+                env['prepare_prompt_tasks'].return_value = (tasks, [], True)
+
+                def render(cli, req, *args, **kwargs):
+                    if not req.sd1 and req.seed == 42 + skipped:
+                        job.last_stop = 'skip'
+                        raise sd_cpp.Cancelled()
+                    return np.zeros((64, 64, 3), np.uint8)
+
+                with patch.object(sd_cpp, 'local_checkpoint', side_effect=[(self.base, False), (self.sd1, True)]), \
+                        patch.object(sd_cpp, 'render', side_effect=render), patch.object(sd_cpp, 'report_vram'):
+                    env['sd_cpp_handler'](job)
+                saved = [call.args[3]['task_seed'] for call in env['save_and_log'].call_args_list]
+                self.assertEqual(saved, [42+i for i in range(3) if i != skipped])
+                self.assertFalse(job.last_stop)
+                stages = env['performance_metrics'].record_stage.call_args_list
+                self.assertGreaterEqual(sum(c.args[0] == 'sd_cpp' for c in stages), 5)
+
+    def test_bridge_spills_and_closes(self):
+        image = np.full((32, 32, 3), 123, dtype=np.uint8)
+        with sd_cpp_sd1.Bridge(image.nbytes) as bridge:
+            bridge[0] = bridge[2] = image
+            self.assertIs(bridge.pop(0), image)
+            self.assertIsNone(bridge.pop(1))
+            np.testing.assert_array_equal(bridge.pop(2), image)
+        self.assertTrue(bridge.spill.closed)
+
+    def test_attention_without_profiling_and_joint_script(self):
+        from modules.sd_cpp_sdxl import refiner_program
+        engine = Engine.__new__(Engine)
+        engine.profile = False
+        for mode, name in [('int8', 'INT8 attention'), ('sage', 'SageAttention')]:
+            engine.stats = {}
+            engine._log(2, f'Using {name} in the diffusion model'.encode(), None)
+            self.assertTrue(engine.stats[mode])
+            with patch.dict(os.environ, FOOOCUS_CPP_SPEED=mode + '-spectrum'):
+                req = replace(self.req, xl_refiner=self.sd1, xl_switch=24)
+                self.assertEqual(refiner_program(req, False).count(f'attn_type = "{mode}"'), 2)
+
     def test_header_checks(self):
         attn = 'model.diffusion_model.input_blocks.1.1.attn2.to_k.weight'
         data = {attn: 768, 'first_stage_model.decoder.x': 1, 'cond_stage_model.transformer.x': 1}

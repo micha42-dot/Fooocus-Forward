@@ -116,6 +116,14 @@ class TestSpeed(unittest.TestCase):
                 self.assertNotIn('--attn-type', req.arguments())
                 self.assertNotIn('--cache-mode', req.arguments())
 
+    def test_actual_spectrum_label_and_controlled_ladder(self):
+        for profile in ('medium', 'bold'):
+            with patch.dict(os.environ, FOOOCUS_CPP_SPEED='sage-spectrum', FOOOCUS_CPP_SPECTRUM=profile):
+                self.assertEqual(self.req.speed_label, 'SageAttention + Spectrum ' + profile.title())
+                detail = replace(self.req, test_speed='sage-spectrum')
+                self.assertEqual(detail.speed_label, 'SageAttention + Spectrum Light')
+                self.assertAlmostEqual(detail.spectrum_options()['stop'], .666667)
+
     def test_every_speed_mode_has_a_label(self):
         # async_worker keys task['cpp_speed'] by speed_mode and crashed once
         # on a missing entry; cfg60 reports through cfg_cutoff and needs none.

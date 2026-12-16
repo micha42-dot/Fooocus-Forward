@@ -9,7 +9,8 @@ def literal(value):
 
 
 def unet_loader(req, path):
-    options = ', attn_type = "int8"' if req.diffusion_attention == 'int8' else ''
+    attention = req.diffusion_attention
+    options = f', attn_type = {literal(attention)}' if attention else ''
     return f'load_unet({literal(path.resolve().as_posix())}{options})'
 
 

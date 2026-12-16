@@ -333,10 +333,14 @@ class Session:
                                 print(f'[Detail] Filter applications={hits}', flush=True)
                                 if bool(hits) != bool(req.detail):
                                     raise BackendError('The CPP detail filter did not match the selected variant.')
-                            if first and req.diffusion_attention == 'int8' and not info.get('int8'):
-                                raise BackendError('INT8 was not confirmed by the CUDA runtime.')
+                            attention = req.diffusion_attention
+                            if first and attention and not info.get(attention):
+                                name = {'sage': 'SageAttention', 'int8': 'INT8'}[attention]
+                                raise BackendError(f'{name} was not confirmed by the CUDA runtime.')
                             if req.spectrum_enabled and not info.get('spectrum_skipped'):
                                 raise BackendError('The runtime did not confirm any Spectrum forecasts.')
+                        if first and req.diffusion_attention and req.test_speed is None and not info.get(req.diffusion_attention):
+                            warn(f'CPP could not confirm {req.diffusion_attention} attention for this context.')
                         if req.spectrum_enabled:
                             from modules.sd_cpp_helper import report_spectrum
                             report_spectrum(info)

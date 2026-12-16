@@ -1,5 +1,82 @@
 /* based on https://github.com/AUTOMATIC1111/stable-diffusion-webui/blob/v1.6.0/style.css */
 
+/* Forward: keep Gradio's layout and control dimensions. */
+.gradio-container {
+  --forward-accent: #116b78;
+  --forward-hover: #0c5965;
+  --forward-text: #095b67;
+  --forward-tint: #e4f3f5;
+  --forward-track: #e2e8ee;
+  --forward-stop: #a42e38;
+}
+
+.dark .gradio-container,
+.gradio-container.dark,
+.gradio-container .dark {
+  --forward-accent: #62c6d1;
+  --forward-hover: #82d6df;
+  --forward-text: #99e2eb;
+  --forward-tint: #193840;
+  --forward-track: #343e4c;
+  --forward-stop: #ffa8ad;
+}
+
+gradio-app .gradio-container {
+  --button-small-radius: 5px;
+  --button-large-radius: 5px;
+  --checkbox-label-background-fill-selected: var(--forward-tint);
+  --checkbox-label-text-color-selected: var(--forward-text);
+  --checkbox-background-color-selected: #116b78;
+  --checkbox-border-color-selected: #116b78;
+  --input-border-color-focus: var(--forward-accent);
+  --slider-color: var(--forward-accent);
+}
+
+.gradio-container .tab-nav button.selected {
+  color: var(--forward-text);
+  box-shadow: inset 0 2px var(--forward-accent);
+}
+
+#generate_button {
+  background: var(--forward-accent);
+  border-color: var(--forward-accent);
+  color: white;
+  box-shadow: none;
+}
+
+.dark #generate_button {
+  color: #0b2228;
+}
+
+#generate_button:hover:enabled {
+  background: var(--forward-hover);
+  border-color: var(--forward-hover);
+}
+
+#skip_button, #load_parameter_button, #reset_button {
+  background: var(--forward-tint);
+  color: var(--forward-text);
+}
+
+#stop_button {
+  background: var(--background-fill-primary);
+  color: var(--forward-stop);
+}
+
+:is(#skip_button, #load_parameter_button, #reset_button, #stop_button):hover:enabled {
+  border-color: currentColor;
+}
+
+.gradio-container :is(.type_row, .type_row_half, .tab-nav button):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
+}
+
+:is(#positive_prompt, #negative_prompt, #inpaint_additional_prompt) textarea:focus {
+  border-color: var(--forward-accent);
+  box-shadow: inset 0 0 0 1px var(--forward-accent);
+}
+
 .model_info_button {
   align-self: flex-end;
   flex: 0 0 22px !important;
@@ -98,8 +175,8 @@
 }
 
 .loader {
-  border: 8px solid #f3f3f3; /* Light grey */
-  border-top: 8px solid #3498db; /* Blue */
+  border: 8px solid var(--forward-track);
+  border-top: 8px solid var(--forward-accent);
   border-radius: 50%;
   width: 30px;
   height: 30px;
@@ -116,7 +193,7 @@ progress {
   appearance: none; /* Remove default styling */
   height: 20px; /* Set the height of the progress bar */
   border-radius: 5px; /* Round the corners of the progress bar */
-  background-color: #f3f3f3; /* Light grey background */
+  background-color: var(--forward-track);
   width: 100%;
   vertical-align: middle !important;
 }
@@ -129,12 +206,16 @@ progress {
 }
 
 /* Set the color of the progress bar fill */
+progress::-webkit-progress-bar {
+  background-color: var(--forward-track);
+}
+
 progress::-webkit-progress-value {
-  background-color: #3498db; /* Blue color for the fill */
+  background-color: var(--forward-accent);
 }
 
 progress::-moz-progress-bar {
-  background-color: #3498db; /* Blue color for the fill in Firefox */
+  background-color: var(--forward-accent);
 }
 
 /* Style the text on the progress bar */

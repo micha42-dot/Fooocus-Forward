@@ -94,6 +94,13 @@ class TestSession(unittest.TestCase):
         self.assertTrue(np.all(result == 7))
         self.assertIs(child, self.session.process)
 
+    def test_detail_requires_confirmation_for_both_attention_modes(self):
+        with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda'):
+            for mode in ('sage', 'int8'):
+                with self.subTest(mode=mode), self.assertRaisesRegex(sd_cpp.BackendError, 'not confirmed'):
+                    self.draw(replace(self.req, test_speed=mode))
+                self.assertIsNone(self.session.process)
+
     def test_key_tracks_weights_and_model_replacement(self):
         adapter = self.cli.with_name('adapter.safetensors')
         adapter.touch()

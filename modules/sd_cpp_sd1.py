@@ -2,10 +2,45 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
 import math
+import tempfile
 
 import numpy as np
 
 from modules.sd_cpp import BackendError
+
+
+class Bridge:
+    """Bound retained RGB buffers across the two phases of a refiner order."""
+
+    def __init__(self, budget=128 * 1024**2):
+        self.remaining = budget
+        self.images = {}
+        self.spill = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.images.clear()
+        if self.spill is not None:
+            self.spill.close()
+
+    def __setitem__(self, index, image):
+        if image.nbytes <= self.remaining:
+            self.images[index] = image
+            self.remaining -= image.nbytes
+            return
+        if self.spill is None:
+            self.spill = tempfile.TemporaryFile()
+        self.images[index] = self.spill.tell()
+        np.save(self.spill, image, allow_pickle=False)
+
+    def pop(self, index):
+        image = self.images.pop(index, None)
+        if isinstance(image, int):
+            self.spill.seek(image)
+            return np.load(self.spill, allow_pickle=False)
+        return image
 
 
 @dataclass(frozen=True)

@@ -137,7 +137,7 @@ class TestComposition(unittest.TestCase):
                                  pipeline=types.SimpleNamespace(final_clip=object(),
                                      prepare_text_encoder=Mock(side_effect=RuntimeError('preload failed'))),
                                  traceback=types.SimpleNamespace(print_exc=Mock()), pid=123,
-                                 modules=types.SimpleNamespace(patch=types.SimpleNamespace(patch_settings=settings)))
+                                 patch_settings=settings)
                 with self.assertRaises(EndLoop):
                     exec(code, namespace)
                 self.assertFalse(task.processing)

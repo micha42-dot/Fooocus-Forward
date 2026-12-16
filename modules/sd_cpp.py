@@ -20,6 +20,7 @@ from modules.sd_cpp_session import library_for, session
 
 
 NATIVE = 'Fooocus'
+ADVANCED = 'Fooocus Advanced 0.9.4'
 SD_CPP = 'stable-diffusion.cpp'
 COMPARE = 'Compare SDXL (one pair)'
 
@@ -374,10 +375,23 @@ class RenderRequest:
     def spectrum_enabled(self):
         return self.speed_mode in ('spectrum', 'int8-spectrum', 'sage-spectrum')
 
+    @property
+    def spectrum_profile(self):
+        # The controlled detail ladder must remain comparable across launches.
+        profile = os.environ.get('FOOOCUS_CPP_SPECTRUM')
+        return profile if self.test_speed is None and profile in ('medium', 'bold') else 'light'
+
+    @property
+    def speed_label(self):
+        label = SPEED_LABELS.get(self.speed_mode)
+        if self.spectrum_enabled:
+            return label.replace('Spectrum Light', f'Spectrum {self.spectrum_profile.title()}')
+        return label
+
     def spectrum_options(self):
         # Keep the first and last thirds exact. A fixed window of two
         # prevents chains of forecasts between real model evaluations.
-        profile = os.environ.get('FOOOCUS_CPP_SPECTRUM')
+        profile = self.spectrum_profile
         if profile == 'medium':
             # Seven of 30 forecasts: the head keeps one extra exact pair,
             # the tail stays exact for the final quarter.
@@ -792,7 +806,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                   'them per step (forward mode). This measured about 67 percent slower per '
                   'step than F16 with merged LoRAs.', flush=True)
     if request.spectrum_enabled:
-        print('[CPP speed] Spectrum requested for alternating steps in the middle third. Image details may change.', flush=True)
+        print(f'[CPP speed] {request.speed_label} requested. Image details may change.', flush=True)
     elif os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
         if request.trace_cfg:
             # Compare keeps the standard path so both engines run the same recipe.

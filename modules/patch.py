@@ -18,7 +18,6 @@ import ldm_patched.modules.model_patcher
 import ldm_patched.modules.samplers
 import ldm_patched.modules.args_parser
 import warnings
-import safetensors.torch
 import modules.constants as constants
 from modules.guidance import (
     GUIDANCE_APG,
@@ -28,7 +27,6 @@ from modules.guidance import (
     adaptive_projected_guidance,
     cfgpp_scale,
     make_pag_model_options,
-    normalize_guidance_mode,
     perturbed_attention_guidance,
 )
 
@@ -37,33 +35,7 @@ from ldm_patched.k_diffusion.sampling import BatchedBrownianTree
 from ldm_patched.ldm.modules.diffusionmodules.openaimodel import forward_timestep_embed, apply_control
 from modules.patch_precision import patch_all_precision
 from modules.patch_clip import patch_all_clip
-
-
-class PatchSettings:
-    def __init__(self,
-                 sharpness=2.0,
-                 adm_scaler_end=0.3,
-                 positive_adm_scale=1.5,
-                 negative_adm_scale=0.8,
-                 controlnet_softness=0.25,
-                 adaptive_cfg=7.0,
-                 guidance_mode=GUIDANCE_STANDARD,
-                 pag_scale=3.0):
-        self.sharpness = sharpness
-        self.adm_scaler_end = adm_scaler_end
-        self.positive_adm_scale = positive_adm_scale
-        self.negative_adm_scale = negative_adm_scale
-        self.controlnet_softness = controlnet_softness
-        self.adaptive_cfg = adaptive_cfg
-        self.guidance_mode = normalize_guidance_mode(guidance_mode)
-        self.pag_scale = max(0.0, float(pag_scale))
-        self.global_diffusion_progress = 0
-        self.eps_record = None
-        self.apg_running_average = None
-        self.cfgpp_uncond_denoised = None
-
-
-patch_settings = {}
+from modules.patch_settings import PatchSettings, patch_settings
 
 
 def calculate_weight_patched(self, patches, weight, key):
@@ -547,40 +519,6 @@ def patched_load_models_gpu(*args, **kwargs):
     return y
 
 
-def build_loaded(module, loader_name):
-    original_loader_name = loader_name + '_origin'
-
-    if not hasattr(module, original_loader_name):
-        setattr(module, original_loader_name, getattr(module, loader_name))
-
-    original_loader = getattr(module, original_loader_name)
-
-    def loader(*args, **kwargs):
-        result = None
-        try:
-            result = original_loader(*args, **kwargs)
-        except Exception as e:
-            result = None
-            exp = str(e) + '\n'
-            for path in list(args) + list(kwargs.values()):
-                if isinstance(path, str):
-                    if os.path.exists(path):
-                        exp += f'File corrupted: {path} \n'
-                        corrupted_backup_file = path + '.corrupted'
-                        if os.path.exists(corrupted_backup_file):
-                            os.remove(corrupted_backup_file)
-                        os.replace(path, corrupted_backup_file)
-                        if os.path.exists(path):
-                            os.remove(path)
-                        exp += f'Fooocus has tried to move the corrupted file to {corrupted_backup_file} \n'
-                        exp += f'You may try again now and Fooocus will download models again. \n'
-            raise ValueError(exp)
-        return result
-
-    setattr(module, loader_name, loader)
-    return
-
-
 def patch_all():
     if ldm_patched.modules.model_management.directml_enabled:
         ldm_patched.modules.model_management.lowvram_available = True
@@ -604,7 +542,6 @@ def patch_all():
 
     warnings.filterwarnings(action='ignore', module='torchsde')
 
-    build_loaded(safetensors.torch, 'load_file')
-    build_loaded(torch, 'load')
-
+    # Preserve the native loaders. An exception (e.g. OOM) does not establish
+    # file corruption and must never rename a shared checkpoint or its backup.
     return

@@ -22,7 +22,6 @@ from modules.composition_ui import COMPOSITION_HTML, COMPOSITION_CANVAS_HTML
 import args_manager
 import copy
 import launch
-from extras.inpaint_mask import SAMOptions
 
 from modules.sdxl_styles import legal_style_names
 from modules.private_logger import get_current_html_path
@@ -59,7 +58,7 @@ class FooocusBlocks(gr.Blocks):
                 if args_manager.args.sd_cpp and len(inputs) == len(expected) - 1:
                     slot = expected.index(cpp_tiled_vae._id)
                     # Check the old boundary: renderer, UCache, Enhance enabled, mask prompt.
-                    if (inputs[slot - 2] in (sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE)
+                    if (inputs[slot - 2] in (sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE, sd_cpp.ADVANCED)
                             and isinstance(inputs[slot - 1], bool) and isinstance(inputs[slot], bool)
                             and isinstance(inputs[slot + 1], str) and isinstance(inputs[-1], str)):
                         inputs = [*inputs[:slot], False, *inputs[slot:]]
@@ -441,7 +440,7 @@ with shared.gradio_root:
                                 generate_mask_button = gr.Button(value='Generate mask from image')
 
                                 def generate_mask(image, mask_model, cloth_category, dino_prompt_text, sam_model, box_threshold, text_threshold, sam_max_detections, dino_erode_or_dilate, dino_debug):
-                                    from extras.inpaint_mask import generate_mask_from_image
+                                    from extras.inpaint_mask import generate_mask_from_image, SAMOptions
 
                                     mask_model = flags.normalize_inpaint_mask_model(mask_model)
                                     extras = {}
@@ -901,9 +900,10 @@ with shared.gradio_root:
                         if start_cpp and (initial_sampler, initial_scheduler) != native_defaults:
                             print(f'[sd-cli] Unsupported startup selection. Using {initial_sampler} with {initial_scheduler}.')
                         renderer = gr.Radio(
-                            label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE],
+                            label='Generation backend', choices=[sd_cpp.NATIVE, sd_cpp.SD_CPP, sd_cpp.COMPARE, sd_cpp.ADVANCED],
                             value=initial_renderer,
-                            info=device_info + 'Experimental SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
+                            info=device_info + 'Advanced runs separately. First use loads verified code from GitHub (4.7 MB) unless FOOOCUS_CLASSIC_PATH is set. '
+                                 'CPP supports SDXL with LoRAs, VAE, variations, upscale and masked inpaint/outpaint. '
                                  'Use Standard guidance. For text to image use SD 1.5 alone, or SDXL with a full SDXL or SD 1.5 checkpoint as refiner. LoRAs follow the compatible model. '
                                  'Sharpness, adaptive CFG and ADM adjustments are inactive. '
                                  'Compare uses text to image and the built-in VAE, without previews or Fooocus V2 expansion.')

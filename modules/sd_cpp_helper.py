@@ -1,4 +1,4 @@
-"""Isolated worker for the 999f489 stable-diffusion.cpp C API. Standard library only."""
+"""Isolated worker for the 999f489 / bb5af6a stable-diffusion.cpp C API. Standard library only."""
 import ctypes as c
 import json
 import os
@@ -49,7 +49,8 @@ def load(path):
         fn.argtypes, fn.restype = args, result
         return fn
 
-    if bind('commit', String)() != b'999f489':
+    # Identical public C headers in official builds 1243 and 1247.
+    if bind('commit', String)() not in (b'999f489', b'bb5af6a'):
         raise RuntimeError('Unsupported library version')
     bind('list_devices', Size, String, Size)
     bind('set_log_callback', None, Logger, Ptr, c.c_bool)
@@ -263,6 +264,8 @@ class Engine:
         # Return only fixed diagnostics, never the prompt or a model filename.
         if not message:
             return
+        if not getattr(self, 'profile', False) and message.startswith(b'Using '):
+            collect_profile(self.stats, message)
         if getattr(self, 'profile', False):
             collect_profile(self.stats, message)
             if self.sampling:

@@ -108,9 +108,12 @@ fal-PEFT wrapper (`base_model.model.*` keys), which maps to zero tensors and
 fails with `LoRA has no diffusion or text-encoder targets`. In Fooocus open
 **Advanced → fal.ai LoRA Converter** (bottom of the Advanced tab), pick
 the file and convert — or run
-`python tools/convert_fal_lora.py "<lora>.safetensors"`. Both rewrite the
-prefix to the native names without touching tensor bytes and write a
-converted `(sd-cpp)` file; select it under Models.
+`python tools/convert_fal_lora.py "<lora>.safetensors"`. The portable pair
+from `tools/sd_cpp` (`Konvertiere-fal-LoRA.bat` +
+`convert_fal_lora_standalone.py`) can be dropped into any LoRA folder: drag
+the trainer file onto the .bat or double-click and type its name. All three
+rewrite the prefix to the native names without touching tensor bytes and
+write a converted `(sd-cpp)` file; select it under Models.
 
 **Train against the exact local variant.** fal.ai also offers *Base*
 trainers (FLUX.2 Klein 9B Base, FLUX.3 Klein Base) that train the pretrained

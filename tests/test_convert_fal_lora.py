@@ -9,6 +9,9 @@ from safetensors.numpy import load_file, save_file
 
 import tools.convert_fal_lora as cli
 from modules.sd_cpp_lora_convert import convert, resolve, split_lora_files
+from tools.sd_cpp import convert_fal_lora_standalone
+
+HERE = Path(__file__).resolve().parent.parent / 'tools' / 'sd_cpp'
 
 
 class ConvertFalLoraTest(unittest.TestCase):
@@ -91,6 +94,32 @@ class ConvertFalLoraTest(unittest.TestCase):
     def test_cli_wrapper_shares_the_module_entry_points(self):
         self.assertIs(cli.convert, convert)
         self.assertTrue(callable(cli.main))
+
+    def test_standalone_twin_produces_identical_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source = folder / 'tiabe.safetensors'
+            save_file({
+                'base_model.model.blocks.0.attn.gate.lora_A.weight': np.zeros((1,), np.float32),
+                'base_model.model.txtfusion.layerwise_blocks.2.attn.wo.lora_B.weight':
+                    np.ones((1,), np.float32),
+            }, source, metadata={'format': 'pt'})
+            via_module = folder / 'module.safetensors'
+            via_standalone = folder / 'standalone.safetensors'
+            convert(source, via_module)
+            convert_fal_lora_standalone.convert(source, via_standalone)
+            self.assertEqual(via_module.read_bytes(), via_standalone.read_bytes())
+            self.assertEqual(set(load_file(via_standalone)), {
+                'diffusion_model.blocks.0.attn.gate.lora_A.weight',
+                'diffusion_model.txtfusion.layerwise_blocks.2.attn.wo.lora_B.weight'})
+
+    def test_portable_bat_pair_ships_crlf_and_wires_the_standalone(self):
+        bat = (HERE / 'Konvertiere-fal-LoRA.bat').read_bytes()
+        self.assertNotIn(b'\n', bat.replace(b'\r\n', b''))
+        self.assertIn(b'convert_fal_lora_standalone.py', bat)
+        self.assertIn(b'python_embeded', bat)
+        self.assertIn(b'set /p', bat)
+        self.assertTrue((HERE / 'convert_fal_lora_standalone.py').is_file())
 
 
 if __name__ == '__main__':

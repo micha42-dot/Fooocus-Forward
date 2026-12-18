@@ -148,8 +148,16 @@ def local_checkpoint(name, folders, *, encoder=False):
     from safetensors import safe_open
     from modules.model_families import _is_unet_cross_attention_key
 
-    if not name or Path(name).anchor or '..' in Path(name).parts or Path(name).suffix.lower() != '.safetensors':
-        raise BackendError('Select a full SDXL or SD 1.5 .safetensors checkpoint for stable-diffusion.cpp.')
+    if not name:
+        raise BackendError('Select an SDXL or SD 1.5 .safetensors checkpoint under Base Model or Refiner.')
+    if Path(name).anchor or '..' in Path(name).parts:
+        raise BackendError('The selected checkpoint must stay inside its configured folder.')
+    if Path(name).suffix.lower() != '.safetensors':
+        raise BackendError(f"'{Path(name).name}' is a '{Path(name).suffix}' file, but stable-diffusion.cpp "
+                           'reads only .safetensors checkpoints. The .ckpt pickle format is unsupported '
+                           'and unsafe to load. Download the .safetensors version of this model '
+                           '(Civitai usually offers both) or convert it once with '
+                           'tools/sd_cpp/Konvertiere-ckpt.bat, then Refresh All Files.')
     for folder in folders:
         root = Path(folder).resolve()
         model = (root / name).resolve()
@@ -177,7 +185,9 @@ def local_checkpoint(name, folders, *, encoder=False):
         except Exception as exc:
             raise BackendError('Cannot read the selected checkpoint header.') from exc
         break
-    raise BackendError('Select a full SDXL or SD 1.5 checkpoint with matching text encoder(s) and a VAE.')
+    raise BackendError('The selected .safetensors is not a complete local SDXL or SD 1.5 checkpoint: '
+                       'the file must contain the matching text encoder(s) and the VAE. No "pruned" '
+                       'variants without a VAE, no SD 2.x or other architectures.')
 
 
 def resolve_vae(name, folder):

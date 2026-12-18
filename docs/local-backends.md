@@ -188,8 +188,12 @@ python tools/check_sd_cpp.py "C:\sd-cpp\sd-cli.exe" --model "models\checkpoints\
 ## SD 1.5 in the CPP backend
 
 Choose **stable-diffusion.cpp** and Standard guidance with Speed or Quality.
-Use complete local .safetensors checkpoints. Input Image, Enhance and Compare
-remain SDXL-only. The SDXL speed experiments stay off during SD 1.5 jobs.
+Use complete local .safetensors checkpoints — the engine reads no .ckpt
+pickles. The portable pair from `tools/sd_cpp` (`Konvertiere-ckpt.bat` +
+`convert_ckpt_standalone.py`) converts a .ckpt in place: drop both files into
+`models/checkpoints` and drag the model onto the .bat. Input Image, Enhance
+and Compare remain SDXL-only. The SDXL speed experiments stay off during
+SD 1.5 jobs.
 
 - For text to image select SD 1.5 under **Base Model** and leave **Refiner**
   empty. Start at 512 x 512. Use SD 1.5 LoRAs only. The portable starter's

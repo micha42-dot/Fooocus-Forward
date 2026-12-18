@@ -1,0 +1,65 @@
+"""The portable .ckpt converter must validate inputs without torch available."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools.sd_cpp import convert_ckpt_standalone as ckpt
+
+HERE = Path(__file__).resolve().parent.parent / 'tools' / 'sd_cpp'
+
+
+class FakeTensor:
+    def __init__(self):
+        self.detached = self.cloned = self.made_contiguous = False
+
+    def detach(self):
+        self.detached = True
+        return self
+
+    def clone(self):
+        self.cloned = True
+        return self
+
+    def contiguous(self):
+        self.made_contiguous = True
+        return self
+
+
+class ConvertCkptTest(unittest.TestCase):
+    def test_prepare_unwraps_state_dict_and_keeps_only_tensors(self):
+        tensor, wrapped = FakeTensor(), FakeTensor()
+        data = {'state_dict': {'model.weight': tensor, 'meta': 7, 'loss': [1.]},
+                'format': 'pt'}
+
+        cleaned = ckpt.prepare(data)
+
+        self.assertEqual(list(cleaned), ['model.weight'])
+        self.assertIs(cleaned['model.weight'], tensor)
+        self.assertTrue(tensor.detached and tensor.cloned and tensor.made_contiguous)
+        # A plain tensor dict passes through without the state_dict hop.
+        direct = ckpt.prepare({'a.weight': wrapped})
+        self.assertEqual(list(direct), ['a.weight'])
+        self.assertEqual(ckpt.prepare([1, 2, 3]), {})
+
+    def test_main_rejects_unsupported_names_before_torch_imports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / 'modell.bin').write_bytes(b'x')
+            self.assertEqual(ckpt.main(['x', str(folder / 'modell.safetensors')]), 0)
+            self.assertEqual(ckpt.main(['x', str(folder / 'modell.xyz')]), 2)
+            self.assertEqual(ckpt.main(['x', str(folder / 'fehlt.ckpt')]), 1)
+            # A real pickle suffix reaches the torch import; without torch it
+            # reports the missing dependency instead of crashing.
+            self.assertEqual(ckpt.main(['x', str(folder / 'modell.bin')]), 1)
+
+    def test_portable_bat_pair_ships_crlf_and_wires_the_standalone(self):
+        bat = (HERE / 'Konvertiere-ckpt.bat').read_bytes()
+        self.assertNotIn(b'\n', bat.replace(b'\r\n', b''))
+        self.assertIn(b'convert_ckpt_standalone.py', bat)
+        self.assertIn(b'python_embeded', bat)
+        self.assertIn(b'set /p', bat)
+        self.assertTrue((HERE / 'convert_ckpt_standalone.py').is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()

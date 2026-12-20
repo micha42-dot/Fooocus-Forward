@@ -1,4 +1,4 @@
 product_name = 'Fooocus Forward'
-version = '0.9.8 Experimental'
+version = '0.9.9 Experimental'
 based_on = "Fooocus 2.6.5 (mashb1t's 1-Up Edition)"
 full_version = f'{product_name} {version}'

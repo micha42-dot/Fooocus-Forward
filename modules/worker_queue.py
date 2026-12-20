@@ -5,6 +5,58 @@ import threading
 import traceback
 
 
+class TaskEvents:
+    """One UI consumer. Keep brief preview bursts even when the browser falls behind."""
+
+    MAX_FRAMES = 5
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._events = deque()
+        self._frames = 0
+
+    def __deepcopy__(self, memo):
+        # Gradio copies the initial State for each session. Never share its lock.
+        from copy import deepcopy
+        clone = type(self)()
+        memo[id(self)] = clone
+        with self._condition:
+            clone._events = deepcopy(self._events, memo)
+            clone._frames = self._frames
+        return clone
+
+    def append(self, item):
+        with self._condition:
+            if item[0] == 'preview':
+                # A newer preview supersedes a pending text-only progress update.
+                if self._events and self._events[-1][0] == 'preview' and self._events[-1][1][2] is None:
+                    self._events.pop()
+                if item[1][2] is not None:
+                    if self._frames == self.MAX_FRAMES:
+                        for i, (kind, data) in enumerate(self._events):
+                            if kind == 'preview' and data[2] is not None:
+                                del self._events[i]
+                                break
+                    else:
+                        self._frames += 1
+            self._events.append(item)
+            self._condition.notify()
+
+    def take(self, keep_frames, timeout=None):
+        with self._condition:
+            if not self._condition.wait_for(lambda: self._events, timeout):
+                raise TimeoutError('No worker event received')
+            while True:
+                kind, data = self._events.popleft()
+                if kind != 'preview':
+                    return kind, data
+                if data[2] is not None:
+                    self._frames -= 1
+                # Classic only displays the latest consecutive preview.
+                if keep_frames or not self._events or self._events[0][0] != 'preview':
+                    return kind, data
+
+
 class WorkerQueue:
     def __init__(self, worker):
         self._worker = worker
@@ -68,6 +120,8 @@ class WorkerQueue:
     @staticmethod
     def _finish(task):
         task.processing = False
+        if hasattr(task, 'release_inputs'):
+            task.release_inputs()
         task.yields.append(['finish', task.results])
 
     def finish(self, task):

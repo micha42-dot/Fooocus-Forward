@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules.model_loader import load_file_from_url, set_model_downloads_enabled
 
@@ -29,8 +29,8 @@ class TestModelLoader(unittest.TestCase):
             exec(compile(ast.Module(body=[download], type_ignores=[]), str(path), 'exec'), scope)
             base, lora = 'portraits/base.safetensors', 'styles/line/art.safetensors'
             args = (base, [], {base: 'fixture://base'}, {}, {lora: 'fixture://lora'}, {})
-            with patch('torch.hub.download_url_to_file',
-                       side_effect=lambda url, target, progress: Path(target).write_text(url)) as transfer:
+            transfer = Mock(side_effect=lambda url, target, progress: Path(target).write_text(url))
+            with patch.dict('sys.modules', {'torch.hub': SimpleNamespace(download_url_to_file=transfer)}):
                 scope['download_models'](*args)
                 self.assertEqual((root / 'checkpoints' / base).read_text(), 'fixture://base')
                 self.assertEqual((root / 'loras' / lora).read_text(), 'fixture://lora')

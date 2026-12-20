@@ -5,18 +5,20 @@ import datetime
 import random
 import math
 import os
-import cv2
 import re
 from typing import List, Tuple, AnyStr, NamedTuple
 
 import json
-import hashlib
 
 from PIL import Image
 
 import modules.config
 import modules.sdxl_styles
 from modules.flags import Performance
+# Keep the historical util exports for Classic and third-party callers.
+from modules.model_paths import get_file_from_folder_list
+from modules.model_signature import (HASH_SHA256_LENGTH, addnet_hash_safetensors, calculate_sha256,
+                                     file_signature, sha256)
 
 LANCZOS = (Image.Resampling.LANCZOS if hasattr(Image, 'Resampling') else Image.LANCZOS)
 
@@ -25,16 +27,15 @@ LANCZOS = (Image.Resampling.LANCZOS if hasattr(Image, 'Resampling') else Image.L
 # <lora:aNotherLora:-1.6>
 LORAS_PROMPT_PATTERN = re.compile(r"(<lora:([^:]+):([+-]?(?:\d+(?:\.\d*)?|\.\d+))>)", re.X)
 
-HASH_SHA256_LENGTH = 10
 
 
 def erode_or_dilate(x, k):
     k = int(k)
-    if k > 0:
-        return cv2.dilate(x, kernel=np.ones(shape=(3, 3), dtype=np.uint8), iterations=k)
-    if k < 0:
-        return cv2.erode(x, kernel=np.ones(shape=(3, 3), dtype=np.uint8), iterations=-k)
-    return x
+    if not k:
+        return x
+    import cv2
+    operation = cv2.dilate if k > 0 else cv2.erode
+    return operation(x, kernel=np.ones((3, 3), dtype=np.uint8), iterations=abs(k))
 
 
 def resample_image(im, width, height):
@@ -149,6 +150,13 @@ def HWC3(x):
         return y
 
 
+def safe_str(x):
+    x = str(x)
+    for _ in range(16):
+        x = x.replace('  ', ' ')
+    return x.strip(",. \r\n")
+
+
 def remove_empty_str(items, default=None):
     items = [x for x in items if x != ""]
     if len(items) == 0 and default is not None:
@@ -173,49 +181,6 @@ def generate_temp_filename(folder='./outputs/', extension='png'):
     filename = f"{time_string}_{random_number}.{extension}"
     result = os.path.join(folder, date_string, filename)
     return date_string, os.path.abspath(result), filename
-
-
-def file_signature(filename):
-    stat = os.stat(filename)
-    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
-
-
-def sha256(filename, use_addnet_hash=False, length=HASH_SHA256_LENGTH):
-    if use_addnet_hash:
-        with open(filename, "rb") as file:
-            sha256_value = addnet_hash_safetensors(file)
-    else:
-        sha256_value = calculate_sha256(filename)
-
-    return sha256_value[:length] if length is not None else sha256_value
-
-
-def addnet_hash_safetensors(b):
-    """kohya-ss hash for safetensors from https://github.com/kohya-ss/sd-scripts/blob/main/library/train_util.py"""
-    hash_sha256 = hashlib.sha256()
-    blksize = 1024 * 1024
-
-    b.seek(0)
-    header = b.read(8)
-    n = int.from_bytes(header, "little")
-
-    offset = n + 8
-    b.seek(offset)
-    for chunk in iter(lambda: b.read(blksize), b""):
-        hash_sha256.update(chunk)
-
-    return hash_sha256.hexdigest()
-
-
-def calculate_sha256(filename) -> str:
-    hash_sha256 = hashlib.sha256()
-    blksize = 1024 * 1024
-
-    with open(filename, "rb") as f:
-        for chunk in iter(lambda: f.read(blksize), b""):
-            hash_sha256.update(chunk)
-
-    return hash_sha256.hexdigest()
 
 
 def quote(text):
@@ -385,18 +350,6 @@ def resolve_lora_reference(lora_name, filenames: List[str], warn=print) -> str |
     if matches:
         warn(f'Skipped ambiguous LoRA "{lora_name}". Specify its relative path or select it in the LoRA menu.')
     return None
-
-
-def get_file_from_folder_list(name, folders):
-    if not isinstance(folders, list):
-        folders = [folders]
-
-    for folder in folders:
-        filename = os.path.abspath(os.path.realpath(os.path.join(folder, name)))
-        if os.path.isfile(filename):
-            return filename
-
-    return os.path.abspath(os.path.realpath(os.path.join(folders[0], name)))
 
 
 def get_enabled_loras(loras: list, remove_none=True) -> list:

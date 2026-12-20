@@ -1,15 +1,10 @@
-"""Portable twin of modules/sd_cpp_lora_convert.py for the drop-in .bat pair.
-
-Keep this file in sync with the module: the tests convert the same fixture
-with both and compare the output bytes. Together with Konvertiere-fal-LoRA.bat
-it can live in any LoRA folder; drag a fal.ai trainer LoRA onto the .bat or
-run it directly:
-
-    python convert_fal_lora_standalone.py "<lora>.safetensors"
-"""
+"""Portable fal.ai LoRA conversion shared by Forward and the standalone launcher."""
 import json
+import os
+import shutil
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 FAL_PREFIX = 'base_model.model.'
@@ -18,36 +13,63 @@ SDCPP_SUFFIX = ' (sd-cpp)'
 
 
 def convert(source: Path, target: Path) -> dict:
-    """Rename the fal-PEFT prefix in place and return a mapping report."""
-    raw = Path(source).read_bytes()
-    (length,) = struct.unpack('<Q', raw[:8])
-    header = json.loads(raw[8:8 + length].decode('utf-8'))
-    body = memoryview(raw)[8 + length:]
+    """Rewrite only the header, then publish the complete file without replacing anything."""
+    from safetensors import SafetensorError, safe_open
 
-    new_header = {}
-    mapped, unmapped, layerwise = [], [], 0
-    for key, info in header.items():
-        if key == '__metadata__':
-            new_header[key] = info
-            continue
-        new_key = CPP_PREFIX + key[len(FAL_PREFIX):] if key.startswith(FAL_PREFIX) else key
-        if new_key in new_header:
-            raise ValueError(f'Ziel-Schluessel existiert bereits: {new_key}')
-        new_header[new_key] = info
-        if key.startswith(FAL_PREFIX):
-            mapped.append(key)
-            if 'layerwise_blocks' in new_key:
-                layerwise += 1
-        else:
-            unmapped.append(key)
+    source, target = Path(source), Path(target)
+    if source.suffix.lower() != '.safetensors' or target.suffix.lower() != '.safetensors':
+        raise ValueError('Choose a .safetensors file.')
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f'Output already exists: {target.name}')
+    try:
+        with safe_open(str(source), framework='np') as weights:
+            keys = set(weights.keys())
+    except (SafetensorError, OverflowError) as exc:
+        raise ValueError('Invalid or incomplete safetensors file.') from exc
 
-    encoded = json.dumps(new_header, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-    Path(target).parent.mkdir(parents=True, exist_ok=True)
-    with open(target, 'wb') as out:
-        out.write(struct.pack('<Q', len(encoded)))
-        out.write(encoded)
-        out.write(body)
-    return {'mapped': len(mapped), 'layerwise': layerwise, 'unmapped': unmapped}
+    with source.open('rb') as src:
+        prefix = src.read(8)
+        length = int.from_bytes(prefix, 'little')
+        if len(prefix) != 8 or not 0 < length <= 100_000_000:
+            raise ValueError('Invalid safetensors header.')
+        header = json.loads(src.read(length).decode('utf-8'))
+        if not isinstance(header, dict) or set(header) - {'__metadata__'} != keys:
+            raise ValueError('Inconsistent safetensors header.')
+        rewritten = {}
+        mapped, layerwise, unmapped = 0, 0, []
+        for key, info in header.items():
+            name = key
+            if key.startswith(FAL_PREFIX):
+                name = CPP_PREFIX + key[len(FAL_PREFIX):]
+                mapped += 1
+                layerwise += int('layerwise_blocks' in name)
+            elif key != '__metadata__':
+                unmapped.append(key)
+            if name in rewritten:
+                raise ValueError(f'Duplicate tensor key: {name}')
+            rewritten[name] = info
+        report = dict(mapped=mapped, layerwise=layerwise, unmapped=unmapped)
+        if not mapped:
+            return report
+        encoded = json.dumps(rewritten, separators=(',', ':'), ensure_ascii=False).encode()
+        encoded += b' ' * (-len(encoded) % 8)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            staged = Path(temp) / 'converted.tmp'
+            with staged.open('xb') as out:
+                out.write(struct.pack('<Q', len(encoded)))
+                out.write(encoded)
+                shutil.copyfileobj(src, out, length=1024 * 1024)
+            try:
+                with safe_open(str(staged), framework='np'):
+                    pass
+            except SafetensorError as exc:
+                raise ValueError('Could not verify the converted file.') from exc
+            if os.name == 'nt':
+                os.rename(staged, target)
+            else:
+                os.link(staged, target)
+        return report
 
 
 def main(argv) -> int:
@@ -61,7 +83,7 @@ def main(argv) -> int:
     target = source.with_name(source.stem + SDCPP_SUFFIX + source.suffix)
     try:
         report = convert(source, target)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f'Konvertierung fehlgeschlagen: {error}')
         return 1
     print(f'Schluessel umbenannt ({FAL_PREFIX} -> {CPP_PREFIX}): {report["mapped"]}')
@@ -70,10 +92,10 @@ def main(argv) -> int:
         preview = ', '.join(report['unmapped'][:5])
         print(f'  Ohne fal-Praefix unveraendert gelassen: {len(report["unmapped"])} ({preview}'
               + (' ...' if len(report['unmapped']) > 5 else '') + ')')
-    print(f'Geschrieben: {target}')
     if not report['mapped']:
         print('Keine fal-PEFT-Schluessel gefunden. Die Datei nutzt vermutlich ein anderes Format.')
         return 1
+    print(f'Geschrieben: {target}')
     print('Die (sd-cpp)-Datei anschliessend in Fooocus auswaehlen.')
     return 0
 

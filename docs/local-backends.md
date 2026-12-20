@@ -7,6 +7,40 @@ installation and model folders. With `--sd-cpp`, Forward initializes the embedde
 pipeline and applies its sampler patches on the first **Fooocus** or **Compare SDXL** job.
 PyTorch is still required for GPU memory management and auxiliary operations.
 
+## Applying a local sync
+
+Close Forward and extract the complete sync ZIP beside `Start-CPP.bat`. The
+launcher prints the sync ID from `BUILD-INFO.json` and checks key application
+files for mixed versions. If it warns about a mismatch, reapply the complete
+ZIP. Older feature packs can overwrite newer modules.
+
+Forward verifies catalog weights on first use. This can take a while for large
+files. The image metadata writer reuses verified SHA-256 values while the file
+identity stays unchanged. New ControlNet and CLIP Vision downloads go into the
+configured model folders. The portable launcher can reuse verified copies of
+these assets from `Temp\Leer`.
+
+When you load a saved CPP text-to-image recipe with **After generation**,
+Forward restores the starting resolution before applying the saved upscale.
+Check the model, encoder, VAE and LoRAs if a file has moved. Supply original
+input images, masks and references again for editing jobs.
+
+## Startup and optional features
+
+The portable launcher keeps its existing Python environment. New source
+installs no longer request PyTorch Lightning or OmegaConf directly. Existing
+installations can keep both packages. Torch is still used for device management
+and auxiliary models. Prompt cleanup works without loading GPT-2. Translation
+and background removal load their own packages when selected.
+
+The model hash index is read at startup. Each lookup checks the file signature
+before using a cached hash. Use `--rebuild-hash-cache` on the Python entry point
+to check the entire library and compact the index.
+
+For local SAM masks, **Maximum number of detections** limits how many boxes
+go to SAM. Zero processes every box. No detections produce an empty mask.
+Bounding box previews and empty results skip loading the segmentation model.
+
 ## Select a Base Model
 
 Start with `Start-CPP.bat`. Open **Advanced > Models > Base Model** and select a
@@ -88,6 +122,106 @@ FLUX uses its own reference conditioning. Stop At and Weight apply to SDXL.
 For image editing, CPP uses the base model and reports when it skips a selected refiner.
 CPP refiner combinations apply to text-to-image jobs. Compare requires SDXL.
 
+### After generation
+
+In **Advanced > Models**, choose **After generation** directly below **Base Model**.
+Leave **Input Image** off to generate from a prompt. Press **Generate** once.
+The default **Disabled** keeps the original workflow.
+
+**High-Res (Latent 1.5x)** and **High-Res (Latent 2x)** run both passes in one
+CPP request. CPP enlarges the latent, samples again with the same model, prompt
+and LoRAs, then decodes and saves only the final image. No extra weights are
+needed. Start with 1.5x and strength 0.25. **Second pass steps** accepts 1–60,
+with 0 selecting 8 extra steps. For example, 1152 × 896 becomes 1728 × 1344.
+Targets round to multiples of 64 for SDXL and SD 1.5, or 16 for FLUX, Z-Image
+and Krea. Higher resolutions take more time
+and VRAM. Try **CPP tiled VAE** for decoding or reduce the starting size.
+
+Use High-Res for local text to image with a native CPP scheduler. Turn off
+Input Image, Refiner, Enhance and box composition. High-Res skips UCache and
+the optional SDXL speed modes. Loading the saved recipe restores the starting
+size so the image is enlarged only once.
+
+The following modes take the finished RGB image after any enabled Enhance stages.
+
+- **Refine (same size)** preserves the output dimensions. For example, generate
+  with FLUX.2 Klein and select Krea 2 Turbo or a full SDXL checkpoint as **Second model**.
+- **Upscale (1.5x)** and **Upscale (2x)** resize first and then refine with the
+  second model. **Tiled SDXL Detail** processes overlapping tiles for larger images.
+  Install the optional Fooocus Upscaler for the initial resize or use the Lanczos fallback.
+- **Fast 2x** and **SeedVR2 Restore 2x** use their own weights from Model Downloads
+  and need no second diffusion model.
+
+The second model can be a full SDXL or SD 1.5 checkpoint, FLUX.2 Klein,
+FLUX.3 Image Klein, Z-Image Turbo or Krea 2 Turbo. Install its required files
+and use **Refresh All Files** after copying them. The second pass uses the
+resolved generation prompt and seed. Base LoRAs, masks and references do not
+carry over. Split models use their selected encoder and VAE, Euler and CFG 1.
+SD checkpoints use the built-in VAE, DPM++ 2M SDE GPU, Karras and CFG 4.
+Start at strength 0.25. For smaller changes, lower the strength. Zero steps
+selects the family default (12 for SDXL and SD 1.5).
+
+Only the final image goes to the normal output folder unless **Also save
+intermediate images** is checked. For eligible text-to-image batches with
+**Refine (same size)** and two models, Forward generates the base images first.
+It then loads the second model once and refines each image with its own seed
+and prompt. The RGB handoff keeps up to 128 MiB in RAM and uses a temporary
+file for the rest. The first final image appears after the base pass for the
+batch. Enable intermediate saves to process one image at a time. The existing SDXL
+**Refiner Switch At** controls a separate switch during sampling. Classic,
+Compare and external API jobs do not use **After generation**.
+
+### Dedicated local editing and restore workflows
+
+- **FLUX.2 Green Screen.** Select the fal Green Screen LoRA from Community Models
+  and LoRAs. Use Inpaint or Outpaint as usual. Forward marks the edit region
+  green for the reference pass and composites the prediction using the existing output mask.
+- **ControlNet.** Install a matching file under Model Downloads > ControlNet.
+  Use PyraCanny for edges or Control Map (CPP) for an already-prepared map.
+  SDXL and SD 1.5 use OpenPose maps, and Z-Image Turbo Union Lite can also use
+  depth maps. SDXL can combine an appearance reference and an independent map.
+  CPP cannot load the original Fooocus CPDS Control-LoRA. Select Fooocus for CPDS.
+- **SeedVR2 Restore.** Install the 3B INT8 model and VAE under Model Downloads >
+  SeedVR2 Restore. Select Upscale (SeedVR2 Restore 2x) under Upscale or Variation
+  or in Enhance. The two optional files total about 3.96 GB.
+- **Krea Identity Edit.** Install the Identity Edit v1.1 LoRA and the Qwen3-VL
+  vision projector if required. Select the LoRA and use Image Prompt. Supply the
+  subject image alone, or a scene followed by the subject image. Use CPP 1265.
+  The Style Reference LoRA uses the normal Krea Image Prompt workflow.
+
+### CPP 1265 on Windows
+
+[CPP 1265](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1265-7138cbe)
+is the default for CUDA 12 and optional Vulkan. The runtime folders are
+`cuda-1265` and `vulkan-1265`. Keep them separate. The launcher prefers these
+folders automatically. A device check also loads the isolated C API helper
+and checks its commit and exported functions without opening a checkpoint.
+
+```powershell
+.\Start-CPP.bat --check
+.\Start-CPP.bat
+```
+
+For an existing installation, close Forward and extract the matching
+`Fooocus-Forward-CPP-1265-CUDA-Sync.zip` or `Fooocus-Forward-CPP-1265-VULKAN-Sync.zip`
+beside the launchers. Each offline update includes the application changes and
+one runtime. If you have only the small code sync, run
+`.\Start-CPP.bat --install-cpp-1265` once. Vulkan users can substitute
+`Start-Vulkan.bat`. The installer verifies the release size and SHA-256.
+An existing 1265 test installation works without reinstalling.
+Ordinary startup does not download anything.
+
+Older `cuda` and `vulkan` folders remain usable if 1265 is absent. To select
+an older installation explicitly, set `FOOOCUS_CPP_RUNTIME=cuda` or
+`FOOOCUS_CPP_RUNTIME=vulkan` in the launch environment. The
+`--cpp-1265` switch still explicitly selects the new folder.
+Supported jobs keep their model context between images. To force the CLI
+for troubleshooting, set `FOOOCUS_CPP_REUSE=0`.
+
+The [upstream MIT license](https://github.com/leejet/stable-diffusion.cpp/blob/master-1265-7138cbe/LICENSE)
+and all bundled dependency notices are included in each runtime folder.
+Model weights and NVIDIA components have separate terms.
+
 ### Krea 2 Turbo references
 
 Basic generation can reuse the Qwen3-VL 4B encoder from FLUX.3 Image Klein.
@@ -113,7 +247,9 @@ from `tools/sd_cpp` (`Konvertiere-fal-LoRA.bat` +
 `convert_fal_lora_standalone.py`) can be dropped into any LoRA folder: drag
 the trainer file onto the .bat or double-click and type its name. All three
 rewrite the prefix to the native names without touching tensor bytes and
-write a converted `(sd-cpp)` file; select it under Models.
+write a converted `(sd-cpp)` file. Select it under Models. The converter needs
+the bundled safetensors package. Refresh All Files includes nested family folders.
+Files without matching keys produce no output. Existing files are never replaced.
 
 **Train against the exact local variant.** fal.ai also offers *Base*
 trainers (FLUX.2 Klein 9B Base, FLUX.3 Klein Base) that train the pretrained
@@ -168,7 +304,7 @@ mode when creating the context. Individual layers may still use the runtime's fa
 
 ## Check a local executable
 
-Use the [tested upstream release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1243-999f489)
+Use the [pinned upstream release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1265-7138cbe)
 and keep the extracted executable and its libraries together. Use CUDA 12 on
 NVIDIA. Vulkan is a separate optional package. Verify the archive against the upstream
 SHA-256 digest before running code. From the Fooocus repository root run
@@ -190,7 +326,7 @@ python tools/check_sd_cpp.py "C:\sd-cpp\sd-cli.exe" --model "models\checkpoints\
 Choose **stable-diffusion.cpp** and Standard guidance with Speed or Quality.
 Use complete local .safetensors checkpoints — the engine reads no .ckpt
 pickles. The portable pair from `tools/sd_cpp` (`Konvertiere-ckpt.bat` +
-`convert_ckpt_standalone.py`) converts a .ckpt in place: drop both files into
+`convert_ckpt_standalone.py`) writes a separate .safetensors file for trusted checkpoints only. It refuses to overwrite an existing file. To use it, drop both files into
 `models/checkpoints` and drag the model onto the .bat. Input Image, Enhance
 and Compare remain SDXL-only. The SDXL speed experiments stay off during
 SD 1.5 jobs.
@@ -267,8 +403,8 @@ installed Python environment and local models and write to `Fooocus/outputs`.
 
 | Package | Launcher | Runtime | Separate settings |
 | --- | --- | --- | --- |
-| CUDA 12 (default) | `Start-CPP.bat` or `Start-CUDA.bat` | `cuda/` | `Test-Konfiguration-CUDA.txt` |
-| Vulkan (optional) | `Start-Vulkan.bat` | `vulkan/` | `Test-Konfiguration.txt` |
+| CUDA 12 (default) | `Start-CPP.bat` or `Start-CUDA.bat` | `cuda-1265/` | `Test-Konfiguration-CUDA.txt` |
+| Vulkan (optional) | `Start-Vulkan.bat` | `vulkan-1265/` | `Test-Konfiguration.txt` |
 
 Both starters open **stable-diffusion.cpp** directly. Under **Advanced → Models**,
 switch to **Fooocus** or **Compare SDXL (one pair)** as needed. Keep both
@@ -285,7 +421,7 @@ stops startup. Check for `[CUDA] sd-cli: CUDA0` and the GPU name.
 
 For text-to-image jobs, including UCache and tiled VAE, Forward can keep one local CPP process and
 its model context alive between images. The helper uses the shared library
-from build `999f489` beside `sd-cli`. It receives prompts and returns RGB
+from build `7138cbe` beside `sd-cli`. It receives prompts and returns RGB
 pixels and previews through private pipes. No extra Python installation or
 network service is needed. If the library is missing or incompatible, Forward
 uses the CLI.
@@ -304,11 +440,18 @@ triggers one retry with the same seed after releasing CPP.
 When the CPU copy of the Fooocus V2 expansion model is available, the helper
 session keeps it until the CPP process is released. Each prompt still expands
 with its own seed. Set `FOOOCUS_CPP_EXPANSION=0` to release this CPU copy
-between jobs while keeping prompt expansion enabled. Variation batches, Tiled
-Detail and standard masked edits can also share the CPP model. Each image or
-tile travels as lossless RGB followed by a single grayscale plane for a mask.
-The helper uses the same strength and schedule as the CLI. Fooocus head/patch
-edits, Image Prompt scripts, Enhance and safety filtering keep their existing paths.
+between jobs while keeping prompt expansion enabled. Single variations, detail
+passes, standard masked edits, native FLUX.2 and FLUX.3 references and masked
+Z-Image references can also reuse the model. The helper receives fresh RGB
+pixels, optional grayscale masks and reference images for each request. It uses
+the same strength and schedule as the CLI. Fooocus head/patch edits, Krea
+references, Image Prompt scripts, Enhance and safety filtering keep their
+existing paths. GPU upscalers can require an earlier release.
+
+In the benchmark log, `cpp_context_start` and `cpp_context_reuse` count completed
+helper renders with a new or existing context. `cpp_cli` counts completed CLI
+renders. `cpp_cli_fallback` counts retries after the helper was unavailable.
+Counts apply to render calls, including individual tiles.
 To disable reuse, set `FOOOCUS_CPP_REUSE=0` before launching Forward.
 
 Comparison runs always use the CLI for a cold start. The portable CUDA
@@ -562,7 +705,7 @@ tail: judge skin texture carefully.
 ### Warm context idle timeout
 
 The reused model context is released after 60 idle seconds. Any non-CPP
-task (Classic, Compare, image edits) releases it immediately, so the
+task (Classic or Compare) releases it immediately, so the
 hold only affects pauses inside the CPP backend. Set
 `FOOOCUS_CPP_IDLE` (15 to 900 seconds) to keep the warm context alive
 across pauses; `test_cuda.py` validates the value and prints the chosen
@@ -662,7 +805,7 @@ for the reverse arm. A fresh prompt restores the automatic selection.
 `Fooocus-Forward-CPP-1247.zip` installs the official upstream release
 `master-1247-bb5af6a` (SHA-256 `e230487167ff7accbfdbe93dd905f5ffe2dda1b5d20151802b16c18d75fd8a32`)
 as a parallel `cuda-1247` folder. The installed `cuda` folder stays
-untouched. Four upstream commits follow the pinned `master-1243-999f489`:
+untouched. Four upstream commits follow the former pin `master-1243-999f489`:
 an F16/BF16 alignment fix, pinned host memory reclamation and pageable
 weight-upload staging, plus documentation and an FFmpeg fix. The bundled
 ggml (and therefore the CUDA kernels) is identical to the pin, so steady
@@ -772,26 +915,28 @@ This test runs on the CPU and needs no model weights.
 
 The starter exposes the local PyTorch DLL directory to child processes.
 If the CUDA 12 libraries are missing or incompatible, extract the three
-DLLs in the [matching runtime ZIP](https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/cudart-sd-bin-win-cu12-x64.zip)
-beside `cuda/sd-cli.exe`. Its SHA-256 is
+DLLs in the [matching runtime ZIP](https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1265-7138cbe/cudart-sd-bin-win-cu12-x64.zip)
+beside `cuda-1265/sd-cli.exe`. Its SHA-256 is
 `fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d`.
 Keep those files separate from the Python installation. The NVIDIA display
 driver must support CUDA 12. The launcher installs no software.
 
 ### Build the local packages
 
-The default build takes the CUDA 12 archive from the
-[pinned release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1243-999f489)
-or the previously verified `SDXL-Test-CPP-CUDA12-999f489.zip`.
-The Vulkan build reuses only the Vulkan runtime from the original local
-test ZIP and optionally the verified inpaint companion. The script checks
-SHA-256 digests and includes the CLI, its DLLs and license files. Choose
-new output filenames.
+Both package builders accept the original Windows x64 ZIPs from the
+[pinned release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1265-7138cbe).
+The optional Vulkan inpaint companion retains its own verified build.
+Choose new output filenames for standalone runtime packages.
 
 ```powershell
-python tools/sd_cpp/package_windows.py sd-master-999f489-bin-win-cuda12-x64.zip CPP-CUDA12.zip
-python tools/sd_cpp/package_windows.py Fooocus-Advanced-0.9.4-SDXL-Test-Windows-x64.zip CPP-Vulkan.zip --backend vulkan --inpaint SDXL-Test-Fooocus-Inpaint-CPP.zip
+python tools/sd_cpp/package_windows.py sd-master-7138cbe-bin-win-cuda12-x64.zip CPP-CUDA12.zip
+python tools/sd_cpp/package_windows.py sd-master-7138cbe-bin-win-vulkan-x64.zip CPP-Vulkan.zip --backend vulkan --inpaint SDXL-Test-Fooocus-Inpaint-CPP.zip
 ```
+
+For offline working-tree updates put the original archives and the Vulkan
+companion in `release/SDXL-Test` and run
+`python -m tools.build_sync --runtime cuda --runtime vulkan`. Omit the
+runtime options for a small code-only update.
 
 ## Portable defaults and sampler selection
 
@@ -860,7 +1005,7 @@ in the configured VAE folder must be a local `.safetensors` file.
   with individual Stop At and Weight values. It runs the pinned sd-cli in
   [DGL mode](https://github.com/leejet/stable-diffusion.cpp/blob/999f489/docs/models/ip_adapter.md).
   It accepts an empty text prompt. Use the existing local files below.
-  PyraCanny, CPDS and mixing references with Inpaint or Vary/Upscale still
+  CPDS and mixing manually uploaded references with Inpaint or Vary/Upscale still
   need native Fooocus. A subsequent Enhance pass uses the generated image.
 - **Inpaint and Outpaint** use the existing input tabs. White selects the area to
   change. Mask upload, expansion, erosion, inversion and additional prompts
@@ -899,10 +1044,10 @@ in the configured VAE folder must be a local `.safetensors` file.
   worker. No remote SAM 3 endpoint or automatic fallback is used by this path.
 - **Lightning** and **Extreme Speed** use the corresponding local SDXL LoRAs.
   Fooocus V2 expansion uses the local Fooocus expansion files when present.
-- The CLI projects each denoised sampling step to RGB. These small previews
-  have less detail than the native Fooocus preview decoder. The worker reads
-  numbered frames from a private temporary directory, including the last
-  frames on exit. Slow clients may skip older frames. **Disable Preview**,
+- CPP projects each denoised sampling step to RGB. The helper transfers
+  previews through a private pipe. The CLI fallback reads numbered frames
+  from a private temporary directory. The UI encodes RGB previews as lossless
+  PNG at the original preview size. Slow clients may skip older frames. **Disable Preview**,
   **Black Out NSFW** and comparison mode suppress live previews.
   By default SDXL sends a projected preview every step at 1/8 width and height.
   Set `FOOOCUS_CPP_PREVIEW_INTERVAL=2` or `3` for fewer frames. Progress still
@@ -963,7 +1108,7 @@ The comparison uses the pre-migration archive, principally
 | Tiled Detail | 0.28 strength, position seeds, overlap, frequency anchoring and blending | Shared tile functions. Each tile has its own CLI process, without native adaptive batch retries. |
 | Enhance | Tab order, mask processing, optional separate objects, UOV before/after, prompts and final-only saving | Local SAM/SAM 3 use the companion for each mask. Standalone Enhance keeps the patch through the last step. Other detectors including clothing segmentation remain native. |
 | Image Prompt / FaceSwap | CLIP Vision and IP-Adapter attention hooks, face crop for FaceSwap | SDXL Plus via DGL, original face crop, separate weights and stop times. Attention scaling differs. |
-| PyraCanny / CPDS | Preprocessed edge or structure images, ControlNet weights and stop percentages | Native only. No silent substitution. |
+| PyraCanny / CPDS | Preprocessed edge or structure images, ControlNet weights and stop percentages | PyraCanny and prepared maps are available with CPP ControlNet. CPDS uses the native Fooocus path. |
 
 For image-to-image generation, Fooocus takes the last N steps from a schedule of
 `int(N / strength)` steps. The wrapper compensates for upstream sd-cli retaining
@@ -1034,7 +1179,7 @@ Importing image metadata never selects an executable.
   changing the default. Keep the native path for all existing advanced workflows.
 - Check real inpaint edges, outpaint seams, LoRAs, VAE color and Enhance results
   on CPU and Vulkan with installed weights.
-- Use native Fooocus for mixed Image Prompt edits, PyraCanny, CPDS, regional
+- Use native Fooocus for mixed Image Prompt edits, CPDS, regional
   boxes, SDXL refiners, non-SAM Enhance detectors, Hyper-SD, FreeU, DeepCache,
   ToMeSD and alternative guidance. The current CLI interface does not expose
   all the required conditioning, scheduling and model hooks.

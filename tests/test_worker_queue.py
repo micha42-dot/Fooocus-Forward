@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-from modules.worker_queue import WorkerQueue
+from modules.worker_queue import TaskEvents, WorkerQueue
 from modules import sd_cpp
 
 
@@ -29,7 +29,8 @@ def load_function(path, name, **scope):
 class Task:
     def __init__(self):
         self.args = [True]
-        self.yields = []
+        self.yields = TaskEvents()
+        self.renderer = sd_cpp.NATIVE
         self.results = []
         self.processing = False
         self.last_stop = False
@@ -39,8 +40,8 @@ class TestWorkerQueue(unittest.TestCase):
     def test_ui_keeps_images_across_text_updates_and_short_bursts(self):
         task = Task()
         task.renderer = sd_cpp.SD_CPP
-        task.yields = [['preview', (i, 'step', image)]
-                       for i, image in enumerate(['first', None, 'second', 'third', None])]
+        for i, image in enumerate(['first', None, 'second', 'third', None]):
+            task.yields.append(['preview', (i, 'step', image)])
         task.yields.append(['finish', ['final']])
         generate = load_function(
             'webui.py', 'generate_clicked', worker=SimpleNamespace(AsyncTask=Task, async_tasks=Mock()),
@@ -53,8 +54,8 @@ class TestWorkerQueue(unittest.TestCase):
                          ['first', 'second', 'third'])
         self.assertEqual(updates[-1][-1]['value'], ['final'])
         task.renderer = sd_cpp.NATIVE
-        task.yields = [['preview', (i, 'step', image)]
-                       for i, image in enumerate(['first', 'second', 'third'])]
+        for i, image in enumerate(['first', 'second', 'third']):
+            task.yields.append(['preview', (i, 'step', image)])
         task.yields.append(['finish', ['final']])
         updates = list(generate(task))
         self.assertEqual([frame['value'] for _, frame, _, _ in updates if frame.get('value')], ['third'])
@@ -73,16 +74,10 @@ class TestWorkerQueue(unittest.TestCase):
 
         queue = WorkerQueue(worker)
         ui = SimpleNamespace(Warning=Mock(), update=lambda **kwargs: kwargs)
-        deadline = time.monotonic() + 5
-
-        def sleep(seconds):
-            self.assertLess(time.monotonic(), deadline, 'UI stuck waiting for worker')
-            time.sleep(seconds)
-
         generate = load_function(
-            'webui.py', 'generate_clicked', worker=SimpleNamespace(AsyncTask=Task, async_tasks=queue),
+            'webui.py', 'generate_clicked', worker=SimpleNamespace(AsyncTask=Task, async_tasks=queue), sd_cpp=sd_cpp,
             modules=SimpleNamespace(html=Mock()), gr=ui,
-            time=SimpleNamespace(sleep=sleep, perf_counter=time.perf_counter),
+            time=time,
             args_manager=SimpleNamespace(args=SimpleNamespace(
                 disable_enhance_output_sorting=True, disable_image_log=False)))
         with patch('threading.excepthook') as hook:
@@ -114,17 +109,115 @@ class TestWorkerQueue(unittest.TestCase):
         queue.submit(queued)
         queue.submit(stopped)
         queue.cancel_pending(stopped)
-        self.assertEqual(stopped.yields, [['finish', []]])
+        self.assertEqual(stopped.yields.take(True, 1), ('finish', []))
         release.set()
-        deadline = time.monotonic() + 5
-        while not queued.yields or queued.yields[-1][0] != 'finish':
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(.01)
         for task in (active, queued):
+            self.assertEqual(task.yields.take(True, 5)[0], 'error')
+            expected = ['partial'] if task is active else []
+            self.assertEqual(task.yields.take(True, 5), ('finish', expected))
             self.assertFalse(task.processing)
-            self.assertEqual([flag for flag, _ in task.yields], ['error', 'finish'])
-        self.assertEqual(active.yields[-1][1], ['partial'])
-        self.assertEqual(stopped.yields, [['finish', []]])
+        for task in (active, queued, stopped):
+            with self.assertRaises(TimeoutError):
+                task.yields.take(True, 0)
+
+    def test_inputs_released_on_finish_cancel_and_startup_failure(self):
+        release = load_function('modules/async_worker.py', 'release_inputs')
+        for action in ('finish', 'cancel', 'startup'):
+            with self.subTest(action=action):
+                task = Task()
+                task.release_inputs = lambda: release(task)
+                task.fal_api_key = task.replicate_api_key = 'private'
+                task.uov_input_image = task.enhance_input_image = object()
+                task.inpaint_input_image = task.inpaint_mask_image_upload = object()
+                task.cn_tasks = {'reference': [object()]}
+                task.results = ['kept.png']
+                queue = WorkerQueue(None)
+                if action == 'finish':
+                    queue.finish(task)
+                elif action == 'cancel':
+                    task.last_stop = 'stop'
+                    queue.submit(task)
+                else:
+                    with patch('threading.Thread.start', side_effect=RuntimeError()), patch('traceback.print_exc'):
+                        queue.submit(task)
+                    self.assertEqual(task.yields.take(True, 0)[0], 'error')
+                self.assertEqual(task.yields.take(True, 0), ('finish', ['kept.png']))
+                self.assertEqual(task.fal_api_key, '')
+                self.assertEqual(task.replicate_api_key, '')
+                self.assertEqual(task.cn_tasks, {})
+                for field in ('uov_input_image', 'inpaint_input_image', 'inpaint_mask_image_upload', 'enhance_input_image'):
+                    self.assertIsNone(getattr(task, field))
+
+    def test_slow_consumer_releases_old_frames_across_results_without_losing_events(self):
+        import weakref
+        events = TaskEvents()
+        refs = []
+        for i in range(60):
+            frame = np.full((2, 2, 3), i, dtype=np.uint8)
+            refs.append(weakref.ref(frame))
+            events.append(['preview', (i, 'image', frame)])
+            events.append(['preview', (i, 'status', None)])
+            if i % 15 == 14:
+                events.append(['results', [i]])
+        events.append(['warning', 'warning'])
+        events.append(['error', 'error'])
+        events.append(['finish', ['final']])
+        self.assertEqual([i for i, ref in enumerate(refs) if ref() is not None], list(range(55, 60)))
+        received, images = [], []
+        while True:
+            kind, data = events.take(True, 0)
+            if kind != 'preview':
+                received.append((kind, data))
+            elif data[2] is not None:
+                images.append(data[0])
+            if kind == 'finish':
+                break
+        self.assertEqual(images, list(range(55, 60)))
+        self.assertEqual(received, [('results', [i]) for i in (14, 29, 44, 59)] + [
+            ('warning', 'warning'), ('error', 'error'), ('finish', ['final'])])
+
+    def test_gradio_state_copies_and_progress_messages_are_independent(self):
+        from copy import deepcopy
+        events = TaskEvents()
+        clone = deepcopy(events)
+        for i in range(1000):
+            clone.append(['preview', (i, 'progress', None)])
+        self.assertEqual(clone.take(True, 0), ('preview', (999, 'progress', None)))
+        for queue in (events, clone):
+            with self.assertRaises(TimeoutError):
+                queue.take(True, 0)
+
+    def test_grid_skips_mixed_sizes_before_decoding_and_pads_the_last_row(self):
+        grid = load_function('modules/async_worker.py', 'build_image_wall',
+                             np=np, os=os, math=math, Image=Image)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'source.png'
+            Image.new('RGB', (4, 3), 'red').save(path)
+            task = Task()
+            task.results = [path, np.zeros((3, 5, 3), np.uint8)]
+            with patch.object(np, 'asarray', side_effect=AssertionError('premature decode')):
+                grid(task)
+            self.assertEqual(len(task.results), 2)
+            cell = np.full((3, 4, 3), 91, np.uint8)
+            task.results = [path, cell, cell]
+            grid(task)
+            wall = task.results[-1]
+            self.assertEqual(wall.shape, (6, 8, 3))
+            self.assertEqual(wall[0, 0].tolist(), [255, 0, 0])
+            self.assertTrue(np.all(wall[3:, :4] == 91))
+            self.assertFalse(wall[3:, 4:].any())
+
+    def test_progress_png_roundtrips_noncontiguous_pixels(self):
+        from base64 import b64decode
+        from io import BytesIO
+        postprocess = load_function('modules/gradio_hijack.py', 'postprocess',
+                                    np=np, _Image=Image, Path=Path)
+        pixels = np.random.default_rng(42).integers(0, 256, (88, 123, 3), dtype=np.uint8)[:, ::-1]
+        url = postprocess(SimpleNamespace(fast_preview=True), pixels)
+        prefix, content = url.split(',', 1)
+        self.assertEqual(prefix, 'data:image/png;base64')
+        with Image.open(BytesIO(b64decode(content))) as decoded:
+            np.testing.assert_array_equal(decoded, pixels)
 
     def test_grid_reads_unicode_paths_as_rgb_and_skips_unreadable_files(self):
         grid = load_function('modules/async_worker.py', 'build_image_wall',

@@ -44,7 +44,7 @@ def refiner_program(req, preview):
     return '\n'.join(lines) + '\n'
 
 
-def sampling_lines(req, count, preview, *, tiled, switch=None):
+def sampling_lines(req, count, preview, *, tiled, switch=None, control=None):
     vae = literal((req.vae or req.checkpoint).resolve().as_posix())
     dims = f'width = {req.width}, height = {req.height}'
     tiles = ', tiling = tiling()' if tiled else ''
@@ -57,7 +57,8 @@ def sampling_lines(req, count, preview, *, tiled, switch=None):
                 f'make_sigmas(guided, latent = base, scheduler = "{SCHEDULERS[req.scheduler]}", steps = {schedule_steps})')
     # Build the sigma schedule from a single predictor even for a joint run.
     predictor = 'guided'
-    lines = [f'guided = cfg(predictor(unet, pos{count}), predictor(unet, neg{count}), scale = {req.cfg})']
+    positive, negative = control or (f'pos{count}', f'neg{count}')
+    lines = [f'guided = cfg(predictor(unet, {positive}), predictor(unet, {negative}), scale = {req.cfg})']
     if switch is not None:
         lines.extend([
             f'late = cfg(predictor(refiner, pos{count}), predictor(refiner, neg{count}), scale = {req.cfg})',

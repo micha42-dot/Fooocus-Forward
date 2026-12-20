@@ -16,6 +16,12 @@ class FakeTensor:
         self.detached = True
         return self
 
+    def untyped_storage(self):
+        return self
+
+    def data_ptr(self):
+        return id(self)
+
     def clone(self):
         self.cloned = True
         return self
@@ -35,11 +41,24 @@ class ConvertCkptTest(unittest.TestCase):
 
         self.assertEqual(list(cleaned), ['model.weight'])
         self.assertIs(cleaned['model.weight'], tensor)
-        self.assertTrue(tensor.detached and tensor.cloned and tensor.made_contiguous)
+        self.assertTrue(tensor.detached and tensor.made_contiguous)
+        self.assertFalse(tensor.cloned)
         # A plain tensor dict passes through without the state_dict hop.
         direct = ckpt.prepare({'a.weight': wrapped})
         self.assertEqual(list(direct), ['a.weight'])
         self.assertEqual(ckpt.prepare([1, 2, 3]), {})
+
+    def test_shared_storage_and_existing_output(self):
+        tensor = FakeTensor()
+        ckpt.prepare({'a': tensor, 'b': tensor})
+        self.assertTrue(tensor.cloned)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'a.ckpt'
+            src.touch()
+            dest = src.with_suffix('.safetensors')
+            dest.write_bytes(b'keep')
+            self.assertEqual(ckpt.main(['x', str(src)]), 1)
+            self.assertEqual(dest.read_bytes(), b'keep')
 
     def test_main_rejects_unsupported_names_before_torch_imports(self):
         with tempfile.TemporaryDirectory() as temporary:

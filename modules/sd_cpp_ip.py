@@ -18,29 +18,41 @@ class Reference:
 
 
 def _installed(folder, *names):
+    from modules.sd_cpp_downloads import SD_REFERENCE_FILES, installed_asset
+    catalog = {name: asset for _, name, asset in SD_REFERENCE_FILES}
     for name in names:
         path = Path(folder) / name
-        if path.is_file():
+        if name in catalog:
+            path = installed_asset(path, catalog[name])
+            if path is not None:
+                return path.resolve()
+        elif path.is_file() and path.stat().st_size:
             return path.resolve()
     raise BackendError(f'Missing local Image Prompt file in {folder}: {" or ".join(names)}')
 
 
-def prepare(job, config):
+def prepare(job, config, sd1=False):
     from modules import flags
-    from modules.util import HWC3, resize_image
+    from modules.sd_cpp_control import prepare as prepare_controls
 
-    supported = {flags.cn_ip: 'ip-adapter-plus_sdxl_vit-h',
-                 flags.cn_ip_face: 'ip-adapter-plus-face_sdxl_vit-h'}
-    if any(tasks for kind, tasks in job.cn_tasks.items() if kind not in supported):
-        raise BackendError('PyraCanny and CPDS require the native renderer. Choose ImagePrompt or FaceSwap.')
+    family = 'sd1' if sd1 else 'sdxl'
+    supported = {flags.cn_ip: 'ip-adapter-plus_sd15' if sd1 else 'ip-adapter-plus_sdxl_vit-h'}
+    tasks = getattr(job, 'cn_tasks', {})
+    if sd1 and tasks.get(flags.cn_ip_face):
+        raise BackendError('CPP FaceSwap uses the SDXL Plus Face adapter. Use ImagePrompt with SD 1.5.')
+    if not sd1:
+        supported[flags.cn_ip_face] = 'ip-adapter-plus-face_sdxl_vit-h'
+    controls = prepare_controls(job, config, family)
     refs = []
     for kind, stem in supported.items():
-        for pixels, stop, weight in job.cn_tasks.get(kind, ()):
+        for pixels, stop, weight in tasks.get(kind, ()):
             if not 0 <= stop <= 1 or not 0 <= weight <= 2:
                 raise BackendError('Check Image Prompt Stop At and Weight.')
             if not stop or not weight:
                 continue
             adapter = _installed(config.path_controlnet, stem + '.safetensors', stem + '.bin')
+            from modules.util import HWC3, resize_image
+
             pixels = HWC3(pixels)
             if kind == flags.cn_ip_face and not job.skipping_cn_preprocessor:
                 # The native cropper initializes both models and would otherwise download them.
@@ -52,11 +64,13 @@ def prepare(job, config):
                 pixels = crop_image(pixels)
             pixels = resize_image(pixels, 224, 224, resize_mode=0)
             refs.append(Reference(pixels, adapter, float(stop), float(weight)))
-    if not refs:
-        raise BackendError('Provide an Image Prompt or FaceSwap image with positive Stop At and Weight.')
-    vision = _installed(config.path_clip_vision, 'clip_vision_vit_h.safetensors', 'clip_vision_h.safetensors')
+    if not refs and not controls:
+        raise BackendError('Provide an Image Prompt or ControlNet map with positive Stop At and Weight.')
+    vision = (_installed(config.path_clip_vision, 'clip_vision_vit_h.safetensors', 'clip_vision_h.safetensors')
+              if refs else None)
     negative = Path(config.path_controlnet) / 'fooocus_ip_negative.safetensors'
-    return ImagePrompts(vision, negative if negative.is_file() else None, tuple(refs))
+    return ImagePrompts(vision, negative if refs and not sd1 and negative.is_file() else None,
+                        tuple(refs), family=family, controls=controls)
 
 
 def masked_reference(config, request):
@@ -110,18 +124,19 @@ def _flatten_adapter(source, destination):
 
 @dataclass(frozen=True)
 class ImagePrompts:
-    vision: Path
+    vision: Path | None
     negative: Path | None
     references: tuple[Reference, ...]
     family: str = 'sdxl'
     masked: bool = False
+    controls: tuple = ()
 
     def write(self, directory, request, cancelled, preview):
         adapters = {}
         for index, ref in enumerate(self.references):
             if cancelled():
                 raise Cancelled()
-            Image.fromarray(ref.image).save(directory / f'ref-{index}.png')
+            Image.fromarray(ref.image).save(directory / f'ref-{index}.png', compress_level=0)
             if ref.adapter not in adapters:
                 path = ref.adapter
                 if path.suffix == '.bin':
@@ -137,18 +152,22 @@ class ImagePrompts:
                 np.save(directory / 'negative.npy', data.float().reshape(16, 2048).numpy())
             except Exception as exc:
                 raise BackendError('Check fooocus_ip_negative.safetensors in controlnet.') from exc
+        if self.controls:
+            from modules.sd_cpp_control import save_maps
+            save_maps(directory, self.controls, request)
         script = self.program(request, adapters, preview)
         (directory / 'ip.dgl').write_text(script, encoding='utf-8')
 
     def program(self, req, adapters, preview):
-        lines = ['# version: 0.0.0', 'fn main() {',
-                 f'vision = load_vision_encoder({literal(self.vision.as_posix())})']
+        lines = ['# version: 0.0.0', 'fn main() {']
+        if self.vision:
+            lines.append(f'vision = load_vision_encoder({literal(self.vision.as_posix())})')
         ids = {key: i for i, key in enumerate(adapters)}
         for key, path in adapters.items():
             lines.append(f'adapter{ids[key]} = ip_adapter::load({literal(path.as_posix())}, family = {literal(self.family)})')
         if self.negative:
             lines.append('negative_image = tensor::load("negative.npy")')
-        else:
+        elif self.references:
             lines.append('empty = encode_vision(vision, image::load("ref-0.png"), pooled = false, '
                          'clip_skip = 2, zero_input = true)')
             for i in ids.values():
@@ -168,5 +187,12 @@ class ImagePrompts:
             lines.extend([f'pos{i+1} = ip_adapter::apply(pos{i}, adapter{n}, tokens{i}, {args})',
                           f'neg{i+1} = ip_adapter::apply(neg{i}, adapter{n}, {negative}, {args})'])
         count = len(self.references)
-        lines += sampling_lines(req, count, preview, tiled=req.vae_tiling if self.masked else True)
+        sampling_options = {}
+        if self.controls:
+            from modules.sd_cpp_control import condition_lines
+            control, positive, negative = condition_lines(self.controls, self.family, f'pos{count}', f'neg{count}')
+            lines += control
+            sampling_options['control'] = positive, negative
+        lines += sampling_lines(req, count, preview, tiled=req.vae_tiling if self.masked else True,
+                                **sampling_options)
         return '\n'.join(lines) + '\n'

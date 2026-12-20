@@ -240,7 +240,7 @@ class TestForward(unittest.TestCase):
             profile.step(3, 3)
             profile.close()
             self.assertFalse(profile.thread.is_alive())
-        request = Mock(width=64, height=64, steps=3, loras=[], prompt='private')
+        request = Mock(width=64, height=64, sampling_steps=3, loras=[], prompt='private', hires=None)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             profile.report({}, request)
             Profile().report({}, request)
@@ -333,9 +333,29 @@ class TestForward(unittest.TestCase):
         self.assertEqual(engine.stats['staging_mib'], 6.0)
         self.assertEqual(engine.stats['eviction_events'], 1)
 
+    def test_hires_phase_and_step_number_use_the_native_pass(self):
+        from modules.sd_cpp_finish import HighRes, HIGH_RES
+        engine = Engine.__new__(Engine)
+        engine.send = Mock()
+        engine.profile, engine.sampling, engine.phase = True, False, 'decode'
+        engine.step_times, engine.stats, engine.hires_base = [], {}, 8
+        record = Sampling(2, 1.5)
+        for step in (0, 1):
+            event = Event(b'sampling', b'', b'steps', step, 8, c.addressof(record))
+            engine._progress(c.pointer(event), None)
+        engine._log(2, b'weight residency evicted 1.00 MiB of staged weights on CUDA0', None)
+        engine.send.assert_called_once_with('step', 9)
+        self.assertEqual(engine.stats['phases']['hires']['eviction_events'], 1)
+        req = RenderRequest(Path(__file__), 'a', 'b', 1152, 896, 1, 8, 4, 'euler', 'karras', 2,
+                            hires=HighRes(next(iter(HIGH_RES))))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            Profile().report(engine.stats, req)
+        self.assertIn('1152 x 896 -> 1728 x 1344 16 steps', output.getvalue())
+        self.assertIn('transfers High-Res: evictions=1', output.getvalue())
+
     def test_profile_report_lists_phase_transfers_without_empty_phases(self):
         profile = Profile()
-        request = Mock(width=64, height=64, steps=3, loras=[])
+        request = Mock(width=64, height=64, sampling_steps=3, loras=[], hires=None)
         info = {'phases': {'first': {'staging_mib': 2.5, 'segments': 2, 'eviction_events': 1},
                            'steps': {'eviction_events': 4},
                            'decode': {}}}

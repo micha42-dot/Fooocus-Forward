@@ -162,6 +162,13 @@ class Turbo(unittest.TestCase):
             self.assertEqual((sd.sampler_name, sd.scheduler_name), ('dpmpp_2m_sde_gpu', 'karras'))
             self.assertEqual((sd.base_model_name, sd.style_selections), ('base.safetensors', ['V2']))
             self.assertTrue(sd.cpp_ucache)
+            self.assertFalse(hasattr(sd, 'cpp_finish'))
+            inputs.update(finish_method='Refine (same size)', finish_strength=.25, finish_steps=7, finish_keep=True,
+                          finish_model=turbo.BASE_PREFIX[sd_cpp.Z_IMAGE] + self.names[0])
+            self.assertEqual(task(sd_cpp.FLUX_KLEIN).cpp_finish,
+                             ('Refine (same size)', inputs['finish_model'], .25, 7, True, tuple(self.names[1:])))
+            inputs['renderer'] = sd_cpp.COMPARE
+            self.assertFalse(hasattr(task(sd_cpp.SD_CPP), 'cpp_finish'))
 
     def test_invalid_recipe_does_not_run(self):
         for change in (dict(width=72), dict(vae=None), dict(cfg=4.), dict(steps=61), dict(ucache=True),

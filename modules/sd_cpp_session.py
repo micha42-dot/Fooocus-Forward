@@ -50,23 +50,34 @@ def library_for(cli):
 def identity(path):
     path = path.resolve(strict=True)
     stat = path.stat()
-    return str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns
+    from modules.model_signature import change_time_ns
+    return str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, change_time_ns(path, stat)
 
 
 def prepare(library, req, preview, mmap):
-    from modules.sd_cpp import (SAMPLERS, UCACHE_THRESHOLD, UCACHE_START, UCACHE_END,
+    from modules.sd_cpp import (BackendError, SAMPLERS, UCACHE_THRESHOLD, UCACHE_START, UCACHE_END,
                                 VAE_TILE_SIZE, VAE_TILE_OVERLAP)
 
-    context = {'model_path': str(req.checkpoint.resolve()), 'run_once': False, 'enable_mmap': mmap}
-    if req.vae:
-        context['vae_path'] = str(req.vae.resolve())
+    # Resolve each weight once. The loaded path and cache identity must agree.
+    checkpoint = identity(req.checkpoint)
+    vae = identity(req.vae) if req.vae else None
+    llm = identity(req.llm) if req.llm else None
+    loras = tuple((identity(path), weight) for path, weight in req.loras)
+    context = {'model_path': checkpoint[0], 'run_once': False, 'enable_mmap': mmap}
+    if vae:
+        context['vae_path'] = vae[0]
     schedule_steps, fraction = req.schedule()
     image = {'width': req.width, 'height': req.height, 'seed': req.seed, 'clip_skip': req.clip_skip,
              'prompt': req.prompt, 'negative_prompt': req.negative, 'sample.method': SAMPLERS[req.sampler],
              'sample.steps': schedule_steps, 'sample.guidance.txt_cfg': float(req.cfg)}
+    if req.hires:
+        w, h = req.output_size
+        image.update({'hires.enabled': True, 'hires.upscaler': 'latent', 'hires.target_width': w,
+                      'hires.target_height': h, 'hires.steps': req.hires.steps,
+                      'hires.denoising_strength': float(req.hires.strength)})
     if req.llm:
         context['diffusion_model_path'] = context.pop('model_path')
-        context.update(llm_path=str(req.llm.resolve()), params_backend='*=cpu')
+        context.update(llm_path=llm[0], params_backend='*=cpu')
         image.pop('clip_skip')
         image.pop('negative_prompt')
     if req.init_image is not None:
@@ -80,7 +91,7 @@ def prepare(library, req, preview, mmap):
             image.update({'vae_tiling.tile_size_w': VAE_TILE_SIZE, 'vae_tiling.tile_size_h': VAE_TILE_SIZE,
                           'vae_tiling.target_overlap': VAE_TILE_OVERLAP})
     if req.loras:
-        image['loras'] = [(str(path.resolve()), weight) for path, weight in req.loras]
+        image['loras'] = [(stamp[0], weight) for stamp, weight in loras]
     if library.name in ('forward-kv.dll', 'forward-detail.dll'):
         # The host library uses the stock CUDA plugin, but has no CUDA driver
         # probe compiled in. Match automatic SM75+ choices on this launcher.
@@ -118,16 +129,24 @@ def prepare(library, req, preview, mmap):
         image['sample.scheduler'] = req.cpp_scheduler
     else:
         image['sample.sigmas'] = levels
-    key = (identity(library), identity(req.checkpoint), identity(req.vae) if req.vae else None,
-           tuple((identity(path), weight) for path, weight in req.loras), mmap, context.get('attn_type'),
+    key = (identity(library), checkpoint, vae, loras, mmap, context.get('attn_type'),
            context.get('conv_direct_mode'), context.get('linear_type'), context.get('tensor_type_rules'),
            context.get('batched_cfg'), req.detail, req.test_speed is not None,
-           req.split_backend, identity(req.llm) if req.llm else None)
-    return key, dict(context=context, image=image, preview=req.preview_interval if preview else 0,
-                     masked=req.mask is not None)
+           req.split_backend, llm)
+    job = dict(context=context, image=image, preview=req.preview_interval if preview else 0,
+               masked=req.mask is not None)
+    if req.references:
+        # Per-request tensors, never part of the warm model key. The helper
+        # consumes raw RGB after the optional init image and grayscale mask.
+        if len(req.references) > 4 or any(
+                not isinstance(p, np.ndarray) or p.ndim != 3 or p.shape[2] != 3 or p.dtype != np.uint8
+                or not all(16 <= n <= 4096 for n in p.shape[:2]) for p in req.references):
+            raise BackendError('Use up to four RGB reference images with sides between 16 and 4096 pixels.')
+        job['ref_sizes'] = [[p.shape[1], p.shape[0]] for p in req.references]
+    return key, job
 
 
-def exchange(process, payload, first, events, source=None, mask=None):
+def exchange(process, payload, first, events, source=None, mask=None, references=()):
     """Keep waiting, reading and large prompt writes cancellable by the worker."""
     try:
         if first:
@@ -136,11 +155,9 @@ def exchange(process, payload, first, events, source=None, mask=None):
                 raise ValueError()
             events.put(('ready', devices, None))
         process.stdin.write(payload)
-        if source is not None:
-            # Raw RGB follows the JSON header. Keep the write cancellable.
-            process.stdin.write(memoryview(np.ascontiguousarray(source)).cast('B'))
-        if mask is not None:
-            process.stdin.write(memoryview(np.ascontiguousarray(mask)).cast('B'))
+        for pixels in (source, mask, *references):
+            if pixels is not None:
+                process.stdin.write(memoryview(np.ascontiguousarray(pixels)).cast('B'))
         process.stdin.flush()
         last = time.monotonic()
         while True:
@@ -159,15 +176,17 @@ def exchange(process, payload, first, events, source=None, mask=None):
             if kind == 'error':
                 events.put(('failed', info, None))
                 return
-            if kind not in ('step', 'image') or not (0 <= w <= 4096 and 0 <= h <= 4096):
+            if kind not in ('step', 'image') or not (0 <= w <= 4096 and 0 <= h <= 4096) or bool(w) != bool(h):
                 raise ValueError()
             pixels = None
             if w and h:
-                raw = process.stdout.read(w*h*3)
-                pixels = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
-                # Preview arrays own a reference to raw. Final images must remain writable.
-                if kind == 'image':
-                    pixels = pixels.copy()
+                # The subprocess pipe is buffered. Fill the final allocation
+                # directly and reject a short read before exposing any pixels.
+                pixels = np.empty((h, w, 3), dtype=np.uint8)
+                if process.stdout.readinto(pixels) != pixels.nbytes:
+                    raise EOFError('Incomplete CPP output')
+                if kind == 'step':
+                    pixels.setflags(write=False)
             events.put((kind, info, pixels))
             if kind == 'image':
                 return
@@ -254,14 +273,17 @@ class Session:
                 self._close()
                 print('[CPP] Idle model released.', flush=True)
 
-    def render(self, library, req, mmap, cancelled, progress, timeout, on_start, warn, preview, record_stage):
+    def render(self, library, req, mmap, cancelled, progress, timeout, on_start, warn, preview, record_stage,
+               record_counter=None):
         from modules.sd_cpp import BackendError, Cancelled
 
         with self.lock:
             key, job = prepare(library, req, preview is not None, mmap)
             if self.key != key or (self.process and self.process.poll() is not None):
                 self._close()
-            if self.failed_key == key and time.monotonic() < self.retry_after:
+            # A build without reference tensor lists can still run normal jobs.
+            failure_key = (key, bool(req.references))
+            if self.failed_key == failure_key and time.monotonic() < self.retry_after:
                 return None
             if self.timer:
                 self.timer.cancel()
@@ -287,8 +309,8 @@ class Session:
                 if on_start:
                     on_start(self.process)
                 events = queue.SimpleQueue()
-                threading.Thread(target=exchange, args=(self.process, payload, first, events, req.init_image, req.mask),
-                                 daemon=True).start()
+                args = (self.process, payload, first, events, req.init_image, req.mask, req.references)
+                threading.Thread(target=exchange, args=args, daemon=True).start()
                 print('[CPP] Starting local runtime.' if first else '[CPP] Reusing model context.', flush=True)
                 frames = 0
                 while True:
@@ -317,14 +339,14 @@ class Session:
                         print('[CPP] Available devices:', ', '.join(info), flush=True)
                     elif kind == 'step':
                         if profile:
-                            profile.step(info, req.steps)
+                            profile.step(info, req.sampling_steps)
                         if preview and pixels is not None:
                             preview(info, pixels)
                             frames += 1
                         else:
                             progress(info)
                     elif kind == 'image':
-                        if pixels is None or pixels.shape != (req.height, req.width, 3):
+                        if pixels is None or pixels.shape != (*req.output_size[::-1], 3):
                             raise RuntimeUnavailable('Invalid CPP output')
                         if info.get('lora_error'):
                             raise BackendError('CPP could not load a selected LoRA. Check the file and refresh the list.')
@@ -342,7 +364,7 @@ class Session:
                         if 'first' in info and record_stage:
                             record_stage('sd_cpp_first_step', info['first'])
                         if 'step_mean' in info:
-                            times.append(f"steps 2-{req.steps} avg={info['step_mean']:.3f}s")
+                            times.append(f"steps 2-{req.sampling_steps} avg={info['step_mean']:.3f}s")
                             if record_stage:
                                 record_stage('sd_cpp_step_mean', info['step_mean'])
                         if req.cfg_cutoff:
@@ -378,6 +400,8 @@ class Session:
                         if profile:
                             profile.report(info, req)
                         print('[CPP] Timings:', ', '.join(times), flush=True)
+                        if record_counter:
+                            record_counter('cpp_context_start' if first else 'cpp_context_reuse')
                         self.timer = threading.Timer(IDLE_SECONDS, self._expire)
                         self.timer.daemon = True
                         self.timer.start()
@@ -386,7 +410,7 @@ class Session:
                 self._close()
                 if cancelled():
                     raise Cancelled()
-                self.failed_key = key
+                self.failed_key = failure_key
                 self.retry_after = time.monotonic() + 300
                 if req.test_speed is not None:
                     raise BackendError(f'Detail comparison stopped ({exc}). Check the CUDA package.') from exc

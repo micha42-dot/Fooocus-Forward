@@ -1,6 +1,3 @@
-import torch
-
-
 GUIDANCE_STANDARD = 'Standard'
 GUIDANCE_APG = 'APG'
 GUIDANCE_CFGPP = 'CFG++'
@@ -66,6 +63,8 @@ def adaptive_projected_guidance(
         momentum=-0.5,
         norm_threshold=15.0,
         eta=0.0):
+    import torch
+
     update = cond - uncond
     if running_average is not None:
         update = update + float(momentum) * running_average

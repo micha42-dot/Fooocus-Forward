@@ -1,8 +1,12 @@
 """Local split weights for the pinned stable-diffusion.cpp Z-Image Turbo and FLUX.2 Klein 4B recipes."""
+import os
 from pathlib import Path
+import stat
+from stat import S_ISREG
 import re
 import struct
 
+from modules.model_signature import inspect_header
 from modules.sd_cpp import BackendError, FLUX3_KLEIN, FLUX_BACKENDS, FLUX_KLEIN, KREA_TURBO, REFERENCE_BACKENDS, SPLIT_BACKENDS, Z_IMAGE
 
 # Match the published leejet, unsloth and Comfy-Org filenames. Never offer an
@@ -33,12 +37,17 @@ _SLOTS = {Z_IMAGE: _Z_IMAGE, FLUX_KLEIN: _FLUX, FLUX3_KLEIN: _FLUX3, KREA_TURBO:
 VISION_FILES = ('mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf', 'mmproj-Qwen3VL-4B-Instruct-F16.gguf')
 
 
-def _matches(name, slot, backend):
-    path = Path(name)
+def _matches_any(path, slot, backends):
     suffixes = ('.safetensors', '.sft') if slot == 2 else ('.safetensors', '.gguf')
+    if path.suffix.lower() not in suffixes:
+        return False
     stem = re.sub(r'[^a-z0-9]', '', path.stem.lower())
-    return (path.suffix.lower() in suffixes and re.fullmatch(_SLOTS[backend][slot][2], stem)
-            and not any(word in stem for word in ('lora', 'control', 'patch', 'mmproj')))
+    return (not any(word in stem for word in ('lora', 'control', 'patch', 'mmproj'))
+            and any(re.fullmatch(_SLOTS[backend][slot][2], stem) for backend in backends))
+
+
+def _matches(name, slot, backend):
+    return _matches_any(Path(name), slot, (backend,))
 
 
 def model_folders(config):
@@ -46,32 +55,81 @@ def model_folders(config):
             getattr(config, 'paths_z_image_vae', [config.path_vae]))
 
 
-def _compatible_path(path, slot, backend, signature=None):
-    from modules.sd_cpp_downloads import catalog_match
-    match = catalog_match(path, slot, backend, signature)
+def _compatible_path(path, slot, backend, matches=None):
+    if matches is None:
+        from modules.sd_cpp_downloads import CatalogIndex
+        matches = CatalogIndex(slot, (backend,)).matches(path, path.stat())
+    match = matches.get(backend)
     if match is not None:
         return match
-    return bool(_matches(path.name, slot, backend) and _check_header(path, slot, backend))
+    if not _matches(path.name, slot, backend):
+        return False
+    if path.suffix.lower() == '.gguf':
+        return bool(_check_header(path, slot, backend))
+    # Filenames and catalog matches above are family-specific. The tensor
+    # layouts below are shared for Qwen encoders and the two FLUX VAEs.
+    if slot == 1:
+        backend = Z_IMAGE
+    elif slot == 2 and backend in FLUX_BACKENDS:
+        backend = FLUX_KLEIN
+    return inspect_header(path, _check_header, slot, backend)
 
 
-def scan(config, backends=SPLIT_BACKENDS):
+def _weight_candidates(root, slot, catalog, backends):
+    # On Windows, directory entries already include sizes. Avoid opening
+    # every unrelated weight twice for stat and symlink checks. Use a fresh
+    # Path.stat() below for real candidates, including file IDs on Windows.
+    pending = [root]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            # Windows junctions can point back into the parent tree.
+                            # The configured root itself may still be a junction.
+                            if os.name == 'nt' and getattr(entry.stat(follow_symlinks=False), 'st_reparse_tag', 0) == (
+                                    stat.IO_REPARSE_TAG_MOUNT_POINT):
+                                continue
+                            pending.append(entry.path)
+                            continue
+                        if not entry.name.lower().endswith(('.gguf', '.safetensors', '.sft')):
+                            continue
+                        path = Path(entry.path)
+                        suffix = path.suffix.lower()
+                        if not suffix:
+                            continue
+                        if ((entry.stat().st_size, suffix) not in catalog.by_size and not entry.is_symlink()
+                                and not _matches_any(path, slot, backends)):
+                            continue
+                        yield path
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def scan(config, backends=SPLIT_BACKENDS, *, slots=(0, 1, 2)):
     """One snapshot per refresh. Keep the first valid copy across search roots."""
-    from modules.sd_cpp_downloads import file_signature
+    from modules.sd_cpp_downloads import CatalogIndex
     index = {backend: [{}, {}, {}] for backend in backends}
-    for slot, roots in enumerate(model_folders(config)):
+    folders = model_folders(config)
+    for slot in slots:
+        roots = folders[slot]
+        catalog = CatalogIndex(slot, index)
         for root in dict.fromkeys(Path(folder).resolve() for folder in roots):
-            for path in root.rglob('*'):
-                if path.suffix.lower() not in ('.gguf', '.safetensors', '.sft'):
-                    continue
+            for path in _weight_candidates(root, slot, catalog, index):
                 try:
                     resolved = path.resolve()
-                    if (not resolved.is_relative_to(root) or not resolved.is_file()
-                            or resolved.suffix.lower() != path.suffix.lower()):
+                    if not resolved.is_relative_to(root) or resolved.suffix.lower() != path.suffix.lower():
+                        continue
+                    info = resolved.stat()
+                    if not S_ISREG(info.st_mode):
                         continue
                     name = str(path.relative_to(root))
-                    signature = file_signature(resolved)
+                    matches = catalog.matches(resolved, info)
                     for backend, rows in index.items():
-                        if name not in rows[slot] and _compatible_path(resolved, slot, backend, signature):
+                        if name not in rows[slot] and _compatible_path(resolved, slot, backend, matches):
                             rows[slot][name] = resolved
                 except (OSError, ValueError, RuntimeError, struct.error, IndexError):
                     continue
@@ -87,6 +145,28 @@ def choices(config, backend=Z_IMAGE, index=None):
     if index is None:
         index = scan(config, (backend,))
     return [list(files) for files in index[backend]]
+
+
+class ImportChoices:
+    """Share local choices between metadata resolution and UI updates for one import."""
+
+    def __init__(self, config):
+        self.config = config
+        self._models = {}
+        self._loras = {}
+
+    def models(self, backend, second=None):
+        if backend not in self._models:
+            families = (backend, second) if second and second != backend else (backend,)
+            index = scan(self.config, families) if len(families) > 1 else None
+            for family in families:
+                self._models[family] = choices(self.config, family, index)
+        return self._models[backend]
+
+    def loras(self, backend):
+        if backend not in self._loras:
+            self._loras[backend] = lora_choices(self.config.lora_filenames, backend)
+        return self._loras[backend]
 
 
 def initial_backend(config, index=None):
@@ -116,15 +196,14 @@ def _check_header(path, slot, backend):
     except SafetensorError:
         return False
     with opened as weights:
-        for key in weights.keys():
-            if slot == 0 and backend == KREA_TURBO:
-                keys = weights.keys()
-                return (any(k.endswith(('blocks.0.attn.wq.weight', 'blocks.0.attn.wq.weight_scale')) for k in keys)
-                        and any(k.endswith(('blocks.0.attn.gate.weight', 'blocks.0.attn.gate.weight_scale')) for k in keys))
-            if slot == 0 and backend == FLUX3_KLEIN:
-                keys = weights.keys()
-                return (any(k.endswith('emb_in.image.weight') for k in keys)
-                        and any(k.endswith('txt_in.weight') for k in keys))
+        keys = weights.keys()
+        if slot == 0 and backend == KREA_TURBO:
+            return (any(k.endswith(('blocks.0.attn.wq.weight', 'blocks.0.attn.wq.weight_scale')) for k in keys)
+                    and any(k.endswith(('blocks.0.attn.gate.weight', 'blocks.0.attn.gate.weight_scale')) for k in keys))
+        if slot == 0 and backend == FLUX3_KLEIN:
+            return (any(k.endswith('emb_in.image.weight') for k in keys)
+                    and any(k.endswith('txt_in.weight') for k in keys))
+        for key in keys:
             if slot == 0 and backend == FLUX_KLEIN:
                 if key.endswith(('txt_in.weight', 'context_embedder.weight')):
                     return list(weights.get_slice(key).get_shape()) == [3072, 7680]
@@ -201,8 +280,18 @@ def base_selection(value):
 
 
 def lora_choices(filenames, backend):
-    return [name for name in filenames if Path(name).parts[0].casefold() == LORA_FOLDERS[backend].casefold()
-            and Path(name).suffix.lower() == '.safetensors' and len(Path(name).parts) > 1]
+    family = LORA_FOLDERS[backend].casefold()
+    # Most entries in a shared library belong to another family. Parse paths
+    # only for potential matches, including names with a leading './'.
+    prefixes = (family + '/', family + '\\', '.')
+    choices = []
+    for name in filenames:
+        if not os.fspath(name).casefold().startswith(prefixes):
+            continue
+        path = Path(name)
+        if len(path.parts) > 1 and path.parts[0].casefold() == family and path.suffix.lower() == '.safetensors':
+            choices.append(name)
+    return choices
 
 
 def configure(job, selection, loras=()):
@@ -228,6 +317,7 @@ def configure(job, selection, loras=()):
 
 
 def find_vision(config):
+    from modules.sd_cpp_downloads import KREA_VISION, verified
     for folder in config.paths_text_encoders:
         root = Path(folder).resolve()
         for name in VISION_FILES:
@@ -236,6 +326,8 @@ def find_vision(config):
                 if not path.is_relative_to(root) or not path.is_file():
                     continue
                 try:
+                    if name == KREA_VISION.filename and not verified(path, KREA_VISION):
+                        continue
                     if _check_header(path, 1, KREA_TURBO):
                         return path
                 except (OSError, struct.error):
@@ -263,8 +355,13 @@ def references(job):
 
     if not job.input_image_checkbox or job.current_tab != 'ip':
         return ()
+    if job.renderer == Z_IMAGE:
+        tasks = getattr(job, 'cn_tasks', {})
+        if any(tasks.get(kind) for kind in (flags.cn_ip, flags.cn_ip_face)):
+            raise BackendError('Use PyraCanny or a prepared Control Map for Z-Image Turbo.')
+        return ()
     if job.renderer not in REFERENCE_BACKENDS:
-        raise BackendError('Use Upscale or Variation, or Inpaint or Outpaint with Z-Image Turbo.')
+        raise BackendError('Choose a reference-capable CPP model.')
     rows = job.cn_tasks.get(flags.cn_ip, ())
     if (not rows or len(rows) > 4
             or any(items for kind, items in job.cn_tasks.items() if kind != flags.cn_ip)):

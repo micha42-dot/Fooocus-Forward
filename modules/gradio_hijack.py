@@ -80,6 +80,7 @@ class Image(
         interactive: bool | None = None,
         visible: bool = True,
         streaming: bool = False,
+        fast_preview: bool = False,
         elem_id: str | None = None,
         elem_classes: list[str] | str | None = None,
         mirror_webcam: bool = True,
@@ -109,6 +110,7 @@ class Image(
             min_width: minimum pixel width, will wrap if not sufficient screen space to satisfy this value. If a certain scale value results in this Component being narrower than min_width, the min_width parameter will be respected first.
             interactive: if True, will allow users to upload and edit an image; if False, can only be used to display images. If not provided, this is inferred based on whether the component is used as an input or output.
             visible: If False, component will be hidden.
+            fast_preview: Use lossless PNG encoding optimized for RGB previews.
             streaming: If True when used in a `live` interface, will automatically stream webcam feed. Only valid is source is 'webcam'.
             elem_id: An optional string that is assigned as the id of this component in the HTML DOM. Can be used for targeting CSS styles.
             elem_classes: An optional list of strings that are assigned as the classes of this component in the HTML DOM. Can be used for targeting CSS styles.
@@ -144,6 +146,7 @@ class Image(
             self.tool = tool
         self.invert_colors = invert_colors
         self.streaming = streaming
+        self.fast_preview = fast_preview
         self.show_download_button = show_download_button
         if streaming and source != "webcam":
             raise ValueError("Image streaming only available if source is 'webcam'.")
@@ -323,6 +326,23 @@ class Image(
         if y is None:
             return None
         if isinstance(y, np.ndarray):
+            if self.fast_preview and y.dtype == np.uint8 and y.ndim == 3 and y.shape[2] == 3:
+                # The progress panel receives ready-to-display RGB8 pixels.
+                # Preserve the PNG data URL, frame size and every pixel.
+                from base64 import b64encode
+                try:
+                    import cv2
+                except ImportError:
+                    from io import BytesIO
+                    with BytesIO() as data:
+                        _Image.fromarray(y).save(data, format='PNG', compress_level=2)
+                        return 'data:image/png;base64,' + b64encode(data.getbuffer()).decode('ascii')
+                try:
+                    ok, data = cv2.imencode('.png', cv2.cvtColor(y, cv2.COLOR_RGB2BGR))
+                    if ok:
+                        return 'data:image/png;base64,' + b64encode(data).decode('ascii')
+                except cv2.error:
+                    pass  # Fall through to the standard Gradio encoder.
             return processing_utils.encode_array_to_base64(y)
         elif isinstance(y, _Image.Image):
             return processing_utils.encode_pil_to_base64(y)

@@ -134,7 +134,7 @@ class Klein(unittest.TestCase):
                               current_tab='ip', cn_tasks={flags.cn_ip: [(a, .5, .6), (b, .3, .9)]}, warn=Mock())
         req = replace(self.req, references=split.references(job))
         job.warn.assert_called_once()
-        self.assertFalse(req.can_reuse)
+        self.assertTrue(req.can_reuse)
         self.assertLess(req.references[1].shape[1], 1920)
         def run(command, directory, *_):
             self.assertEqual(command.count('--ref-image'), 2)

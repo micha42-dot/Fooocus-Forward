@@ -36,13 +36,11 @@ class TestExternalAPIWorker(unittest.TestCase):
         functions = [node for node in ast.walk(ast.parse(path.read_bytes()))
                      if isinstance(node, ast.FunctionDef) and node.name in (
                          'prepare_prompt_tasks', 'process_prompt', 'prepare_enhance_prompt', 'process_enhance')]
-        functions.append(next(node for node in ast.parse((root / 'extras/expansion.py').read_bytes()).body
-                              if isinstance(node, ast.FunctionDef) and node.name == 'safe_str'))
         pipeline = Mock()
         pipeline.final_expansion.side_effect = lambda text, seed: f'local {seed}'
         pipeline.clip_encode.side_effect = lambda texts, pool_top_k: list(texts)
         from modules import sd_cpp
-        env = dict(sd_cpp=sd_cpp, random=random, pipeline=pipeline, constants=constants, external_api=external_api,
+        env = dict(sd_cpp=sd_cpp, safe_str=util.safe_str, random=random, pipeline=pipeline, constants=constants, external_api=external_api,
                    modules=SimpleNamespace(config=config, util=util), progressbar=Mock(),
                    remove_empty_str=util.remove_empty_str, apply_wildcards=util.apply_wildcards,
                    parse_lora_references_from_prompt=util.parse_lora_references_from_prompt,

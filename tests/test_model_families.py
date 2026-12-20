@@ -2,8 +2,8 @@ import os
 import tempfile
 import unittest
 
-import torch
-from safetensors.torch import save_file
+import numpy as np
+from safetensors.numpy import save_file
 
 from modules import flags
 from modules import model_families
@@ -40,7 +40,7 @@ class TestModelFamilies(unittest.TestCase):
             checkpoint_path = os.path.join(temp_dir, 'sd15.safetensors')
             save_file({
                 'model.diffusion_model.input_blocks.1.1.'
-                'transformer_blocks.0.attn2.to_k.weight': torch.zeros(1, 768),
+                'transformer_blocks.0.attn2.to_k.weight': np.zeros((1, 768), np.float32),
             }, checkpoint_path)
 
             self.assertEqual(
@@ -48,7 +48,28 @@ class TestModelFamilies(unittest.TestCase):
                 model_families.FAMILY_SD1,
             )
 
+    def test_equal_size_same_date_replacement_refreshes_menu_family(self):
+        with tempfile.TemporaryDirectory() as folder:
+            name = 'model.safetensors'
+            path = os.path.join(folder, name)
+            other = path + '.new'
+            key = 'model.diffusion_model.input_blocks.1.1.attn2.to_k.weight'
+            save_file({key: np.zeros((8, 768), np.float32)}, path)
+            save_file({key: np.zeros((3, 2048), np.float32)}, other)
+            stat = os.stat(path)
+            self.assertEqual(stat.st_size, os.stat(other).st_size)
+            self.assertEqual(model_families.detect_model_family(name, [folder]), model_families.FAMILY_SD1)
+            os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            os.replace(other, path)
+            self.assertEqual(model_families.detect_model_family(name, [folder]), model_families.FAMILY_SDXL)
+
     def test_torch_checkpoint_is_detected_on_meta_device(self):
+        try:
+            import torch
+        except ModuleNotFoundError as exc:
+            if exc.name != 'torch':
+                raise
+            self.skipTest('Legacy .ckpt requires PyTorch')
         with tempfile.TemporaryDirectory() as temp_dir:
             checkpoint_path = os.path.join(temp_dir, 'sd15.ckpt')
             torch.save({

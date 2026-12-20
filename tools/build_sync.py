@@ -1,4 +1,5 @@
 """Build the local Windows update from this checkout: python -m tools.build_sync."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import fooocus_version
 from modules import sd_cpp, sd_cpp_downloads as downloads
 from tools import build_release
+from tools.sd_cpp.install_runtime import runtime_members
 
 
 ROOT = build_release.ROOT
@@ -17,13 +19,21 @@ OUTPUT = ROOT / 'release/SDXL-Test/Fooocus-Forward-Komplett-Sync.zip'
 def payload():
     patterns = ['modules/*.py', 'tools/*.py', 'tools/sd_cpp/*', 'docs/*.md', 'docs/*.html',
                 'docs/model-installation.txt', 'css/*.css', 'javascript/*.js',
-                'webui.py', 'launch.py', 'readme.md', 'fooocus_version.py']
+                'extras/expansion.py', 'extras/inpaint_mask.py', 'requirements_versions.txt',
+                'webui.py', 'launch.py', 'build_launcher.py', 'ldm_patched/unipc/uni_pc.py',
+                'readme.md', 'fooocus_version.py']
     paths = set(build_release.git('ls-files', '--', *patterns).decode().splitlines())
     paths.add('tools/build_sync.py')
+    # Include newly added workflows and the installer before they are committed.
+    for name in ('modules/model_signature.py', 'modules/sd_cpp_finish.py', 'modules/sd_cpp_control.py', 'modules/sd_cpp_workflows.py', 'modules/krea_identity.dgl',
+                 'modules/seedvr2_image.dgl', 'docs/cpp-workflow-license.txt', 'tools/sd_cpp/install_runtime.py'):
+        if (ROOT / name).is_file():
+            paths.add(name)
     files = {'Fooocus/' + name: (ROOT / name).read_bytes() for name in sorted(paths)}
     for name in build_release.LAUNCHERS:
         content = files['Fooocus/tools/sd_cpp/' + name]
         files[name] = content.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+    files['Start-Vulkan.bat'] = files['Start-CPP.bat'].replace(b'BACKEND=cuda', b'BACKEND=vulkan')
     for backend in ('cuda', 'vulkan'):
         files[f'test_{backend}.py'] = files['Fooocus/tools/sd_cpp/portable_start.py']
     files['Modellinstallation.txt'] = files['Fooocus/docs/model-installation.txt']
@@ -47,23 +57,67 @@ def payload():
             link(backend.removesuffix(' (CPP)'), asset.filename, asset)
     link(sd_cpp.KREA_TURBO.removesuffix(' (CPP)'), downloads.KREA_VISION.filename, downloads.KREA_VISION)
     link('Fooocus Upscaler', downloads.FOOOCUS_UPSCALER.filename, downloads.FOOOCUS_UPSCALER)
+    for filename, asset in downloads.CONTROL_FILES.values():
+        link('ControlNet', filename, asset)
+    for asset in downloads.SEEDVR_FILES:
+        link('SeedVR2 Restore', asset.filename, asset)
     for entry in downloads.COMMUNITY:
         link('Community', entry.filename, entry.file)
 
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    sync_id = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()[:16]
     info = dict(product=fooocus_version.product_name, version=version, package='local sync',
                 base_commit=build_release.git('rev-parse', 'HEAD').decode().strip(),
-                cpp='999f489', files={n: hashlib.sha256(data).hexdigest() for n, data in files.items()})
+                sync_id=sync_id, cpp=build_release.COMMIT, files=hashes)
     files['BUILD-INFO.json'] = (json.dumps(info, indent=2) + '\n').encode()
     return files
 
 
+def bundle_runtime(backend, files):
+    """Build a single offline upgrade alongside the small, code-only sync."""
+    runtime = build_release.CUDA_ARCHIVE if backend == 'cuda' else build_release.VULKAN_ARCHIVE
+    companion = build_release.INPAINT_ARCHIVE if backend == 'vulkan' else None
+    target = OUTPUT.with_name(f'Fooocus-Forward-CPP-1265-{backend.upper()}-Sync.zip')
+    with tempfile.TemporaryDirectory(dir=OUTPUT.parent) as temp:
+        stage = Path(temp) / target.name
+        with ZipFile(stage, 'w', compression=ZIP_DEFLATED, compresslevel=6) as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+            build_release.add_runtime(archive, '', runtime, backend, companion)
+        with ZipFile(stage) as archive, ZipFile(runtime) as upstream:
+            expected = {f'{backend}-1265/{name}': entry for name, entry in
+                        runtime_members(upstream, backend).items()}
+            extra = {'vulkan-1265/fooocus-cli.exe'} if companion else set()
+            if (set(archive.namelist()) != files.keys() | expected.keys() | extra
+                    or any(archive.read(k) != v for k, v in payload().items())):
+                raise ValueError('Bundled sync differs from checkout.')
+            for name, entry in expected.items():
+                with archive.open(name) as a, upstream.open(entry) as b:
+                    while True:
+                        block = a.read(1024 * 1024)
+                        if block != b.read(1024 * 1024):
+                            raise ValueError(f'Unexpected runtime contents: {name}')
+                        if not block:
+                            break
+            if companion:
+                with ZipFile(companion) as original:
+                    if archive.read('vulkan-1265/fooocus-cli.exe') != original.read('vulkan/fooocus-cli.exe'):
+                        raise ValueError('Inpaint companion differs from the original.')
+        stage.replace(target)
+    print(f'{target}: verified code and {backend} runtime')
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--runtime', action='append', choices=('cuda', 'vulkan'),
+                        help='Also build an offline update for this backend.')
+    args = parser.parse_args()
     before = OUTPUT.read_bytes() if OUTPUT.exists() else None
     files = payload()
     for name in files:
         path = Path(name)
         if ('models' in path.parts or path.suffix.lower() not in
-                {'.md', '.html', '.txt', '.py', '.patch', '.bat', '.css', '.js', '.url', '.json'}):
+                {'.md', '.dgl', '.html', '.txt', '.py', '.patch', '.bat', '.css', '.js', '.url', '.json'}):
             raise ValueError(f'Unexpected sync file: {name}')
     if before:
         with ZipFile(OUTPUT) as old:
@@ -82,7 +136,10 @@ def main():
         if (OUTPUT.read_bytes() if OUTPUT.exists() else None) != before:
             raise RuntimeError('Another process updated the sync ZIP.')
         target.replace(OUTPUT)
-    print(f'{OUTPUT}: {len(files)} verified entries')
+    sync_id = json.loads(files['BUILD-INFO.json'])['sync_id']
+    print(f'{OUTPUT}: {len(files)} verified entries (sync {sync_id})')
+    for backend in args.runtime or ():
+        bundle_runtime(backend, files)
 
 
 if __name__ == '__main__':

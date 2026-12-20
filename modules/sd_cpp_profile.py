@@ -157,7 +157,11 @@ class Profile:
 
     def report(self, info, req):
         self.stop.set()
-        print('[CPP profile]', req.width, 'x', req.height, req.steps, 'steps,', len(req.loras),
+        size = f'{req.width} x {req.height}'
+        if req.hires:
+            width, height = req.output_size
+            size += f' -> {width} x {height}'
+        print('[CPP profile]', size, req.sampling_steps, 'steps,', len(req.loras),
               'LoRAs, CFG batch:', 'confirmed' if info.get('batch') else 'not observed',
               '| CLIP cache hits:', info.get('hits', 0), flush=True)
         for key in ('flash', 'sage', 'int8', 'conv2d', 'lora_mode', 'segments', 'workspace_mib',
@@ -169,7 +173,7 @@ class Profile:
         # Missing counters stay absent instead of appearing as zero.
         phases = info.get('phases') or {}
         for phase, name in (('load', 'load'), ('encode', 'encode'), ('first', 'first step'),
-                            ('steps', 'later steps'), ('decode', 'decode')):
+                            ('steps', 'later steps'), ('hires', 'High-Res'), ('decode', 'decode')):
             bucket = phases.get(phase)
             if not bucket:
                 continue

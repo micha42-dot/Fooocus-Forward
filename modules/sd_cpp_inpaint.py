@@ -96,10 +96,17 @@ class Inpaint:
             if tuple(head.shape) != (320, 5, 3, 3) or not torch.isfinite(head).all():
                 raise ValueError('Invalid inpaint head')
             head.detach().float().numpy().astype('<f4', copy=False).tofile(directory / 'fooocus.head')
-            index = patch_index(self.patch)
-            (directory / 'fooocus.index').write_text(json.dumps(index), encoding='utf-8')
+            # The companion needs the same checked ZIP offsets for every side,
+            # tile and batch member. Never cache the tensors or their mapping.
+            from modules.model_signature import inspect_header
+            index = inspect_header(self.patch.resolve(), _serialized_index)
+            (directory / 'fooocus.index').write_bytes(index)
         except Exception as exc:
             raise BackendError(f'Cannot prepare local Fooocus weights ({self.patch.name}): {exc}') from exc
+
+
+def _serialized_index(path):
+    return json.dumps(patch_index(path), separators=(',', ':')).encode('utf-8')
 
 
 def _side_crops(shape, padding):
@@ -163,9 +170,11 @@ def _prepare_canvas(image, mask, padding, marked, strength, field, settings, con
     from modules.inpaint_worker import InpaintWorker
     from modules.sd_cpp_images import Edit, _align, _resize
 
+    from modules.sd_cpp_downloads import installed_upscaler
+
     def local_upscale(crop):
-        model = Path(config.path_upscale_models) / 'fooocus_upscaler_s409985e5.bin'
-        if model.is_file() and min(crop.shape[:2]) >= 64:
+        model = installed_upscaler(config.path_upscale_models)
+        if model is not None and min(crop.shape[:2]) >= 64:
             from modules.upscaler import perform_upscale
             return perform_upscale(crop, model_filename=str(model))
         warn('Using local Lanczos resize for a small inpaint area.')
@@ -187,8 +196,8 @@ def _prepare_canvas(image, mask, padding, marked, strength, field, settings, con
         profile = max(32, min(96, round(16 * scale)))
         overlap = min(profile, min(borders), context)
         if scale >= 2:
-            model = Path(config.path_upscale_models) / 'fooocus_upscaler_s409985e5.bin'
-            if model.is_file():
+            model = installed_upscaler(config.path_upscale_models)
+            if model is not None:
                 def detail_upscale(pixels):
                     try:
                         from modules.upscaler import perform_upscale

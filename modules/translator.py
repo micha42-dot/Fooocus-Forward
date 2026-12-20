@@ -1,9 +1,9 @@
-import translators
 from functools import lru_cache
 
 
 @lru_cache(maxsize=32)
 def _translate(text):
+    import translators
     return translators.translate_text(text, to_language='en')
 
 

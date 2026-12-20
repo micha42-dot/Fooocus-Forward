@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from modules import flags, hash_cache
-from modules.util import file_signature, get_file_from_folder_list, sha256
+from modules.model_paths import get_file_from_folder_list
+from modules.model_signature import file_signature, sha256
 
 
 def load_functions(module, names, context):
@@ -37,6 +38,46 @@ class TestModelCache(unittest.TestCase):
         replacement = self.root / 'replacement.tmp'
         replacement.write_bytes(data)
         replacement.replace(path)
+
+    def test_export_reuses_verified_weights_but_ignores_stale_or_invalid_digests(self):
+        from modules import model_signature, sd_cpp_downloads
+        self.model.write_bytes(bytes(1024 * 1024))
+        digest_file = self.root / 'digest'
+        with patch.object(model_signature, 'digest_path', return_value=digest_file):
+            signature = file_signature(self.model)
+            digest = sd_cpp_downloads._file_digest(self.model, signature)
+            with patch.object(hash_cache, 'sha256', side_effect=AssertionError('rehashed')):
+                self.assertEqual(hash_cache.sha256_from_cache(self.model), digest[:10])
+            hash_cache.hash_cache.clear()
+            digest_file.write_text(f'{signature} ' + 'x' * 64, encoding='ascii')
+            self.assertEqual(hash_cache.sha256_from_cache(self.model), digest[:10])
+            digest_file.write_text(f'{signature} {digest}', encoding='ascii')
+            self.replace(self.model, b'?' * signature[0])
+            self.assertEqual(hash_cache.sha256_from_cache(self.model), sha256(self.model))
+            self.assertNotEqual(sha256(self.model), digest[:10])
+
+    def test_normal_start_reads_index_only_and_rechecks_at_first_use(self):
+        old = hash_cache.sha256_from_cache(self.model)
+        self.replace(self.model)
+        original = self.cache.read_bytes()
+        hash_cache.hash_cache.clear()
+        args = SimpleNamespace(args=SimpleNamespace(rebuild_hash_cache=0))
+        with patch.dict('sys.modules', args_manager=args), \
+                patch.object(hash_cache, 'file_signature', side_effect=AssertionError('opened a model')), \
+                patch.object(hash_cache, 'save_cache_to_file', side_effect=AssertionError('rewrote the index')):
+            hash_cache.init_cache([], [], [], [])
+        self.assertEqual(self.cache.read_bytes(), original)
+        self.assertNotEqual(hash_cache.sha256_from_cache(self.model), old)
+        self.assertEqual(hash_cache.sha256_from_cache(self.model), sha256(self.model))
+
+    def test_manual_rebuild_compacts_entries_and_removes_missing_paths(self):
+        hash_cache.sha256_from_cache(self.model)
+        self.model.unlink()
+        hash_cache.hash_cache.clear()
+        args = SimpleNamespace(args=SimpleNamespace(rebuild_hash_cache=1))
+        with patch.dict('sys.modules', args_manager=args):
+            hash_cache.init_cache([], [], [], [])
+        self.assertEqual(self.cache.read_bytes(), b'')
 
     def test_hash_revalidated_in_memory_and_after_restart(self):
         old = hash_cache.sha256_from_cache(self.model)

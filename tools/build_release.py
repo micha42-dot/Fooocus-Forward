@@ -7,16 +7,22 @@ import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
-import shutil
 import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
+if __package__:
+    from .sd_cpp.install_runtime import ASSETS, COMMIT, TAG, archive_name
+    from .sd_cpp.package_windows import add_runtime
+else:
+    from sd_cpp.install_runtime import ASSETS, COMMIT, TAG, archive_name
+    from sd_cpp.package_windows import add_runtime
+
 ROOT = Path(__file__).resolve().parents[1]
-CUDA_SHA256 = 'bf7bf13990380f3c92289b37deb0bf2281609ad7a1ff5d404c89e6a3fbdc2a53'
-CUDA_ARCHIVE = ROOT / 'release/SDXL-Test/SDXL-Test-CPP-CUDA12-999f489.zip'
-VULKAN_ARCHIVE = ROOT / 'release/SDXL-Test/SDXL-Test-CPP-Vulkan-Optional-999f489.zip'
-VULKAN_SHA256 = 'df059fefa95ca712a886a156c169b1c405900f3973c11cec3482011d3c73aeb4'
+RUNTIMES = ROOT / 'release/SDXL-Test'
+CUDA_ARCHIVE = RUNTIMES / archive_name('cuda')
+VULKAN_ARCHIVE = RUNTIMES / archive_name('vulkan')
+INPAINT_ARCHIVE = RUNTIMES / 'SDXL-Test-Fooocus-Inpaint-CPP.zip'
 LAUNCHERS = ('Start-CPP.bat', 'Start-CPP-Legacy.bat')
 
 
@@ -28,7 +34,7 @@ def installation_notes(product, version):
     text = rf"""{product} {version} - Windows x64, CUDA 12
 
 Close Fooocus and extract to a separate directory. Keep both Start-CPP files,
-test_cuda.py, cuda and Fooocus together. Reuse an existing compatible Fooocus
+test_cuda.py, cuda-1265 and Fooocus together. Reuse an existing compatible Fooocus
 python_embeded directory here or one directory above the launchers.
 The package reuses your Python installation and model library. The CUDA build
 requires a compatible NVIDIA driver. If Windows reports missing MSVCP140.dll
@@ -40,7 +46,7 @@ folder, or use Fooocus\models. Install a local SDXL or SD 1.5 checkpoint in
 checkpoints. For FLUX.2 Klein, FLUX.3 Image Klein, Z-Image Turbo and Krea 2 Turbo,
 use Advanced > Model Downloads or follow Modellinstallation.txt.
 
-Start-CPP.bat --check tests CUDA discovery. Start-CPP.bat opens the UI.
+Start-CPP.bat --check tests CUDA discovery and the CPP 1265 C API. Start-CPP.bat opens the UI.
 Start-CPP-Legacy.bat disables experimental SDXL speed options. Select the
 model under Advanced > Models > Base Model. Outputs are saved under
 Fooocus\outputs. Refresh the browser after updating.
@@ -51,31 +57,8 @@ start Start-Vulkan.bat.
     return text.replace('\n', '\r\n').encode('ascii')
 
 
-def add_runtime(windows, folder, archive, backend, digest_value):
-    with archive.open('rb') as raw:
-        digest = hashlib.sha256()
-        for block in iter(lambda: raw.read(1024 * 1024), b''):
-            digest.update(block)
-        if digest.hexdigest() != digest_value:
-            raise ValueError(f'Wrong {backend} runtime archive for 999f489.')
-        raw.seek(0)
-        with ZipFile(raw) as cuda:
-            files = [n for n in cuda.namelist() if n.startswith(backend + '/') and n.count('/') == 1
-                     and (n in (f'{backend}/sd-cli.exe', f'{backend}/fooocus-cli.exe')
-                          or n.endswith(('.dll', '.txt')))]
-            required = {f'{backend}/sd-cli.exe', f'{backend}/ggml-{backend}.dll',
-                        f'{backend}/stable-diffusion.dll', f'{backend}/stable-diffusion.cpp.txt'}
-            if backend == 'vulkan':
-                required.add('vulkan/fooocus-cli.exe')
-            if not required.issubset(files) or len(set(files)) != len(files):
-                raise ValueError(f'Invalid or incomplete {backend} archive.')
-            for name in files:
-                with cuda.open(name) as src, windows.open(folder + name, 'w') as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-
-
 def add_cuda(windows, folder, archive):
-    add_runtime(windows, folder, archive, 'cuda', CUDA_SHA256)
+    add_runtime(windows, folder, archive, 'cuda')
 
 
 def vulkan_addon(source, folder, archive):
@@ -85,12 +68,39 @@ def vulkan_addon(source, folder, archive):
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED, compresslevel=7) as package:
         package.writestr(folder + 'Start-Vulkan.bat', starter)
         package.writestr(folder + 'test_vulkan.py', source.read('tools/sd_cpp/portable_start.py'))
-        add_runtime(package, folder, archive, 'vulkan', VULKAN_SHA256)
+        add_runtime(package, folder, archive, 'vulkan', INPAINT_ARCHIVE)
     content = buffer.getvalue()
     with ZipFile(io.BytesIO(content)) as package:
         if package.testzip() is not None:
             raise ValueError('Invalid Vulkan add-on archive.')
     return content
+
+
+def validate_runtime(source):
+    """Match the archived launchers to this builder without importing the selected revision."""
+    installer = 'tools/sd_cpp/install_runtime.py'
+    launcher = 'tools/sd_cpp/portable_start.py'
+    helper = 'modules/sd_cpp_helper.py'
+    hint = (f'The selected revision cannot be packaged with {TAG}. '
+            'Use the release builder from the matching checkout or run python -m tools.build_sync '
+            'for a local working-tree update.')
+    try:
+        pins = {node.targets[0].id: ast.literal_eval(node.value)
+                for node in ast.parse(source.read(installer)).body
+                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ('COMMIT', 'ASSETS')}
+        # Check the directory suffix and runtime probes, ignoring comments and unrelated changes.
+        def literals(path):
+            return {node.value for node in ast.walk(ast.parse(source.read(path))) if isinstance(node, ast.Constant)}
+
+        launch = literals(launcher)
+        accepted = literals(helper)
+    except (KeyError, ValueError, SyntaxError) as exc:
+        raise ValueError(hint) from exc
+    suffix = '-' + TAG.split('-')[1]
+    if (pins != {'COMMIT': COMMIT, 'ASSETS': ASSETS} or suffix not in launch
+            or COMMIT not in launch or COMMIT.encode('ascii') not in accepted):
+        raise ValueError(hint)
 
 
 def validate_payload(source):
@@ -125,15 +135,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ref', default='HEAD', help='Committed Git revision to package.')
     parser.add_argument('--notes', type=Path, required=True, help='Release notes Markdown file.')
-    parser.add_argument('--cuda', type=Path, default=CUDA_ARCHIVE, help='Pinned packaged CUDA runtime.')
-    parser.add_argument('--vulkan', type=Path, help='Add the pinned optional Windows Vulkan runtime.')
+    parser.add_argument('--cuda', type=Path, default=CUDA_ARCHIVE, help='Official CPP 1265 Windows CUDA 12 archive.')
+    parser.add_argument('--vulkan', nargs='?', const=VULKAN_ARCHIVE, type=Path,
+                        help='Include the CPP 1265 Vulkan add-on, optionally specifying its upstream ZIP.')
     args = parser.parse_args()
+    if args.ref == 'HEAD' and git('status', '--porcelain', '--untracked-files=normal').strip():
+        print('WARNING: This release uses committed HEAD only. Local changes are excluded. '
+              'Use python -m tools.build_sync for a working-tree test package.')
     notes = args.notes.read_bytes()
     revision = git('rev-parse', '--verify', f'{args.ref}^{{commit}}').decode().strip()
     source_bytes = git('archive', '--format=zip', revision, '--', '.', ':(exclude).github',
                        ':(exclude)AGENTS.md', ':(exclude)FOOOCUS Advanced Bat-Files.zip')
 
     with ZipFile(io.BytesIO(source_bytes)) as source:
+        validate_runtime(source)
         validate_payload(source)
         tree = ast.parse(source.read('fooocus_version.py'))
         metadata = {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body
@@ -142,13 +157,21 @@ def main():
         product, version = metadata['product_name'], metadata['version']
         stem = f'{product} {version}'.replace(' ', '-')
         folder = f'{product} {version}/'
-        info = {'product': product, 'version': version, 'commit': revision, 'cpp': '999f489', 'cuda_package_sha256': CUDA_SHA256}
+        info = {'product': product, 'version': version, 'commit': revision, 'cpp': COMMIT, 'cuda_package_sha256': ASSETS['cuda'][2]}
         if args.vulkan:
-            info['vulkan_package_sha256'] = VULKAN_SHA256
+            info['vulkan_package_sha256'] = ASSETS['vulkan'][2]
         build_info = (json.dumps(info, indent=2) + '\n').encode('utf-8')
         extras = {name: source.read('tools/sd_cpp/' + name).replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
                   for name in LAUNCHERS}
         extras['test_cuda.py'] = source.read('tools/sd_cpp/portable_start.py')
+        for tool in ('Konvertiere-ckpt.bat', 'Konvertiere-fal-LoRA.bat',
+                     'convert_ckpt_standalone.py', 'convert_fal_lora_standalone.py'):
+            data = source.read('tools/sd_cpp/' + tool)
+            if tool.endswith('.bat'):
+                data = data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+            extras['Fooocus/tools/sd_cpp/' + tool] = data
+        extras['Fooocus/tools/sd_cpp/install_runtime.py'] = source.read('tools/sd_cpp/install_runtime.py')
+        extras['Fooocus/tools/convert_fal_lora.py'] = source.read('tools/convert_fal_lora.py')
         extras['Modellinstallation.txt'] = source.read('docs/model-installation.txt')
         vulkan_bytes = vulkan_addon(source, folder, args.vulkan) if args.vulkan else None
         app_files = [name for name in source.namelist() if not name.startswith(('models/', 'tests/', 'tools/', '.'))

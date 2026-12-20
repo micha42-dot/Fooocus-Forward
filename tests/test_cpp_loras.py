@@ -69,6 +69,28 @@ class TestRoute(unittest.TestCase):
                                            warn=self.warn, **options)
         return used, first, second, output.getvalue()
 
+    def test_resolve_and_route_share_header_until_equal_size_replacement(self):
+        import os
+        import numpy as np
+        import safetensors
+        from safetensors.numpy import save_file
+        from modules.sd_cpp import resolve_loras
+        tensor = {'lora_down.weight': np.zeros(1, np.float16)}
+        save_file(tensor, self.xl, metadata={'ss_base_model_version': 'sdxl-v1'})
+        stat = self.xl.stat()
+        selected = self.selected[:1]
+        refiner = Refiner(self.sd15, True)
+        with patch.object(safetensors, 'safe_open', wraps=safetensors.safe_open) as opened:
+            resolved = resolve_loras(selected, [self.xl.parent])
+            self.assertEqual(route(selected, resolved, False, refiner, self.warn)[1:], (tuple(resolved), ()))
+            opened.assert_called_once()
+            save_file(tensor, self.plain, metadata={'ss_base_model_version': 'sd-v1-5'})
+            os.utime(self.plain, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.plain.replace(self.xl)
+            self.assertEqual(self.xl.stat().st_size, stat.st_size)
+            self.assertEqual(route(selected, resolved, False, refiner, self.warn)[1:], ((), tuple(resolved)))
+            self.assertEqual(opened.call_count, 2)
+
     def test_mixed_families_split_between_sdxl_base_and_sd1_refiner(self):
         used, first, second, text = self.route_with(
             {self.xl: XL, self.sd15: SD1}, sd1=False, refiner=Refiner(Path('r.safetensors'), True))

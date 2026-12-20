@@ -15,7 +15,8 @@ if not exist "%SRC%" (
     exit /b 1
 )
 set "PY="
-if exist "%~dp0..\..\..\..\python_embeded\python.exe" set "PY=%~dp0..\..\..\..\python_embeded\python.exe"
+if exist "%~dp0..\..\..\python_embeded\python.exe" set "PY=%~dp0..\..\..\python_embeded\python.exe"
+if not defined PY if exist "%~dp0..\..\..\..\python_embeded\python.exe" set "PY=%~dp0..\..\..\..\python_embeded\python.exe"
 if not defined PY where py >nul 2>&1 && set "PY=py"
 if not defined PY where python >nul 2>&1 && set "PY=python"
 if not defined PY (

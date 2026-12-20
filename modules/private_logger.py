@@ -50,7 +50,9 @@ def log(img, metadata, metadata_parser: MetadataParser | None = None, output_for
     output_format = output_format if output_format else modules.config.default_output_format
     parsed_parameters = metadata_parser.to_string(metadata.copy()) if metadata_parser is not None else ''
     image = Image.fromarray(img)
-    options = {}
+    # PNG compression changes storage and CPU time only. Keep enough compression
+    # for permanent images and Enhance results that may later be promoted.
+    options = {'compress_level': 2} if output_format == OutputFormat.PNG.value else {}
     if output_format == OutputFormat.PNG.value and parsed_parameters:
         pnginfo = PngInfo()
         pnginfo.add_text('parameters', parsed_parameters)
@@ -66,7 +68,8 @@ def log(img, metadata, metadata_parser: MetadataParser | None = None, output_for
     with _new_image_file(path_outputs, output_format) as (date_string, local_temp_filename, only_name, stream):
         image.save(stream, **options)
 
-    if args_manager.args.disable_image_log:
+    # A temporary Enhance image is logged once if promoted to a final result.
+    if args_manager.args.disable_image_log or not persist_image:
         return local_temp_filename
 
     return _record_saved_image(date_string, local_temp_filename, only_name, metadata, task)
@@ -168,7 +171,7 @@ def write_history(date_string, local_temp_filename, only_name, metadata, task):
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(html_name),
                                              prefix='.log-', suffix='.tmp', delete=False) as output:
                 temp_name = output.name
-                output.write(begin_part + item + middle_part + end_part)
+                output.writelines((begin_part, item, middle_part, end_part))
             if os.path.exists(html_name):
                 shutil.copymode(html_name, temp_name)
             elif os.path.isfile(local_temp_filename):

@@ -78,6 +78,76 @@ def validate_composition_mode(value, api_mode=False, goals=()):
                                'Enhancement after text-to-image is supported.')
 
 
+CPP_COMPOSITION_METHOD = 'masked-boxes-v1'
+
+
+def cpp_layout(value, *, compare=False, input_image=False, refiner=False, sampler=None):
+    """Validate before loading the first model. A disabled layout costs no passes."""
+    layout = parse_composition(value)
+    if not layout['enabled']:
+        return None
+    validate_composition_mode(layout)
+    if compare or input_image or refiner:
+        raise CompositionError('CPP boxes require text to image. Turn off Compare, Input Image and Refiner.')
+    if sampler == 'ddim':
+        raise CompositionError('CPP boxes require masked sampling. Select ddim_trailing or Euler.')
+    return layout
+
+
+def render_cpp_boxes(request, layout, draw, cancelled):
+    """Draw the scene and one masked pass per active box, keeping untouched pixels exact."""
+    from dataclasses import replace
+    import numpy as np
+    from modules.sd_cpp import Cancelled
+
+    boxes = active_boxes(layout)
+    if not boxes:
+        raise CompositionError('Enter a prompt in at least one composition box.')
+    count = len(boxes) + 1
+    if cancelled():
+        raise Cancelled()
+    image = draw(request, 0, count)
+    for index, box in enumerate(boxes, 1):
+        if cancelled():
+            raise Cancelled()
+        x0, y0 = int(box['x'] * request.width), int(box['y'] * request.height)
+        x1 = min(request.width, math.ceil((box['x'] + box['w']) * request.width))
+        y1 = min(request.height, math.ceil((box['y'] + box['h']) * request.height))
+        area = np.s_[y0:y1, x0:x1]
+        mask = np.zeros((request.height, request.width), np.uint8)
+        mask[area] = 255
+        strength = box['strength']
+        # Keep the requested step budget, including four-step distilled models.
+        # Blend weak boxes back toward the source. Never expand a Turbo schedule.
+        denoise = 1. if request.scheduler == 'turbo' else min(1., .65 + .15 * strength)
+        regional = replace(request, prompt=box['prompt'] + '\n' + request.prompt,
+                           seed=(request.seed + index) % (2**63), init_image=image,
+                           mask=mask, strength=denoise, ucache=False, box_attention=request.diffusion_attention)
+        result = draw(regional, index, count)
+        if cancelled():
+            raise Cancelled()
+
+        def fade(start, end, size):
+            length = end - start
+            edge = min(32, length // 5)
+            weights = np.ones(length, np.float32)
+            if edge:
+                ramp = np.arange(1, edge + 1, dtype=np.float32) / (edge + 1)
+                if start:
+                    weights[:edge] = ramp
+                if end < size:
+                    weights[-edge:] = ramp[::-1]
+            return weights
+
+        alpha = (fade(y0, y1, request.height)[:, None] * fade(x0, x1, request.width)[None, :]
+                 * min(1., strength))[..., None]
+        updated = image.copy()
+        updated[area] = np.rint(image[area] * (1 - alpha) + result[area] * alpha).clip(0, 255).astype(np.uint8)
+        image = updated
+        del result, regional
+    return image
+
+
 def build_box_masks(boxes, width, height):
     """Full-frame masks for weighting text attention, with inward feathering."""
     import numpy as np

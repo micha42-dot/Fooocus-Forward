@@ -4,6 +4,8 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import os
+import time
 from struct import pack
 import tempfile
 from types import SimpleNamespace
@@ -19,6 +21,73 @@ from modules.sd_cpp_session import prepare
 
 
 class ModelSetup(unittest.TestCase):
+    def test_large_header_results_are_cached_per_file_and_requirement(self):
+        import safetensors
+        from modules import model_signature
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, FOOOCUS_CPP_PROFILE='0'):
+            root = Path(temp)
+            model = root / 'base.safetensors'
+            vae = root / 'custom.safetensors'
+            filler = np.zeros(1024 * 1024, np.uint8)
+            save_file({'model.diffusion_model.input_blocks.1.1.attn2.to_k.weight': np.zeros((1, 768)),
+                       'cond_stage_model.transformer.x': filler, 'first_stage_model.decoder.x': np.zeros(1)}, model)
+            save_file({'encoder.data': filler, 'decoder.data': np.zeros(1)}, vae)
+            with patch.object(safetensors, 'safe_open', wraps=safetensors.safe_open) as opened:
+                for _ in range(2):
+                    self.assertTrue(sd_cpp.local_checkpoint(model.name, [root])[1])
+                    self.assertEqual(sd_cpp.resolve_vae(vae.name, root), vae.resolve())
+                self.assertEqual(opened.call_count, 2)
+                with self.assertRaises(sd_cpp.BackendError):
+                    sd_cpp.local_checkpoint(model.name, [root], encoder=True)
+                with patch.dict(os.environ, FOOOCUS_CPP_PROFILE='1'), \
+                        patch('modules.sd_cpp_profile.report_weights') as report:
+                    sd_cpp.local_checkpoint(model.name, [root])
+                    report.assert_called_once()
+
+            # An in-place copy may preserve size, file ID and last-write time.
+            signature = model_signature.file_signature(vae)
+            time.sleep(.025)
+            with vae.open('r+b') as out:
+                data = out.read(256)
+                self.assertIn(b'decoder.data', data)
+                out.seek(0)
+                out.write(data.replace(b'decoder.data', b'invalid.data'))
+            os.utime(vae, ns=(signature[1], signature[1]))
+            with self.assertRaisesRegex(sd_cpp.BackendError, 'both encoder and decoder'):
+                sd_cpp.resolve_vae(vae.name, root)
+            model.unlink()
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.local_checkpoint(model.name, [root])
+
+    def test_split_header_reuse_and_refresh_on_replacement(self):
+        import safetensors
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = SimpleNamespace(paths_diffusion_models=[root / 'models'], paths_text_encoders=[root],
+                                     path_vae=root / 'vae')
+            shared = root / 'qwen3-4b-custom.safetensors'
+            save_file({'embed_tokens.weight': np.zeros((256, 2560), np.float16)}, shared)
+            with patch.object(safetensors, 'safe_open', wraps=safetensors.safe_open) as opened:
+                for _ in range(2):
+                    index = split.scan(config)
+                    for backend in (sd_cpp.Z_IMAGE, sd_cpp.FLUX_KLEIN):
+                        self.assertIn(shared.name, index[backend][1])
+                        self.assertEqual(split.resolve_file([root], shared.name, 1, backend), shared.resolve())
+                self.assertEqual(opened.call_count, 1)
+            replacing = root / 'new'
+            save_file({'embed_tokens.weight': np.zeros((2560, 256), np.float16)}, replacing)
+            replacing.replace(shared)
+            self.assertFalse(split.scan(config)[sd_cpp.Z_IMAGE][1])
+            with self.assertRaisesRegex(sd_cpp.BackendError, 'Incompatible'):
+                split.resolve_file([root], shared.name, 1, sd_cpp.FLUX_KLEIN)
+
+    def test_split_lora_menus_preserve_relative_paths_order_and_case(self):
+        names = ['flux.2/sub/Style.safetensors', 'FLUX.3/a.safetensors', 'FLUX.2/b.SAFETENSORS',
+                 './FLUX.2/c.safetensors', 'flux.2/d.gguf', 'FLUX.2/.safetensors',
+                 'FLUX.2 extra/a.safetensors', 'SDXL/FLUX.2/e.safetensors', 'flux.2.safetensors']
+        self.assertEqual(split.lora_choices(names, sd_cpp.FLUX_KLEIN), [names[i] for i in [0, 2, 3]])
+        self.assertEqual(split.lora_choices(names, sd_cpp.FLUX3_KLEIN), [names[1]])
+
     def test_family_folders_and_catalog_discovery(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -74,7 +143,7 @@ class ModelSetup(unittest.TestCase):
                     old_path = target.parent.parent / entry.filename
                     old_path.parent.mkdir(exist_ok=True)
                     old_path.write_bytes(b'model')
-                    existing = replace(entry, file=replace(entry.file, size=5))
+                    existing = replace(entry, file=replace(entry.file, size=5, sha256=sha256(b'model').hexdigest()))
                     self.assertEqual(downloads.community_file(config, existing), (old_path, True))
                     old_path.unlink()
                     self.assertTrue(split._matches(entry.filename, 0, entry.backend))
@@ -83,7 +152,7 @@ class ModelSetup(unittest.TestCase):
                 self.assertEqual(transfer.call_args.args[0], [(entry.file, target)])
             entry = downloads.COMMUNITY[0]
             contents = b'weight fixture'
-            entry = replace(entry, file=replace(entry.file, size=len(contents)))
+            entry = replace(entry, file=replace(entry.file, size=len(contents), sha256=sha256(contents).hexdigest()))
             relative = Path(split.LORA_FOLDERS[entry.backend]) / entry.filename
             duplicate = root / 'shared-loras' / relative
             duplicate.parent.mkdir(parents=True)
@@ -101,7 +170,7 @@ class ModelSetup(unittest.TestCase):
                     with self.subTest(model=title):
                         self.assertEqual(len(asset.revision), 40)
                         self.assertEqual(len(asset.sha256), 64)
-                        fixture = replace(asset, size=6)
+                        fixture = replace(asset, size=6, sha256=sha256(b'weight').hexdigest())
                         target, existing = downloads.checkpoint_location(config, family, fixture)
                         self.assertEqual(target, root / 'checkpoints' / family / asset.filename)
                         self.assertIsNone(existing)
@@ -189,7 +258,7 @@ class ModelSetup(unittest.TestCase):
                     if backend in (*sd_cpp.FLUX_BACKENDS, sd_cpp.Z_IMAGE):
                         masked_cli = replace(req, references=(pixels,))
                         self.assertIn('--ref-image', masked_cli.arguments())
-                        self.assertFalse(masked_cli.can_reuse)
+                        self.assertTrue(masked_cli.can_reuse)
                         with self.assertRaises(sd_cpp.BackendError):
                             replace(masked_cli, mask=None).arguments()
                     else:
@@ -205,7 +274,12 @@ class ModelSetup(unittest.TestCase):
             config = SimpleNamespace(path_controlnet=root, path_clip_vision=root)
             pixels = np.full((64, 80, 3), 91, np.uint8)
             mask = np.full((64, 80), 255, np.uint8)
-            (root / 'clip_vision_vit_h.safetensors').touch()
+            fixtures = tuple((folder, name, replace(asset, size=6, sha256=sha256(b'weight').hexdigest()))
+                             for folder, name, asset in downloads.SD_REFERENCE_FILES)
+            catalog = patch.object(downloads, 'SD_REFERENCE_FILES', fixtures)
+            catalog.start()
+            self.addCleanup(catalog.stop)
+            (root / 'clip_vision_vit_h.safetensors').write_bytes(b'weight')
             for sd1, family, stem in ((False, 'sdxl', 'ip-adapter-plus_sdxl_vit-h'),
                                       (True, 'sd1', 'ip-adapter-plus_sd15')):
                 with self.subTest(family=family):
@@ -213,7 +287,7 @@ class ModelSetup(unittest.TestCase):
                                                 sd1=sd1, init_image=pixels, mask=mask, strength=.7, reuse=True)
                     self.assertIsNone(sd_cpp_ip.masked_reference(config, base))
                     adapter = root / (stem + '.safetensors')
-                    adapter.touch()
+                    adapter.write_bytes(b'weight')
                     guide = sd_cpp_ip.masked_reference(config, base)(pixels)
                     request = replace(base, image_prompts=guide)
                     self.assertFalse(request.can_reuse)
@@ -263,7 +337,7 @@ class ModelSetup(unittest.TestCase):
         source = Path(sd_cpp.__file__).parents[1] / 'webui.py'
         func = next(n for n in ast.walk(ast.parse(source.read_bytes())) if isinstance(n, ast.FunctionDef)
                     and n.name == 'base_model_choices')
-        config = SimpleNamespace(model_filenames=['portrait.safetensors', 'sd15.safetensors'], paths_checkpoints=[])
+        config = SimpleNamespace(model_filenames=['portrait.safetensors', 'sd15.safetensors', 'old.ckpt'], paths_checkpoints=[])
         scope = dict(sd_cpp=sd_cpp, sd_cpp_split=split, model_families=model_families,
                      modules=SimpleNamespace(config=config), args_manager=SimpleNamespace(args=SimpleNamespace(sd_cpp='cli')),
                      external_api=SimpleNamespace(API_BASE_MODEL='Other via API'))
@@ -272,13 +346,21 @@ class ModelSetup(unittest.TestCase):
             return model_families.FAMILY_SD1 if name == 'sd15.safetensors' else model_families.FAMILY_SDXL
         with patch.object(model_families, 'detect_model_family', side_effect=detect), \
                 patch.object(split, 'choices', return_value=[['model.gguf'], [], []]):
-            menu = scope['base_model_choices']()
+            menu, second = scope['base_model_choices']()
+            self.assertEqual(model_families.detect_model_family.call_count, len(config.model_filenames))
+            self.assertEqual(split.choices.call_count, len(sd_cpp.SPLIT_BACKENDS))
+        self.assertIn('old.ckpt', menu)
+        self.assertNotIn('old.ckpt', second)
+        self.assertNotIn('Other via API', second)
+        self.assertIn('sd15.safetensors', second)
+        self.assertIn('portrait.safetensors', second)
         self.assertTrue(all(isinstance(value, str) for value in menu))
         self.assertTrue(any(value.startswith(split.HEADING + 'FLUX-based') for value in menu))
         self.assertIn('portrait.safetensors', menu)
         for backend in sd_cpp.SPLIT_BACKENDS:
             choice = split.BASE_PREFIX[backend] + 'model.gguf'
             self.assertIn(choice, menu)
+            self.assertIn(choice, second)
             self.assertEqual(split.base_selection(choice), (backend, 'model.gguf'))
 
     def test_krea_uses_shared_text_encoder_and_optional_vision_for_references(self):

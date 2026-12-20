@@ -78,6 +78,110 @@ class TestMetadataImport(unittest.TestCase):
                 self.assertNotIn('sharpness', data)
                 self.assertNotIn('adm_guidance', data)
 
+    def test_cpp_split_round_trip_and_finish_do_not_reupscale_saved_size(self):
+        from modules import sd_cpp, sd_cpp_split
+        family = sd_cpp.FLUX3_KLEIN
+        model, encoder, vae = 'test.gguf', 'extra/atomicchat.gguf', 'extra/decoder.safetensors'
+        lora = str(Path('FLUX.3') / 'detail.safetensors')
+        split_model = self.root / model
+        split_model.write_bytes(b'fixture')
+        adapter = self.root / 'loras' / lora
+        adapter.parent.mkdir(exist_ok=True)
+        adapter.write_bytes(b'fixture')
+        fields = dict(prompt='tree', negative_prompt='', styles='[]', resolution='(2048, 2048)',
+                      source_resolution='(1024, 1024)', sampler='euler', scheduler='normal', seed='42',
+                      performance='Speed', guidance_scale=1, steps=30, base_model=model, renderer=family,
+                      vae=vae, split_vae=vae, text_encoder=encoder, version='test', cpp_tiled_vae=True,
+                      lora_combined_1=f'{lora} : 0.63', finish_method=flags.upscale_2, finish_keep=True,
+                      finish_model=self.names[1], finish_steps=9, finish_strength=.25)
+        with patch.object(config, 'paths_diffusion_models', [str(self.root)], create=True), \
+                patch.object(config, 'lora_filenames', [lora, 'SDXL/detail.safetensors']), \
+                patch.object(config, 'available_aspect_ratios_labels', []), \
+                patch.object(sd_cpp_split, 'choices', return_value=[[model], [encoder], [vae]]):
+            for scheme in flags.MetadataScheme:
+                parser = meta_parser.get_metadata_parser(scheme)
+                parser.set_data('tree', ['tree'], '', [], 30, str(split_model), 'None', [(lora, .63)], vae)
+                path = private_logger.log(np.zeros((8, 8, 3), dtype=np.uint8),
+                                          [(k, k, v) for k, v in fields.items()], parser, 'png')
+                with Image.open(path) as image:
+                    raw, detected = meta_parser.read_info_from_image(image)
+                self.assertEqual(detected, scheme)
+                for data in (parser.to_json(raw), json.dumps(fields)):
+                    values = meta_parser.load_parameter_button_click(data, False, '', cpp=True)
+                    self.assertEqual(values[23], sd_cpp_split.BASE_PREFIX[family] + model)
+                    self.assertEqual(values[6], 30)
+                    self.assertEqual(values[9:11], [1024, 1024])
+                    extra = values[-(8 + 4 * 3 * config.default_max_lora_number + 8):]
+                    self.assertEqual([v['value'] for v in extra[4:6]], [encoder, vae])
+                    self.assertEqual(extra[26:29], [True, lora, .63])
+                    self.assertEqual(extra[-8:-1], [flags.upscale_2, self.names[1], .25, 9, True, False, True])
+            cleared = meta_parser.load_parameter_button_click({}, False, '', cpp=True)
+            self.assertEqual(cleared[-8:-1], [flags.disabled, None, .25, 0, False, False, False])
+            with patch.object(meta_parser.gr, 'Warning') as warning:
+                bad = dict(fields, finish_strength='nan', text_encoder='missing.gguf')
+                values = meta_parser.load_parameter_button_click(json.dumps(bad), False, '', cpp=True)
+                self.assertEqual(values[-8], flags.disabled)
+                self.assertGreaterEqual(warning.call_count, 2)
+
+    def test_image_and_clipboard_share_one_fresh_scan_across_two_families(self):
+        from modules import sd_cpp, sd_cpp_split as split
+        first, second = sd_cpp.FLUX3_KLEIN, sd_cpp.KREA_TURBO
+        fields = dict(renderer=first, version='test', base_model='base.gguf', text_encoder='text.gguf',
+                      split_vae='vae.safetensors', finish_method=flags.upscale_2,
+                      finish_model=split.BASE_PREFIX[second] + 'sub/finish.gguf',
+                      finish_encoder='text.gguf', finish_vae='vae.safetensors')
+        installed = r'sub\finish.gguf'
+        index = {family: [{name: None}, {'text.gguf': None}, {'vae.safetensors': None}]
+                 for family, name in ((first, 'base.gguf'), (second, installed))}
+        with patch.object(config, 'paths_diffusion_models', [str(self.root)], create=True), \
+                patch.object(split, 'scan', return_value=index) as scan, \
+                patch.object(split, 'lora_choices', wraps=split.lora_choices) as loras:
+            for scheme in (flags.MetadataScheme.FOOOCUS, None):
+                scan.reset_mock()
+                raw = fields if scheme else json.dumps(dict(fields, base_model=split.BASE_PREFIX[first] + 'base.gguf'))
+                ui = meta_parser.load_parameter_button_click(raw, False, '', cpp=True, metadata_scheme=scheme)
+                scan.assert_called_once_with(config, (first, second))
+                self.assertEqual(ui[23], split.BASE_PREFIX[first] + 'base.gguf')
+                self.assertEqual(ui[-8:-6], [flags.upscale_2, split.BASE_PREFIX[second] + installed])
+            index[second][0].clear()
+            with patch.object(meta_parser.gr, 'Warning') as warn:
+                ui = meta_parser.load_parameter_button_click(json.dumps(fields), False, '', cpp=True)
+            self.assertEqual(ui[-8], flags.disabled)
+            warn.assert_called_once()
+            loras.assert_not_called()
+
+    def test_missing_and_ambiguous_checkpoint_clear_selection_but_partial_recipe_keeps_it(self):
+        for name in ('missing.safetensors', 'model'):
+            with self.subTest(name=name), patch.object(meta_parser.gr, 'Warning') as warn:
+                raw = json.dumps(dict(version='test', base_model=name))
+                ui = meta_parser.load_parameter_button_click(raw, False, '', cpp=True)
+                self.assertEqual(ui[23], meta_parser.gr.update(value=None))
+                self.assertIn('base model', warn.call_args.args[0])
+        ui = meta_parser.load_parameter_button_click(json.dumps(dict(prompt='tree')), False, '', cpp=True)
+        self.assertEqual(ui[23], meta_parser.gr.update())
+
+    def test_lora_lookup_matches_portable_paths_in_one_pass_without_guessing_a_folder(self):
+        files = [r'portraits\detail.v2.safetensors', 'other/detail.v2.safetensors', 'style.4.safetensors']
+        fields = dict(lora_combined_1='portraits/detail.v2.safetensors : 0.6',
+                      lora_combined_2=r'False : other\detail.v2.safetensors : 0.5',
+                      lora_combined_3='style.4 : 0.4')
+        with patch.object(config, 'lora_filenames', files), \
+                patch.object(meta_parser, '_filename_candidates', wraps=meta_parser._filename_candidates) as lookup:
+            data = meta_parser._resolve_models(fields, {})
+            lookup.assert_called_once()
+        self.assertEqual(data['lora_combined_1'], files[0] + ' : 0.6')
+        self.assertEqual(data['lora_combined_2'], 'False : ' + files[1] + ' : 0.5')
+        self.assertEqual(data['lora_combined_3'], files[2] + ' : 0.4')
+        self.assertIsNone(meta_parser._resolve_filename('missing/detail.v2.safetensors', files[:1]))
+        self.assertEqual(meta_parser._resolve_filename('style.4.safetensors', files + ['sub/' + files[2]]), files[2])
+
+    def test_bad_lora_weights_and_invalid_flags_do_not_enable_an_adapter(self):
+        for value in ('model : nan', 'model : -inf', 'model : 1e500', 'bad : model : 0.5', 'model : 1 : 7'):
+            with self.subTest(value=value), patch.object(meta_parser.gr, 'Warning'):
+                results = []
+                meta_parser.get_lora('key', None, {'key': value}, results, None)
+                self.assertEqual(results, [True, 'None', 1.])
+
     def test_round_trip_unicode_hashes_and_refiner_in_all_formats(self):
         for scheme in flags.MetadataScheme:
             for fmt in flags.OutputFormat.list():
@@ -182,6 +286,37 @@ class TestMetadataImport(unittest.TestCase):
             self.assertEqual(controls[13:17], ['Standard', config.default_pag_scale, 'off', 'off'])
             self.assertEqual(controls[22:25], [1, self.names[1], 'None'])
             self.assertEqual(controls[28], flags.default_vae)
+
+    def test_a1111_preserves_sampler_variant_and_an_image_size_as_the_prompt(self):
+        parser = meta_parser.A1111MetadataParser()
+        parser.raw_prompt = '512x512'
+        parser.full_prompt = [parser.raw_prompt]
+        for method in ('dpmpp_2m_sde_gpu', 'dpmpp_2m_sde', 'dpmpp_sde_gpu', 'dpmpp_sde', 'euler', 'ipndm'):
+            with self.subTest(method=method):
+                fields = dict(sampler=method, scheduler='karras', seed=42, guidance_scale=4, performance='Speed',
+                              resolution='(1152, 896)', vae='Default', version='test')
+                text = parser.to_string([(k, k, v) for k, v in fields.items()])
+                data = parser.to_json(text)
+                self.assertEqual((data['sampler'], data['scheduler']), (method, 'karras'))
+                self.assertEqual(data['raw_prompt'], '512x512')
+                self.assertEqual(meta_parser._resolution(data['resolution']), (1152, 896))
+                if method == 'euler':
+                    self.assertIn('Sampler: Euler,', text)
+                elif method.startswith('dpmpp'):
+                    self.assertIn('Fooocus sampler: ' + method, text)
+
+    def test_a1111_external_karras_and_conflicting_sampler_hint(self):
+        parser = meta_parser.A1111MetadataParser()
+        raw = 'tree\nSteps: 30, Sampler: DPM++ 2M Karras, Seed: 42, Fooocus sampler: dpmpp_sde_gpu'
+        self.assertEqual(parser.to_json(raw)['sampler'], 'dpmpp_2m')
+        self.assertEqual(parser.to_json(raw)['scheduler'], 'karras')
+        self.assertEqual(parser.to_json(raw + ', Scheduler: normal')['scheduler'], 'normal')
+
+    def test_import_never_requests_an_empty_batch(self):
+        for size in (0, -4, None, 'invalid', float('inf')):
+            with self.subTest(size=size):
+                values = meta_parser.load_parameter_button_click(dict(image_number=size), False, '')
+                self.assertEqual(values[1], 1)
 
     def test_a1111_steps_and_explicit_profiles(self):
         for steps, explicit, expected, override in (

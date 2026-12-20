@@ -89,56 +89,49 @@ def generate_clicked(task: worker.AsyncTask):
 
     worker.async_tasks.submit(task)
 
+    keep_frames = task.renderer in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS)
     while not finished:
-        if not task.yields:
-            time.sleep(0.01)
-        if task.yields:
-            flag, product = task.yields.pop(0)
-            if flag in ('error', 'warning'):
-                gr.Warning(product)
-            if flag == 'preview':
-                percentage, title, image = product
-                # Native Fooocus only presents the newest pending preview.
-                # CPP can deliver several completed steps in one poll.
-                if task.yields and task.yields[0][0] == 'preview':
-                    if image is None or getattr(task, 'renderer', None) not in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS):
-                        continue
-                    if len(task.yields) >= 5 and all(
-                            event == 'preview' and data[2] is not None for event, data in task.yields[:5]):
-                        continue
-                if hasattr(task, 'comparison_times'):
-                    second = bool(task.comparison_times)
-                    percentage = int(percentage / 2) + (50 if second else 0)
-                    title = ('2/2 · sd-cli · ' if second else '1/2 · Fooocus · ') + title
-                yield gr.update(visible=True, value=modules.html.make_progress_html(percentage, title)), \
-                    gr.update(visible=True, value=image) if image is not None else gr.update(), \
-                    gr.update(), \
-                    gr.update(visible=False)
-            if flag == 'results':
-                yield gr.update(visible=True), \
-                    gr.update(visible=True), \
-                    gr.update(visible=True, value=product), \
-                    gr.update(visible=False)
-            if flag == 'finish':
-                if not args_manager.args.disable_enhance_output_sorting:
-                    product = sort_enhance_images(product, task)
+        flag, product = task.yields.take(keep_frames)
+        if flag in ('error', 'warning'):
+            gr.Warning(product)
+        if flag == 'preview':
+            percentage, title, image = product
+            if hasattr(task, 'comparison_times'):
+                second = bool(task.comparison_times)
+                percentage = int(percentage / 2) + (50 if second else 0)
+                title = ('2/2 · sd-cli · ' if second else '1/2 · Fooocus · ') + title
+            yield gr.update(visible=True, value=modules.html.make_progress_html(percentage, title)), \
+                gr.update(visible=True, value=image) if image is not None else gr.update(), \
+                gr.update(), \
+                gr.update(visible=False)
+        if flag == 'results':
+            yield gr.update(visible=True), \
+                gr.update(visible=True), \
+                gr.update(visible=True, value=product), \
+                gr.update(visible=False)
+        if flag == 'finish':
+            # The gallery owns the result now. Avoid retaining a second reference
+            # to large grids and debug images in the session's currentTask.
+            task.results = []
+            if not args_manager.args.disable_enhance_output_sorting:
+                product = sort_enhance_images(product, task)
 
-                gallery_items = product
-                if getattr(task, 'comparison_times', None):
-                    captions = [f'{name} · {seconds:.2f} s' for name, seconds in task.comparison_times]
-                    gallery_items = [(image, captions[i] if i < len(captions) else 'Grid')
-                                     for i, image in enumerate(product)]
-                yield gr.update(visible=False), \
-                    gr.update(visible=False), \
-                    gr.update(visible=False), \
-                    gr.update(visible=True, value=gallery_items)
-                finished = True
+            gallery_items = product
+            if getattr(task, 'comparison_times', None):
+                captions = [f'{name} · {seconds:.2f} s' for name, seconds in task.comparison_times]
+                gallery_items = [(image, captions[i] if i < len(captions) else 'Grid')
+                                 for i, image in enumerate(product)]
+            yield gr.update(visible=False), \
+                gr.update(visible=False), \
+                gr.update(visible=False), \
+                gr.update(visible=True, value=gallery_items)
+            finished = True
 
-                # delete Fooocus temp images, only keep gradio temp images
-                if args_manager.args.disable_image_log:
-                    for filepath in product:
-                        if isinstance(filepath, str) and os.path.exists(filepath):
-                            os.remove(filepath)
+            # delete Fooocus temp images, only keep gradio temp images
+            if args_manager.args.disable_image_log:
+                for filepath in product:
+                    if isinstance(filepath, str) and os.path.exists(filepath):
+                        os.remove(filepath)
 
     execution_time = time.perf_counter() - execution_start_time
     print(f'Total time: {execution_time:.2f} seconds')
@@ -211,7 +204,7 @@ with shared.gradio_root:
         with gr.Column(scale=2):
             with gr.Group(elem_id='image_output_area'):
                 with gr.Row():
-                    progress_window = grh.Image(label='Preview', show_label=True, visible=False, height=768,
+                    progress_window = grh.Image(label='Preview', fast_preview=True, show_label=True, visible=False, height=768,
                                                 elem_classes=['main_view'])
                     progress_gallery = gr.Gallery(label='Finished Images', show_label=True, object_fit='contain',
                                                   height=768, visible=False, elem_classes=['main_view', 'image_gallery'])
@@ -267,12 +260,16 @@ with shared.gradio_root:
                             with gr.Column():
                                 uov_input_image = grh.Image(label='Image', source='upload', type='numpy', show_label=False)
                             with gr.Column():
-                                uov_method = gr.Radio(label='Upscale or Variation:', choices=flags.uov_list, value=modules.config.default_uov_method)
+                                cpp_upscale = [flags.upscale_seedvr] if args_manager.args.sd_cpp else []
+                                uov_method = gr.Radio(label='Upscale or Variation:', choices=[*flags.uov_list, *cpp_upscale],
+                                                      value=modules.config.default_uov_method)
                                 gr.HTML('<a href="https://github.com/lllyasviel/Fooocus/discussions/390" target="_blank">\U0001F4D4 Documentation</a>')
                     with gr.Tab(label='Image Prompt', id='ip_tab') as ip_tab:
                         with gr.Row():
                             ip_images = []
                             ip_types = []
+                            ip_type_choices = [kind for kind in flags.ip_list
+                                               if args_manager.args.sd_cpp or kind != flags.cn_control_map]
                             ip_stops = []
                             ip_weights = []
                             ip_ctrls = []
@@ -293,7 +290,8 @@ with shared.gradio_root:
                                             ip_weights.append(ip_weight)
                                             ip_ctrls.append(ip_weight)
 
-                                        ip_type = gr.Radio(label='Type', choices=flags.ip_list, value=modules.config.default_ip_types[image_count], container=False)
+                                        ip_type = gr.Radio(label='Type', choices=ip_type_choices,
+                                                           value=modules.config.default_ip_types[image_count], container=False)
                                         ip_types.append(ip_type)
                                         ip_ctrls.append(ip_type)
 
@@ -529,7 +527,7 @@ with shared.gradio_root:
                     with gr.Tab(label='Upscale or Variation'):
                         with gr.Row():
                             with gr.Column():
-                                enhance_uov_method = gr.Radio(label='Upscale or Variation:', choices=flags.uov_list,
+                                enhance_uov_method = gr.Radio(label='Upscale or Variation:', choices=[*flags.uov_list, *cpp_upscale],
                                                               value=modules.config.default_enhance_uov_method)
                                 enhance_uov_processing_order = gr.Radio(label='Order of Processing',
                                                                         info='Use before to enhance small details and after to enhance large areas.',
@@ -750,13 +748,25 @@ with shared.gradio_root:
                     families[family] = [sd_cpp_split.BASE_PREFIX[backend] + name
                                         for backend in backends for name in sd_cpp_split.choices(modules.config, backend, index)[0]]
             families['External API'] = [external_api.API_BASE_MODEL]
-            choices = []
+            # Both dropdowns use the same snapshot. Never reopen checkpoints
+            # just to filter the second pass or enumerate split weights twice.
+            choices, second = [], []
             for family, entries in families.items():
-                if entries:
-                    choices.append(f'{sd_cpp_split.HEADING}{family} \u2500\u2500')
-                    choices.extend(entries)
-            return choices
+                if not entries:
+                    continue
+                heading = f'{sd_cpp_split.HEADING}{family} \u2500\u2500'
+                choices.extend([heading, *entries])
+                if family in ('SDXL-based', 'SD 1.5-based'):
+                    eligible = [name for name in entries if name.lower().endswith('.safetensors')]
+                elif family in ('FLUX-based', 'Z-Image', 'Krea'):
+                    eligible = entries
+                else:
+                    continue
+                if eligible:
+                    second.extend([heading, *eligible])
+            return choices, second
 
+        initial_base_choices, initial_second_choices = base_model_choices(initial_index)
         initial_base_choice = initial_base_model
         if start_split and not initial_index[initial_split][0]:
             initial_split = None
@@ -852,6 +862,11 @@ with shared.gradio_root:
                     shared.gradio_root.load(lambda x: None, inputs=aspect_ratios_selection, queue=False, show_progress=False, _js='(x)=>{refresh_aspect_ratios_label(x);}')
 
                 with gr.Accordion(label='Compose with boxes', open=False, elem_id='composition_accordion'):
+                    if args_manager.args.sd_cpp:
+                        gr.Markdown('**CPP** uses the main prompt for the scene, then edits each box in order. '
+                                    'Each filled box adds a sampling pass. Later boxes can change overlaps. '
+                                    'Use text to image without a refiner or Compare. '
+                                    '**Fooocus** uses regional attention in a single pass.')
                     gr.HTML(COMPOSITION_HTML)
                     composition_data = gr.Textbox(value=EMPTY_COMPOSITION, show_label=False,
                                                   elem_id='composition_data', elem_classes='composition-data')
@@ -946,7 +961,7 @@ with shared.gradio_root:
                     device = os.environ.get('FOOOCUS_CPP_DEVICE') if args_manager.args.sd_cpp else None
                     start_cpp = device in ('cuda', 'vulkan')
                     initial_renderer = sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE
-                    base_model = gr.Dropdown(label='Base Model', choices=base_model_choices(initial_index),
+                    base_model = gr.Dropdown(label='Base Model', choices=initial_base_choices,
                                              value=initial_base_choice, interactive=True)
                     last_base_model = gr.State(initial_base_choice)
 
@@ -963,6 +978,49 @@ with shared.gradio_root:
                     native_defaults = (modules.config.default_sampler, modules.config.default_scheduler)
                     initial_samplers, initial_schedulers, initial_sampler, initial_scheduler = backend_sampling(
                         initial_renderer, *native_defaults)
+                if args_manager.args.sd_cpp:
+                    from modules import sd_cpp_finish
+
+                    def finish_visible(base, backend):
+                        return bool(sd_cpp_split.base_selection(base)[0] or
+                                    (backend == sd_cpp.SD_CPP and base != external_api.API_BASE_MODEL))
+
+                    with gr.Group(visible=finish_visible(initial_base_choice, initial_renderer)) as finish_group:
+                        finish_method = gr.Dropdown(label='After generation', value=flags.disabled, interactive=True,
+                                                    choices=[flags.disabled, *sd_cpp_finish.HIGH_RES,
+                                                             *sd_cpp_finish.DIFFUSION, *sd_cpp_finish.DIRECT])
+                        with gr.Group(visible=False) as finish_settings:
+                            with gr.Group(visible=False) as finish_diffusion:
+                                hires_info = gr.Markdown(
+                                    'High-Res uses the same model and LoRAs for both passes. Only the final image is saved. '
+                                    'Use text to image without Refiner, Enhance or boxes. Start with 1.5x and strength 0.25. '
+                                    'Enable CPP tiled VAE if decoding runs out of memory.', visible=False)
+                                finish_model = gr.Dropdown(
+                                    label='Second model', choices=initial_second_choices,
+                                    value=None, interactive=True,
+                                    info='Uses the finished image and original prompt after Enhance. '
+                                         'Base LoRAs and reference images stay in the first pass.')
+                                last_finish_model = gr.State(None)
+                                finish_model.change(keep_valid_base, [finish_model, last_finish_model],
+                                                    [finish_model, last_finish_model], queue=False, show_progress=False)
+                                finish_strength = gr.Slider(label='Denoising strength', minimum=0.05, maximum=1.,
+                                                            value=0.25, step=0.01,
+                                                            info='Lower values preserve more of the source image.')
+                                finish_steps = gr.Slider(label='Second pass steps', minimum=0, maximum=flags.MAX_SAMPLING_STEPS,
+                                                         step=1, value=0, info='0 uses 8 extra steps for High-Res, '
+                                                         'otherwise the model default (12 for SDXL / SD 1.5).')
+                            finish_keep = gr.Checkbox(label='Also save intermediate images', value=False)
+
+                    def show_finish_settings(method):
+                        native = method in sd_cpp_finish.HIGH_RES
+                        return (gr.update(visible=method != flags.disabled),
+                                gr.update(visible=native or method in sd_cpp_finish.DIFFUSION),
+                                gr.update(visible=native), gr.update(visible=not native), gr.update(visible=not native))
+
+                    finish_method.change(show_finish_settings, finish_method,
+                                         [finish_settings, finish_diffusion, hires_info, finish_model, finish_keep],
+                                         queue=False, show_progress=False)
+
                 with gr.Accordion('Model Settings', open=False):
                     if args_manager.args.sd_cpp:
                         from modules import classic_source
@@ -988,6 +1046,9 @@ with shared.gradio_root:
                                  'Use Standard guidance. For text to image use SD 1.5 alone, or SDXL with a full SDXL or SD 1.5 checkpoint as refiner. LoRAs follow the compatible model. '
                                  'Sharpness, adaptive CFG and ADM adjustments are inactive. '
                                  'Compare uses text to image and the built-in VAE, without previews or Fooocus V2 expansion.')
+                        for control in (base_model, renderer):
+                            control.change(lambda base, backend: gr.update(visible=finish_visible(base, backend)),
+                                           [base_model, renderer], finish_group, queue=False, show_progress=False)
                         cpp_ucache = gr.Checkbox(
                             label='CPP UCache', value=False, visible=start_cpp and not start_split, interactive=True,
                             info='Disables batched CFG. Can slow down sampling if few steps are skipped. Details may change. '
@@ -1476,11 +1537,14 @@ with shared.gradio_root:
                         if args_manager.args.sd_cpp:
                             sampling_history = gr.State((initial_renderer, {sd_cpp.NATIVE: native_defaults}))
 
-                            def change_sampling_backend(backend, sampler, scheduler, history):
+                            def change_sampling_backend(backend, sampler, scheduler, history, recipe=None):
                                 previous, saved = history
                                 saved = {**saved, previous: (sampler, scheduler)}
                                 show_cpp = backend in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
                                 selection = saved.get(backend, (sampler, scheduler))
+                                if recipe is not None:
+                                    selection = tuple(value if isinstance(value, str) else fallback
+                                                      for value, fallback in zip(recipe, selection))
                                 samplers, schedulers, method, schedule = backend_sampling(backend, *selection)
                                 if (method, schedule) != selection:
                                     gr.Warning(f'This backend does not support the previous selection. '
@@ -1491,10 +1555,12 @@ with shared.gradio_root:
                                         gr.update(visible=show_cpp or backend in sd_cpp.SPLIT_BACKENDS),
                                         (backend, saved))
 
-                            renderer.change(change_sampling_backend,
-                                            inputs=[renderer, sampler_name, scheduler_name, sampling_history],
-                                            outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
-                                            queue=False, show_progress=False)
+                            # Only user switches should restore a previous backend selection.
+                            # Recipe imports set choices, values and history in one response.
+                            renderer.input(change_sampling_backend,
+                                           inputs=[renderer, sampler_name, scheduler_name, sampling_history],
+                                           outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
+                                           queue=False, show_progress=False)
 
                             model_outputs = [z_models, flux_models, flux3_models, krea_models, sd_models, sd_loras,
                                              renderer, cpp_ucache, cpp_tiled_vae, performance_selection, negative_prompt,
@@ -1763,7 +1829,8 @@ with shared.gradio_root:
                 def refresh_files_clicked(*current):
                     modules.config.update_files()
                     index = sd_cpp_split.scan(modules.config) if args_manager.args.sd_cpp else None
-                    results = [gr.update(choices=base_model_choices(index))]
+                    choices, second_choices = base_model_choices(index)
+                    results = [gr.update(choices=choices)]
                     results += [gr.update(choices=['None'] + modules.config.model_filenames)]
                     results += [gr.update(choices=[flags.default_vae] + modules.config.vae_filenames)]
                     if not args_manager.args.disable_preset_selection:
@@ -1774,6 +1841,7 @@ with shared.gradio_root:
                     if index is not None:
                         results.extend(refresh_split_models(index, current))
                         results.extend(all_model_statuses(index))
+                        results.append(gr.update(choices=second_choices))
                     return results
 
                 refresh_files_output = [base_model, refiner_model, vae_name]
@@ -1831,8 +1899,9 @@ with shared.gradio_root:
 
                     def rescan_models(*current):
                         index = sd_cpp_split.scan(modules.config)
-                        return [gr.update(choices=base_model_choices(index)), *refresh_split_models(index, current),
-                                *all_model_statuses(index)]
+                        choices, second_choices = base_model_choices(index)
+                        return [gr.update(choices=choices), *refresh_split_models(index, current),
+                                *all_model_statuses(index), gr.update(choices=second_choices)]
 
                     model_cards = []
                     model_buttons = []
@@ -1930,19 +1999,19 @@ with shared.gradio_root:
                             except (OSError, ValueError, HTTPException) as error:
                                 status = f'Download could not finish ({type(error).__name__}). Retry or use the direct links.'
                             index = sd_cpp_split.scan(modules.config)
-                            choices = base_model_choices(index)
+                            choices, second_choices = base_model_choices(index)
                             valid = {value for value in choices if not value.startswith(sd_cpp_split.HEADING)}
                             if current_base not in valid:
                                 names = sd_cpp_split.choices(modules.config, backend, index)[0]
                                 current_base = sd_cpp_split.BASE_PREFIX[backend] + names[0] if names else None
                             return [gr.update(choices=choices, value=current_base), status,
-                                    *refresh_split_models(index, current), *all_model_statuses(index)]
+                                    *refresh_split_models(index, current), *all_model_statuses(index),
+                                    gr.update(choices=second_choices)]
 
                         model_buttons.append((button, download, message))
 
                         def locate_model_file(slot):
-                            _, installed, path = next(row for i, row in enumerate(
-                                sd_cpp_downloads.model_files(modules.config, backend)) if i == slot)
+                            _, installed, path = sd_cpp_downloads.model_file(modules.config, backend, slot)
                             return sd_cpp_downloads.model_target(modules.config, backend, slot), path if installed else None
 
                         for slot, asset in enumerate(sd_cpp_downloads.CATALOG[backend]):
@@ -1967,12 +2036,12 @@ with shared.gradio_root:
 
                         for model_button, handler, model_message in model_buttons:
                             model_button.click(handler, inputs=[base_model, *split_fields],
-                                               outputs=[base_model, model_message, *split_fields, *model_cards],
+                                               outputs=[base_model, model_message, *split_fields, *model_cards, finish_model],
                                                queue=True, show_progress=True)
                         check_models.click(rescan_models, inputs=split_fields,
-                                           outputs=[base_model, *split_fields, *model_cards], queue=False)
+                                           outputs=[base_model, *split_fields, *model_cards, finish_model], queue=False)
                         refresh_inputs = split_fields
-                        refresh_outputs.extend([*split_fields, *model_cards])
+                        refresh_outputs.extend([*split_fields, *model_cards, finish_model])
                         refresh_files.click(refresh_files_clicked, refresh_inputs, refresh_outputs,
                                             queue=False, show_progress=False).then(
                             split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
@@ -2005,12 +2074,29 @@ with shared.gradio_root:
                                                   sd_cpp_downloads.reference_asset_location(modules.config, folder, filename),
                                                   filename=filename)
 
+                        with gr.Accordion('ControlNet', open=False):
+                            gr.Markdown('Use PyraCanny for edges or Control Map for prepared inputs. '
+                                        'SDXL and SD 1.5 use OpenPose maps. Z-Image Union also accepts depth maps.')
+                            control_titles = {
+                                'sdxl-canny': 'SDXL Canny', 'sdxl-pose': 'SDXL OpenPose',
+                                'sd1-canny': 'SD 1.5 Canny', 'sd1-pose': 'SD 1.5 OpenPose',
+                                'z-image': 'Z-Image Turbo Union Lite',
+                            }
+                            for key, (filename, asset) in sd_cpp_downloads.CONTROL_FILES.items():
+                                add_file_download(asset, lambda key=key: sd_cpp_downloads.control_location(modules.config, key),
+                                                  control_titles[key], filename)
+
+                        with gr.Accordion('SeedVR2 Restore', open=False):
+                            gr.Markdown('Install both files for **Upscale (SeedVR2 Restore 2x)**.')
+                            for slot, asset in enumerate(sd_cpp_downloads.SEEDVR_FILES):
+                                add_file_download(asset, lambda slot=slot: sd_cpp_downloads.seedvr_location(modules.config, slot))
+
                         with gr.Group():
                             gr.Markdown('**Fooocus Upscaler** · Fast Upscale for all local models')
 
                             def locate_upscaler():
                                 path = sd_cpp_downloads.upscaler_target(modules.config)
-                                return path, path if path.is_file() else None
+                                return path, path if sd_cpp_downloads.verified(path, sd_cpp_downloads.FOOOCUS_UPSCALER) else None
 
                             add_file_download(sd_cpp_downloads.FOOOCUS_UPSCALER, locate_upscaler)
 
@@ -2058,39 +2144,46 @@ with shared.gradio_root:
                         gr.Markdown('fal.ai trainer LoRAs (Krea 2, FLUX 2, ...) use `base_model.model.*` PEFT '
                                     'keys the local engine cannot map (`LoRA has no diffusion or '
                                     'text-encoder targets`). Convert writes a `(sd-cpp)` copy with native '
-                                    '`diffusion_model.*` names beside the original; tensor bytes stay untouched.')
+                                    '`diffusion_model.*` names beside the original. Existing files are never replaced.')
                         fal_convert_choice = gr.Dropdown(label='LoRA in models/loras (FLUX.2 / FLUX.3 / Z-Image / Krea 2 Turbo)',
                                                          choices=sd_cpp_lora_convert.split_lora_files(modules.config))
-                        fal_convert_button = gr.Button('Nach sd.cpp konvertieren', size='sm')
-                        fal_convert_status = gr.Markdown('Wähle eine Datei und klicke auf Konvertieren.')
+                        fal_convert_button = gr.Button('Convert for sd.cpp', size='sm')
+                        fal_convert_status = gr.Markdown('Choose a fal.ai LoRA and click Convert for sd.cpp.')
+
+                        def refresh_converter(current):
+                            names = sd_cpp_lora_convert.split_lora_files(modules.config)
+                            return gr.update(choices=names, value=current if current in names else None)
+
+                        refresh_files.click(refresh_converter, fal_convert_choice, fal_convert_choice,
+                                            queue=False, show_progress=False)
+                        for event in file_download_events:
+                            event.then(refresh_converter, fal_convert_choice, fal_convert_choice,
+                                       queue=False, show_progress=False)
 
                         def convert_fal_lora_clicked(name):
                             if not name:
-                                return gr.update(), 'Wähle zuerst eine LoRA-Datei aus.'
+                                return gr.update(), 'Select a LoRA first.'
                             try:
                                 source = sd_cpp_lora_convert.resolve(modules.config, name)
                                 target = source.with_name(source.stem + sd_cpp_lora_convert.SDCPP_SUFFIX
                                                           + source.suffix)
                                 report = sd_cpp_lora_convert.convert(source, target)
-                            except (OSError, ValueError) as error:
-                                return gr.update(), escape(f'Konvertierung fehlgeschlagen: {error}')
-                            status = (f'**{target.name}** geschrieben: {report["mapped"]} Schlüssel umbenannt '
-                                      f'(`base_model.model.` → `diffusion_model.`), '
-                                      f'davon {report["layerwise"]} Textfusions-Blöcke.')
-                            if report['unmapped']:
-                                preview = ', '.join(report['unmapped'][:3])
-                                status += (f' {len(report["unmapped"])} Schlüssel ohne fal-Präfix blieben '
-                                           f'unverändert ({preview}).')
+                            except FileExistsError:
+                                return gr.update(), 'The converted file already exists. Nothing was overwritten.'
+                            except (OSError, ValueError, ImportError) as error:
+                                return gr.update(), escape(f'Conversion failed. {error}')
                             if not report['mapped']:
-                                status += ' Keine fal-PEFT-Schlüssel gefunden — die Datei nutzt vermutlich ' \
-                                          'ein anderes Format.'
-                            status += ' Wähle die `(sd-cpp)`-Datei unter Models → LoRAs im passenden Backend.'
-                            return gr.update(choices=sd_cpp_lora_convert.split_lora_files(modules.config)), status
+                                return gr.update(), 'No fal.ai PEFT keys found. No copy was created.'
+                            status = (f'Created <code>{escape(target.name)}</code>. Renamed {report["mapped"]} keys, '
+                                      f'including {report["layerwise"]} text fusion keys. '
+                                      f'Left {len(report["unmapped"])} other keys unchanged. '
+                                      'Select the converted file under Models > LoRAs.')
+                            return refresh_converter(name), status
 
                         fal_convert_button.click(
                             convert_fal_lora_clicked,
                             [fal_convert_choice], [fal_convert_choice, fal_convert_status],
-                            queue=False, show_progress=True).then(
+                            queue=True, show_progress=True).then(
                             refresh_files_clicked, refresh_inputs, refresh_outputs,
                             queue=False, show_progress=False).then(
                             split_lora_updates, adapter_fields, adapter_fields,
@@ -2127,6 +2220,29 @@ with shared.gradio_root:
                              load_parameter_button] + freeu_ctrls + lora_ctrls + [
                                  api_provider, api_model, api_refine_strength, api_enhance_prompt,
                                  api_creativity, composition_data]
+        sampling_inputs = []
+        if args_manager.args.sd_cpp:
+            sampling_inputs = [sampler_name, scheduler_name, sampling_history]
+            load_data_outputs += [*split_fields, *z_loras, *flux_loras, *flux3_loras, *krea_loras,
+                                  finish_method, finish_model, finish_strength, finish_steps, finish_keep,
+                                  cpp_ucache, cpp_tiled_vae, renderer, sampling_history]
+
+        def load_recipe(raw_metadata, is_generating, current_inpaint_mode, *sampling, metadata_scheme=None):
+            values = modules.meta_parser.load_parameter_button_click(
+                raw_metadata, is_generating, current_inpaint_mode, cpp=bool(args_manager.args.sd_cpp),
+                metadata_scheme=metadata_scheme)
+            if sampling:
+                sampler, scheduler, history = sampling
+                backend = values[load_data_outputs.index(renderer)]
+                if backend == sd_cpp.SD_CPP:
+                    i, j = load_data_outputs.index(sampler_name), load_data_outputs.index(scheduler_name)
+                    values[i], values[j], _, _, history = change_sampling_backend(
+                        backend, sampler, scheduler, history, recipe=(values[i], values[j]))
+                    for control in (cpp_ucache, cpp_tiled_vae):
+                        index = load_data_outputs.index(control)
+                        values[index] = gr.update(visible=True, value=values[index])
+                values.append(history)
+            return values
 
         for dimension_control in (aspect_ratios_selection, overwrite_width, overwrite_height):
             dimension_control.change(fn=None, inputs=[aspect_ratios_selection, overwrite_width, overwrite_height],
@@ -2137,7 +2253,7 @@ with shared.gradio_root:
                                 _js='(ratio, w, h) => { window.fooocusComposition.dimensions(ratio, w, h); return []; }')
 
         if not args_manager.args.disable_preset_selection:
-            def preset_selection_change(preset, is_generating, inpaint_mode):
+            def preset_selection_change(preset, is_generating, inpaint_mode, *sampling):
                 preset_content = modules.config.try_get_preset_content(preset) if preset != 'initial' else {}
                 preset_prepared = modules.meta_parser.parse_meta_from_preset(preset_content)
 
@@ -2155,7 +2271,7 @@ with shared.gradio_root:
                 if 'prompt' in preset_prepared and preset_prepared.get('prompt') == '':
                     del preset_prepared['prompt']
 
-                return modules.meta_parser.load_parameter_button_click(json.dumps(preset_prepared), is_generating, inpaint_mode)
+                return load_recipe(json.dumps(preset_prepared), is_generating, inpaint_mode, *sampling)
 
 
             def inpaint_engine_state_change(inpaint_engine_version, *args):
@@ -2171,7 +2287,7 @@ with shared.gradio_root:
 
                 return result
 
-            preset_selection.change(preset_selection_change, inputs=[preset_selection, state_is_generating, inpaint_mode], outputs=load_data_outputs, queue=False, show_progress=True) \
+            preset_selection.change(preset_selection_change, inputs=[preset_selection, state_is_generating, inpaint_mode, *sampling_inputs], outputs=load_data_outputs, queue=False, show_progress=True) \
                 .then(fn=lambda value: None, inputs=composition_data, outputs=[], queue=False,
                       _js='(value) => { window.fooocusComposition.load(value, true); return [value]; }') \
                 .then(fn=style_sorter.sort_styles, inputs=style_selections, outputs=style_selections, queue=False, show_progress=False) \
@@ -2297,6 +2413,7 @@ with shared.gradio_root:
             ctrls += [renderer, cpp_ucache, cpp_tiled_vae, z_encoder, z_vae, flux_encoder, flux_vae,
                       flux3_encoder, flux3_vae, krea_encoder, krea_vae]
             ctrls += z_loras + flux_loras + flux3_loras + krea_loras
+            ctrls += [finish_method, finish_model, finish_strength, finish_steps, finish_keep]
         # The composition editor updates the last input immediately before submission.
         ctrls += enhance_ctrls
         ctrls += [composition_data]
@@ -2317,8 +2434,8 @@ with shared.gradio_root:
         prompt.input(parse_meta, inputs=[prompt, state_is_generating], outputs=[prompt, generate_button, load_parameter_button], queue=False, show_progress=False)
 
         load_parameter_button.click(
-            modules.meta_parser.load_parameter_button_click,
-            inputs=[prompt, state_is_generating, inpaint_mode],
+            load_recipe,
+            inputs=[prompt, state_is_generating, inpaint_mode, *sampling_inputs],
             outputs=load_data_outputs,
             queue=True,
             show_progress=False,
@@ -2331,16 +2448,18 @@ with shared.gradio_root:
             show_progress=False,
         )
 
-        def trigger_metadata_import(file, state_is_generating, current_inpaint_mode):
+        def trigger_metadata_import(file, state_is_generating, current_inpaint_mode, *sampling):
             parameters, metadata_scheme = modules.meta_parser.read_info_from_image(file)
             if parameters is None:
                 gr.Warning('No generation metadata found in this image.')
-                return [gr.update() for _ in load_data_outputs]
-            metadata_parser = modules.meta_parser.get_metadata_parser(metadata_scheme)
-            parsed_parameters = metadata_parser.to_json(parameters)
-            return modules.meta_parser.load_parameter_button_click(parsed_parameters, state_is_generating, current_inpaint_mode)
+                unchanged = [gr.update() for _ in load_data_outputs]
+                if sampling:
+                    unchanged[-1] = sampling[-1]
+                return unchanged
+            return load_recipe(parameters, state_is_generating, current_inpaint_mode, *sampling,
+                               metadata_scheme=metadata_scheme)
 
-        metadata_import_button.click(trigger_metadata_import, inputs=[metadata_input_image, state_is_generating, inpaint_mode],
+        metadata_import_button.click(trigger_metadata_import, inputs=[metadata_input_image, state_is_generating, inpaint_mode, *sampling_inputs],
                                      outputs=load_data_outputs, queue=True, show_progress=True) \
             .then(fn=lambda value: None, inputs=composition_data, outputs=[], queue=False,
                   _js='(value) => { window.fooocusComposition.load(value, true); return [value]; }') \

@@ -7,8 +7,6 @@ import threading
 import time
 from datetime import datetime, timezone
 
-import torch
-
 from modules.composition import active_boxes
 from modules.external_api import API_BASE_MODEL
 
@@ -61,7 +59,9 @@ def _settings_hash(value):
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def _gpu_details():
+def _gpu_details(torch):
+    if torch is None:
+        return {'device': None, 'cuda': None}
     if not torch.cuda.is_available():
         return {'device': 'cpu', 'cuda': None}
     try:
@@ -74,6 +74,8 @@ def _gpu_details():
 class GenerationMetrics:
     def __init__(self, task, label: str):
         self.started = time.perf_counter()
+        # Observe the worker's runtime. Standalone reports should not initialize torch.
+        torch = sys.modules.get('torch')
         self.record = {
             'schema': 2,
             'timestamp': datetime.now(timezone.utc).isoformat(),
@@ -110,8 +112,8 @@ class GenerationMetrics:
             },
             'environment': {
                 'python': platform.python_version(),
-                'torch': torch.__version__,
-                **_gpu_details(),
+                'torch': getattr(torch, '__version__', None),
+                **_gpu_details(torch),
             },
             'configuration': {},
             'stages': {},
@@ -147,16 +149,20 @@ class GenerationMetrics:
         model_management = sys.modules.get('ldm_patched.modules.model_management')
         if model_management is not None and hasattr(model_management, 'active_attention_backend'):
             self.record['configuration']['active_attention_backend'] = model_management.active_attention_backend()
-        if self.record['configuration']['renderer'] == 'Fooocus' and torch.cuda.is_available():
+        self._measure_vram = (self.record['configuration']['renderer'] == 'Fooocus'
+                              and torch is not None and torch.cuda.is_available())
+        if self._measure_vram:
             try:
                 torch.cuda.reset_peak_memory_stats()
             except Exception:
                 pass
-        try:
-            from modules.clip_cache import get_clip_cache
-            self._clip_stats_start = get_clip_cache().stats()
-        except Exception:
-            self._clip_stats_start = None
+        self._clip_stats_start = None
+        if torch is not None:
+            try:
+                from modules.clip_cache import get_clip_cache
+                self._clip_stats_start = get_clip_cache().stats()
+            except Exception:
+                pass
         self.memory = None
         if getattr(task, 'comparison_id', None):
             self.comparison_times = task.comparison_times
@@ -175,7 +181,10 @@ class GenerationMetrics:
         counters[name] = int(counters.get(name, 0) + value)
 
     def image(self, path: str, array):
-        digest = hashlib.sha256(memoryview(array).tobytes()).hexdigest()
+        pixels = memoryview(array)
+        # hashlib accepts contiguous image buffers directly. Cropped/strided
+        # views still need the same C-order byte sequence as earlier records.
+        digest = hashlib.sha256(pixels if pixels.c_contiguous else pixels.tobytes()).hexdigest()
         self.record['images'].append({
             'path': os.path.abspath(path),
             'sha256': digest,
@@ -201,8 +210,9 @@ class GenerationMetrics:
             except Exception:
                 pass
         # PyTorch's allocator cannot observe a separate sd-cli process.
-        if self.record['configuration']['renderer'] == 'Fooocus' and torch.cuda.is_available():
+        if self._measure_vram:
             try:
+                import torch
                 self.record['peak_vram_mb'] = _round(torch.cuda.max_memory_allocated() / (1024 * 1024))
             except Exception:
                 pass

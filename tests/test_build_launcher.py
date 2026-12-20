@@ -22,7 +22,9 @@ class TestBuildLauncher(unittest.TestCase):
 
             no_download_launcher = os.path.join(folder, 'run_no_download.bat')
             with open(no_download_launcher, 'r', encoding='utf-8') as launcher_file:
-                self.assertIn('--disable-model-download', launcher_file.read())
+                commands = launcher_file.read()
+                self.assertIn(r'.\python_embeded\python.exe -s Fooocus\entry_with_update.py --disable-model-download %*',
+                              commands)
 
 
 if __name__ == '__main__':

@@ -18,7 +18,7 @@ class TestPortableRuntime(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='portable runtime ')
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.project = Path(__file__).resolve().parents[1]
         (self.root / 'test_cuda.py').write_bytes(
             (self.project / 'tools/sd_cpp/portable_start.py').read_bytes())
@@ -65,6 +65,20 @@ assert label == 'cuda-mmap-cuda-1247', label
         return subprocess.run([sys.executable, '-c', self.script()], cwd=self.root,
                               capture_output=True, text=True, env=env)
 
+    def test_reference_downloads_use_persistent_folders(self):
+        import json
+        for custom in (False, True):
+            root = self.root / ('custom' if custom else 'Fooocus/models')
+            if custom:
+                root.mkdir()
+                (self.root / 'Modellordner.txt').write_text(str(root), encoding='utf-8')
+            result = self.start('cuda-1247')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads((self.root / 'Test-Konfiguration-CUDA.txt').read_text())
+            for name in ('controlnet', 'clip_vision', 'upscale_models'):
+                self.assertEqual(Path(data['path_' + name]), root / name)
+                self.assertTrue((root / name).is_dir())
+
     def test_split_model_root_without_sd_checkpoints(self):
         import json
         root = self.root / 'split weights'
@@ -104,6 +118,38 @@ assert label == 'cuda-mmap-cuda-1247', label
         result = self.start('cuda-1247', graphs='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('schliessen sich aus', result.stderr)
+
+    def test_1265_is_preferred_and_respects_helper_opt_out(self):
+        for backend in ('cuda', 'vulkan'):
+            folder = self.root / (backend + '-1265')
+            folder.mkdir()
+            for name in ('sd-cli.exe', 'stable-diffusion.dll', 'stable-diffusion.cpp.txt', f'ggml-{backend}.dll'):
+                (folder / name).touch()
+            for reuse in ('1', '0'):
+                with self.subTest(backend=backend, reuse=reuse):
+                    script = self.script().split("assert Path(sys.argv")[0].replace(
+                        "sys.argv = ['test_cuda.py']", f"sys.argv = ['test_cuda.py', '{backend}']")
+                    script += f"""
+import os
+assert Path(sys.argv[sys.argv.index('--sd-cpp')+1]) == Path({str(folder)!r}) / 'sd-cli.exe'
+assert os.environ['FOOOCUS_CPP_RUNTIME_TAG'] == '7138cbe'
+assert os.environ['FOOOCUS_CPP_REUSE'] == '{reuse}'
+assert sys.argv[sys.argv.index('--performance-run-label')+1].endswith('{backend}-1265')
+"""
+                    env = dict(os.environ, FOOOCUS_CPP_RUNTIME='', FOOOCUS_CPP_REUSE=reuse,
+                               FOOOCUS_CPP_SPEED='none', FOOOCUS_CPP_GRAPHS='')
+                    result = subprocess.run([sys.executable, '-c', script], cwd=self.root, capture_output=True,
+                                            text=True, env=env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.start('cuda-1247').returncode, 0)
+
+    def test_1265_rejects_an_incomplete_installation(self):
+        folder = self.root / 'cuda-1265'
+        folder.mkdir()
+        (folder / 'sd-cli.exe').touch()
+        result = self.start('')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Incomplete CPP 1265', result.stderr)
 
     def test_default_startup_stays_on_the_installed_cuda_folder(self):
         env = dict(os.environ)

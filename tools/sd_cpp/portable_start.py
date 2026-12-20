@@ -8,12 +8,30 @@ import sys
 
 test = Path(__file__).resolve().parent
 app = test / 'Fooocus'
+manifest = test / 'BUILD-INFO.json'
+if manifest.is_file():
+    try:
+        info = json.loads(manifest.read_text(encoding='utf-8-sig'))
+        if info.get('sync_id'):
+            import hashlib
+            print('[Forward] Local sync', info['sync_id'])
+            # Check only small, known paths. No model or runtime reads here.
+            for relative in (Path(__file__).name, 'Fooocus/webui.py', 'Fooocus/modules/async_worker.py',
+                             'Fooocus/modules/sd_cpp.py', 'Fooocus/modules/sd_cpp_finish.py'):
+                path = test / relative
+                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != info['files'].get(relative):
+                    print('[Forward] Mixed sync files detected. Reapply the latest complete sync ZIP.')
+                    break
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        print('[Forward] Could not verify the local sync manifest.')
 parser = argparse.ArgumentParser(description=__doc__)
 devices = ('cuda', 'vulkan', 'cpu')
 parser.add_argument('mode', nargs='?', default='cuda', choices=(*devices, 'check'))
 parser.add_argument('--check', action='store_true', help='Check the selected device without starting Fooocus.')
 parser.add_argument('--no-mmap', action='store_true', help='Use normal read operations for CUDA benchmarking.')
 parser.add_argument('--conv-off', action='store_true', help='Test CUDA SDXL without direct UNet convolution.')
+parser.add_argument('--cpp-1265', action='store_true', help='Require the CPP 1265 runtime.')
+parser.add_argument('--install-cpp-1265', action='store_true', help='Download and verify CPP 1265 alongside an older installation.')
 options = parser.parse_args()
 mode = options.mode
 if options.conv_off and (mode != 'cuda' or os.environ.get('FOOOCUS_CPP_BATCH_CFG') == '1'):
@@ -21,23 +39,50 @@ if options.conv_off and (mode != 'cuda' or os.environ.get('FOOOCUS_CPP_BATCH_CFG
 if not (app / 'launch.py').is_file():
     raise SystemExit('Fooocus/launch.py fehlt. Das CPP-Paket neben run.bat entpacken.')
 if mode == 'check':
-    installed = [device for device in devices if (test / device / 'sd-cli.exe').is_file()]
+    installed = [device for device in devices if (test / device / 'sd-cli.exe').is_file()
+                 or (device != 'cpu' and (test / (device + '-1265') / 'sd-cli.exe').is_file())]
     if not installed:
         raise SystemExit('Kein CPP-Paket gefunden. Standard ist CUDA.')
     codes = [subprocess.call([sys.executable, '-B', '-s', str(Path(__file__).resolve()), device, '--check'])
              for device in installed]
     raise SystemExit(int(any(codes)))
+if (options.cpp_1265 or options.install_cpp_1265) and mode not in ('cuda', 'vulkan'):
+    parser.error('CPP 1265 is available for CUDA and Vulkan.')
+if options.install_cpp_1265:
+    sys.path.insert(0, str(app))
+    from tools.sd_cpp.install_runtime import install_runtime
+
+    try:
+        folder = install_runtime(test, mode)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'CPP 1265 installation failed: {error}') from error
+    print(f'CPP 1265 installed in {folder}. Restart normally.')
+    raise SystemExit(0)
+
 graphs = mode == 'cuda' and os.environ.get('FOOOCUS_CPP_GRAPHS') == '1'
-runtime = os.environ.get('FOOOCUS_CPP_RUNTIME') if mode == 'cuda' else None
+runtime = mode + '-1265' if options.cpp_1265 else (
+    os.environ.get('FOOOCUS_CPP_RUNTIME') if mode in ('cuda', 'vulkan') else None)
+# A versioned directory keeps the old CLI, its plug-ins and any custom build intact.
+if not runtime and not graphs and mode in ('cuda', 'vulkan') and (test / (mode + '-1265')).is_dir():
+    runtime = mode + '-1265'
 if runtime:
     import re
-    if not re.fullmatch(r'cuda[\w\-]*', runtime):
-        raise SystemExit('FOOOCUS_CPP_RUNTIME erwartet einen CUDA-Ordnernamen wie cuda-1247.')
+    if not re.fullmatch(mode + r'[\w\-]*', runtime):
+        raise SystemExit(f'FOOOCUS_CPP_RUNTIME expects a {mode} runtime folder name, such as {mode}-1265.')
     if graphs:
         raise SystemExit('FOOOCUS_CPP_RUNTIME und der Graphs-Build schliessen sich aus.')
 cli = test / (runtime or ('cuda-graphs' if graphs else mode)) / 'sd-cli.exe'
 if not cli.is_file():
     raise SystemExit(f'Datei fehlt: {cli}. Das {mode.upper()}-Paket neben run.bat entpacken.')
+is_1265 = runtime == mode + '-1265'
+if is_1265:
+    for filename in ('stable-diffusion.dll', f'ggml-{mode}.dll', 'stable-diffusion.cpp.txt'):
+        if not (cli.parent / filename).is_file():
+            raise SystemExit(f'Incomplete CPP 1265 runtime: missing {cli.parent / filename}. Re-extract the package.')
+    print(f'[CPP runtime] 1265 (7138cbe) in {runtime}.', flush=True)
+elif mode in ('cuda', 'vulkan') and not runtime and not graphs:
+    print(f'[CPP runtime] Using existing {mode} folder. To upgrade, run '
+          f'{"Start-CPP" if mode == "cuda" else "Start-Vulkan"}.bat --install-cpp-1265.')
 os.chdir(app)
 sys.path.insert(0, str(app))
 os.environ['GRADIO_ANALYTICS_ENABLED'] = 'False'
@@ -67,8 +112,12 @@ def prepare_cuda(cli):
         # Process-local only. The executable's directory takes precedence on Windows.
         os.environ['PATH'] = str(torch_lib) + os.pathsep + os.environ.get('PATH', '')
     hint = ('Bei fehlenden oder inkompatiblen CUDA-12-DLLs: cudart-sd-bin-win-cu12-x64.zip '
-            'aus dem sd.cpp-Release master-1243-999f489 direkt in den Ordner cuda entpacken.')
-    for folder in (cli.parent, torch_lib):
+            f'aus dem sd.cpp-Release master-1265-7138cbe direkt in den Ordner {cli.parent.name} entpacken.')
+    # A previous portable install may keep NVIDIA's three CUDA DLLs next to the old CLI.
+    previous = test / 'cuda'
+    if is_1265 and all((previous / name).is_file() for name in runtime):
+        os.environ['PATH'] += os.pathsep + str(previous)
+    for folder in (cli.parent, torch_lib, previous) if is_1265 else (cli.parent, torch_lib):
         if all((folder / name).is_file() for name in runtime):
             print('[CUDA] Laufzeit gefunden:', folder, flush=True)
             break
@@ -105,10 +154,25 @@ if kv:
     check_device(cli.with_name('forward-kv.exe'), mode, 'KV-Testpaket neben run.bat entpacken.')
     print('[CPP KV] SDXL text cache enabled. Compare SDXL or generate text images with UCache and tiled VAE off.')
 if options.check:
+    if is_1265:
+        probe = [sys.executable, '-I', '-S', '-B', str(app / 'modules/sd_cpp_helper.py'),
+                 str(cli.with_name('stable-diffusion.dll')), '--check']
+        try:
+            result = subprocess.run(probe, cwd=cli.parent, capture_output=True, timeout=60,
+                                    encoding='utf-8', errors='replace')
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(f'CPP 1265 C API check failed: {exc}') from exc
+        if result.returncode or 'CPP C API: 7138cbe' not in result.stdout.splitlines():
+            raise SystemExit('CPP 1265 C API check failed. Check the DLLs and helper. ' + result.stderr[-500:])
+        print('[CPP] C API 7138cbe OK.')
     raise SystemExit(0)
 
 use_mmap = mode == 'cuda' and not options.no_mmap
 os.environ['FOOOCUS_CPP_DEVICE'] = mode
+if is_1265:
+    os.environ['FOOOCUS_CPP_RUNTIME_TAG'] = '7138cbe'
+else:
+    os.environ.pop('FOOOCUS_CPP_RUNTIME_TAG', None)
 os.environ['FOOOCUS_CPP_MMAP'] = '1' if use_mmap else '0'
 os.environ['FOOOCUS_CPP_CONV_OFF'] = '1' if options.conv_off else '0'
 label = 'cuda-mmap' if use_mmap else mode
@@ -116,7 +180,8 @@ if graphs:
     label += '-graphs'
 if runtime:
     label += '-' + runtime
-    print(f'[CPP runtime] Using the pinned official build in {runtime}. Compare with Start-CPP.bat.')
+    if not is_1265:
+        print(f'[CPP runtime] Using the pinned official build in {runtime}. Compare with Start-CPP.bat.')
 if kv:
     label += '-kv2'
 speed = os.environ.get('FOOOCUS_CPP_SPEED') if mode == 'cuda' else None
@@ -239,6 +304,9 @@ print('Checkpoints:', locations)
 # Give those components an empty test directory instead.
 empty = test / 'Temp' / 'Leer'
 empty.mkdir(parents=True, exist_ok=True)
+# Older portable installs saved reference weights here. Only read verified
+# catalog files from it, never use it for new downloads.
+os.environ['FOOOCUS_CPP_LEGACY_ASSETS'] = str(empty)
 lora_file = test / 'LoRA-Ordner.txt'
 lines = lora_file.read_text(encoding='utf-8-sig').splitlines() if lora_file.is_file() else []
 loras = [Path(line.strip().strip('"')) for line in lines if line.strip()]
@@ -289,7 +357,9 @@ for name in ('diffusion_models', 'text_encoders', 'embeddings', 'vae_approx', 'v
             continue
         data['path_z_image_vae'] = split_folders
     folders.extend(local_folders)
-    if name == 'upscale_models' and not folders:
+    if name in ('controlnet', 'clip_vision', 'upscale_models'):
+        folders = [folder for folder in folders if folder.resolve() != empty.resolve()]
+    if name in ('controlnet', 'clip_vision', 'upscale_models') and not folders:
         # Model Downloads needs a persistent destination on a clean install.
         folder = (roots[0] if paths else app / 'models') / subdir
         folder.mkdir(parents=True, exist_ok=True)
@@ -336,7 +406,9 @@ print('IP-Adapter:', data['path_controlnet'])
 sys.argv = [str(app / 'launch.py'), '--sd-cpp', str(cli), '--disable-model-download',
             '--disable-analytics', '--performance-log', 'vergleich.jsonl', '--performance-run-label', label,
             '--temp-path', str(test / 'Temp')]
-edit_cli = test / mode / 'fooocus-cli.exe'
+edit_cli = cli.with_name('fooocus-cli.exe')
+if not edit_cli.is_file():
+    edit_cli = test / mode / 'fooocus-cli.exe'
 if edit_cli.is_file():
     sys.argv.extend(['--sd-cpp-inpaint', str(edit_cli)])
     print('Fooocus Inpaint (CPP):', data['path_inpaint'])

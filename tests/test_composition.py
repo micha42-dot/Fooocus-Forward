@@ -80,6 +80,85 @@ class ScalarCondition:
         return [self.value] + [other.value for other in others]
 
 
+class TestCPPComposition(unittest.TestCase):
+    layout = dict(enabled=True, boxes=[
+        dict(prompt='red bird', x=.125, y=.25, w=.5, h=.5, strength=1.),
+        dict(prompt='', x=0, y=0, w=1, h=1),
+        dict(prompt='tree', x=.375, y=.25, w=.5, h=.5, strength=.5),
+    ])
+
+    def test_scene_and_boxes_share_cuda_context_without_forecasting_masks(self):
+        from modules.composition import render_cpp_boxes
+        from modules.sd_cpp_session import prepare
+        from unittest.mock import patch
+        import os
+        path = Path(__file__)
+        request = sd_cpp.RenderRequest(path, 'scene', '', 128, 64, 9, 30, 4., 'dpmpp_2m_sde_gpu', 'karras', 2, reuse=True)
+        for speed in ('sage-spectrum', 'int8-spectrum', 'none'):
+            keys = []
+            def draw(req, index, total):
+                key, payload = prepare(path, req, True, True)
+                keys.append(key)
+                if index:
+                    self.assertNotIn('cache.mode', payload['image'])
+                    self.assertNotIn('--cache-mode', req.arguments())
+                return np.zeros((64, 128, 3), np.uint8)
+            with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_SPEED=speed):
+                render_cpp_boxes(request, self.layout, draw, lambda: False)
+            self.assertEqual(len(keys), 3)
+            self.assertEqual(len(set(keys)), 1, speed)
+
+    def test_masked_passes_across_local_families(self):
+        from modules.composition import cpp_layout, render_cpp_boxes
+        from modules.sd_cpp_session import prepare
+        path = Path(__file__)
+        for family in (None, 'SD15', *sd_cpp.SPLIT_BACKENDS):
+            with self.subTest(family=family):
+                split = family in sd_cpp.SPLIT_BACKENDS
+                steps, scheduler = sd_cpp.SPLIT_BACKENDS.get(family, (30, 'karras'))
+                request = sd_cpp.RenderRequest(
+                    path, 'forest', '', 128, 64, 2**63 - 1, steps, 1., 'euler', scheduler, 1,
+                    split_backend=family if split else None, sd1=family == 'SD15',
+                    llm=path if split else None, vae=path if split else None, reuse=True)
+                calls = []
+
+                def draw(req, index, total):
+                    self.assertEqual((index, total), (len(calls), 3))
+                    args = req.arguments()
+                    _, payload = prepare(path, req, True, False)
+                    self.assertEqual(payload['masked'], bool(index))
+                    self.assertEqual('--mask' in args, bool(index))
+                    if index:
+                        self.assertEqual(req.seed, index - 1)
+                        self.assertEqual(req.steps, steps)
+                        self.assertEqual(req.prompt, ('red bird' if index == 1 else 'tree') + '\nforest')
+                        self.assertEqual(np.count_nonzero(req.mask), 64 * 32)
+                    if index == 2:
+                        self.assertEqual(req.init_image[32, 60, 0], 100)
+                    calls.append(req)
+                    return np.full((64, 128, 3), 100 * index, np.uint8)
+
+                image = render_cpp_boxes(request, cpp_layout(self.layout), draw, lambda: False)
+                self.assertEqual(len(calls), 3)
+                self.assertTrue(np.all(image[:16] == 0))
+                self.assertTrue(np.all(image[:, 112:] == 0))
+                self.assertEqual(image[32, 32, 0], 100)
+                self.assertEqual(image[32, 64, 0], 150)
+                self.assertEqual(image[32, 94, 0], 100)
+                self.assertTrue(0 < image[16, 32, 0] < 100)
+
+    def test_cpp_cancel_and_unsupported_combinations(self):
+        from modules.composition import cpp_layout, render_cpp_boxes
+        self.assertIsNone(cpp_layout(EMPTY_COMPOSITION, compare=True))
+        for opts in (dict(compare=True), dict(refiner=True), dict(input_image=True), dict(sampler='ddim')):
+            with self.assertRaises(CompositionError):
+                cpp_layout(self.layout, **opts)
+        draw = Mock()
+        with self.assertRaises(sd_cpp.Cancelled):
+            render_cpp_boxes(Mock(), self.layout, draw, Mock(side_effect=[False, True]))
+        draw.assert_called_once()
+
+
 class TestComposition(unittest.TestCase):
 
 

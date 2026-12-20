@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, replace
 import math
-from pathlib import Path
 from typing import Callable
 
 import cv2
@@ -221,6 +220,7 @@ class Edit:
     detail_upscale: Callable | None = None
     outpaint_sides: tuple = ()
     reference_config: object | None = None
+    restoration: tuple = ()
 
     def request(self, base):
         if self.outpaint_sides:
@@ -236,7 +236,8 @@ class Edit:
                               mask=self.mask, vae_tiling=(self.upscale or base.vae_tiling) and not self.tiled
                               and self.fooocus is None, fooocus=self.fooocus)
             request = self._apply_reference(request, self.area)
-        if request.references and (request.split_backend in FLUX_BACKENDS or request.split_backend == KREA_TURBO):
+        if request.mask is not None and request.references and (
+                request.split_backend in FLUX_BACKENDS or request.split_backend == KREA_TURBO):
             instruction = ('Extend the existing scene beyond its edges. Continue its subjects, lines, lighting '
                            'and perspective naturally into the masked area.' if self.padding is not None else
                            'Edit only the masked area. Match the surrounding scene, lighting and perspective.')
@@ -247,6 +248,10 @@ class Edit:
         if request.mask is None or request.fooocus or request.ucache:
             return request
         backend = request.split_backend
+        if backend == FLUX_BACKENDS[0]:
+            from modules.sd_cpp_downloads import FLUX_GREEN_LORA
+            if any(path.name.casefold() == FLUX_GREEN_LORA for path, _ in request.loras):
+                return self._green_reference(request, area)
         vision = None
         if backend == KREA_TURBO:
             if not (request.loras and self.reference_config):
@@ -264,6 +269,28 @@ class Edit:
             if adapter is not None:
                 return replace(request, image_prompts=adapter(self._reference_pixels(request.init_image, area)))
         return request
+
+    def _green_reference(self, request, area):
+        """The fal adapter edits a green RGB canvas, then Forward composites its output."""
+        pixels = request.init_image.copy()
+        if self.padding is None:
+            selection = request.mask > 127
+        else:
+            (top, bottom), (left, right) = self.padding
+            height, width = self.original.shape[:2]
+            y0, y1, x0, x1 = area
+            rows = np.arange(y0, y1)[:, None]
+            cols = np.arange(x0, x1)[None, :]
+            selection = (rows < top) | (rows >= height - bottom) | (cols < left) | (cols >= width - right)
+            if self.marked is not None:
+                selection |= self.marked[y0:y1, x0:x1] > 0
+            h, w = pixels.shape[:2]
+            selection = cv2.resize(selection.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        pixels[selection] = (0, 255, 0)
+        instruction = 'Fill the green spaces according to the image'
+        prompt = request.prompt if request.prompt.startswith(instruction) else '\n'.join(
+            filter(None, (instruction, request.prompt)))
+        return replace(request, references=(pixels,), prompt=prompt, init_image=None, mask=None, strength=1.)
 
     def _reference_pixels(self, pixels, area):
         if self.padding is not None:
@@ -526,11 +553,21 @@ def outpaint(image, mask, directions, strength):
                 padding=padding, overlap=overlap, marked=marked, regions=regions, tiled=bool(regions))
 
 
-def vary_or_upscale(job, source, method, model_folder):
+def vary_or_upscale(job, source, method, model_folder, *, require_diffusion=False):
     method = method.casefold()
-    if source is None or method not in {s.casefold() for s in flags.uov_list[1:] + [flags.upscale_tiled_detail_legacy]}:
+    choices = [*flags.uov_list[1:], flags.upscale_tiled_detail_legacy, flags.upscale_seedvr]
+    if source is None or method not in {s.casefold() for s in choices}:
         raise BackendError('Choose a variation or upscale method and provide an image.')
     image = HWC3(source)
+    if method == flags.upscale_seedvr.casefold():
+        from modules import config
+        from modules.sd_cpp_downloads import SEEDVR_FILES, seedvr_location
+        files = tuple(seedvr_location(config, slot)[1] for slot in range(len(SEEDVR_FILES)))
+        if any(path is None for path in files):
+            raise BackendError('Install the two SeedVR2 Restore files under Advanced > Model Downloads.')
+        height, width = image.shape[:2]
+        return Edit(flags.upscale_seedvr, image, output_shape=(height * 2, width * 2),
+                    upscale=True, direct=True, restoration=files)
     if 'vary' in method:
         strength = job.overwrite_vary_strength
         if strength <= 0:
@@ -544,9 +581,13 @@ def vary_or_upscale(job, source, method, model_folder):
     target_h, target_w = round(h * factor), round(w * factor)
     size = get_shape_ceil(target_h, target_w)
     tiled = tiles.is_tiled_detail_upscale(method)
-    direct = 'fast' in method or (size > 2800 and not tiled)
-    model = Path(model_folder) / 'fooocus_upscaler_s409985e5.bin'
-    if model.is_file():
+    direct = 'fast' in method or (size > 2800 and not tiled and not require_diffusion)
+    if require_diffusion and not tiled:
+        from modules.sd_cpp_finish import check_diffusion_size
+        check_diffusion_size(target_h, target_w)
+    from modules.sd_cpp_downloads import installed_upscaler
+    model = installed_upscaler(model_folder)
+    if model is not None:
         from modules.upscaler import perform_upscale
         image = perform_upscale(image, model_filename=str(model))
     elif direct:

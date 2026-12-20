@@ -1,13 +1,4 @@
-import sys
-
-import modules.config
 import numpy as np
-import torch
-from extras.GroundingDINO.util.inference import default_groundingdino
-from extras.sam.predictor import SamPredictor
-from rembg import remove, new_session
-from segment_anything import sam_model_registry
-from segment_anything.utils.amg import remove_small_regions
 
 
 class SAMOptions:
@@ -32,19 +23,8 @@ class SAMOptions:
         self.model_type = model_type
 
 
-def optimize_masks(masks: torch.Tensor) -> torch.Tensor:
-    """
-    removes small disconnected regions and holes
-    """
-    fine_masks = []
-    for mask in masks.to('cpu').numpy():  # masks: [num_masks, 1, h, w]
-        fine_masks.append(remove_small_regions(mask[0], 400, mode="holes")[0])
-    masks = np.stack(fine_masks, axis=0)[:, np.newaxis]
-    return torch.from_numpy(masks)
-
-
 def generate_mask_from_image(image: np.ndarray, mask_model: str = 'sam', extras=None,
-                             sam_options: SAMOptions | None = SAMOptions, return_instances=False):
+                             sam_options: SAMOptions | None = None, return_instances=False):
     """Return the union mask and counts, optionally followed by individual object masks."""
     dino_detection_count = 0
     sam_detection_count = 0
@@ -64,7 +44,10 @@ def generate_mask_from_image(image: np.ndarray, mask_model: str = 'sam', extras=
     if isinstance(image, dict) and 'image' in image:
         image = image['image']
 
-    if mask_model == 'sam3' and sam_options is not None:
+    if sam_options is None:
+        sam_options = SAMOptions()
+
+    if mask_model == 'sam3':
         try:
             from extras.sam3_client import generate_sam3_mask
             return generate_sam3_mask(
@@ -79,7 +62,9 @@ def generate_mask_from_image(image: np.ndarray, mask_model: str = 'sam', extras=
             print('[SAM 3] Falling back to GroundingDINO + SAM.')
             mask_model = 'sam'
 
-    if mask_model != 'sam' or sam_options is None:
+    if mask_model != 'sam':
+        from rembg import remove, new_session
+
         mask = remove(
             image,
             session=new_session(mask_model, **extras),
@@ -89,65 +74,70 @@ def generate_mask_from_image(image: np.ndarray, mask_model: str = 'sam', extras=
 
         return result(mask)
 
-    detections, boxes, logits, phrases = default_groundingdino(
+    from extras.GroundingDINO.util.inference import default_groundingdino
+
+    _, boxes, logits, _ = default_groundingdino(
         image=image,
         caption=sam_options.dino_prompt,
         box_threshold=sam_options.dino_box_threshold,
         text_threshold=sam_options.dino_text_threshold
     )
 
-    H, W = image.shape[0], image.shape[1]
+    H, W = image.shape[:2]
+    dino_detection_count = boxes.size(0)
+    if not dino_detection_count:
+        return result(np.zeros((H, W, 3), dtype=np.uint8))
+
+    import torch
     boxes = boxes * torch.Tensor([W, H, W, H])
     boxes[:, :2] = boxes[:, :2] - boxes[:, 2:] / 2
     boxes[:, 2:] = boxes[:, 2:] + boxes[:, :2]
+    if sam_options.dino_erode_or_dilate != 0:
+        boxes[:, :2] -= sam_options.dino_erode_or_dilate
+        boxes[:, 2:] += sam_options.dino_erode_or_dilate
 
-    sam_checkpoint = modules.config.download_sam_model(sam_options.model_type)
+    if sam_options.dino_debug:
+        from PIL import ImageDraw, Image
+        debug_dino_image = Image.new("RGB", (W, H), color="black")
+        draw = ImageDraw.Draw(debug_dino_image)
+        for box in boxes.numpy():
+            draw.rectangle(box.tolist(), fill="white")
+        return result(np.array(debug_dino_image))
+
+    # Only segment boxes that will contribute to the output. Preserve the
+    # total detection count reported to the UI and the original box order.
+    from modules.config import download_sam_model
+    from extras.sam.predictor import SamPredictor
+    from segment_anything import sam_model_registry
+
+    sam_checkpoint = download_sam_model(sam_options.model_type)
     sam = sam_model_registry[sam_options.model_type](checkpoint=sam_checkpoint)
-
     sam_predictor = SamPredictor(sam)
-    final_mask_tensor = torch.zeros((image.shape[0], image.shape[1]))
-    dino_detection_count = boxes.size(0)
+    sam_predictor.set_image(image)
+    limit = sam_options.max_detections
+    if limit > 0:
+        boxes = boxes[:int(limit)]
+    transformed_boxes = sam_predictor.transform.apply_boxes_torch(boxes, image.shape[:2])
+    masks, _, _ = sam_predictor.predict_torch(
+        point_coords=None,
+        point_labels=None,
+        boxes=transformed_boxes,
+        multimask_output=False,
+    )
 
-    if dino_detection_count > 0:
-        sam_predictor.set_image(image)
+    from segment_anything.utils.amg import remove_small_regions
 
-        if sam_options.dino_erode_or_dilate != 0:
-            for index in range(boxes.size(0)):
-                assert boxes.size(1) == 4
-                boxes[index][0] -= sam_options.dino_erode_or_dilate
-                boxes[index][1] -= sam_options.dino_erode_or_dilate
-                boxes[index][2] += sam_options.dino_erode_or_dilate
-                boxes[index][3] += sam_options.dino_erode_or_dilate
+    # SAM emits one mask per box. Merge on the CPU directly after removing
+    # holes, without a second full stack or a round trip through torch.
+    sam_detection_count = len(masks)
+    union = np.zeros((H, W), dtype=bool)
+    for mask in masks[:len(logits)].to('cpu').numpy():
+        cleaned, _ = remove_small_regions(mask[0], 400, mode="holes")
+        np.logical_or(union, cleaned, out=union)
+        if return_instances:
+            instance_masks.append(cleaned.astype(np.uint8) * 255)
+        sam_detection_on_mask_count += 1
 
-        if sam_options.dino_debug:
-            from PIL import ImageDraw, Image
-            debug_dino_image = Image.new("RGB", (image.shape[1], image.shape[0]), color="black")
-            draw = ImageDraw.Draw(debug_dino_image)
-            for box in boxes.numpy():
-                draw.rectangle(box.tolist(), fill="white")
-            return result(np.array(debug_dino_image))
-
-        transformed_boxes = sam_predictor.transform.apply_boxes_torch(boxes, image.shape[:2])
-        masks, _, _ = sam_predictor.predict_torch(
-            point_coords=None,
-            point_labels=None,
-            boxes=transformed_boxes,
-            multimask_output=False,
-        )
-
-        masks = optimize_masks(masks)
-        sam_detection_count = len(masks)
-        if sam_options.max_detections == 0:
-            sam_options.max_detections = sys.maxsize
-        sam_objects = min(len(logits), sam_options.max_detections)
-        for obj_ind in range(sam_objects):
-            mask_tensor = masks[obj_ind][0]
-            final_mask_tensor += mask_tensor
-            if return_instances:
-                instance_masks.append((mask_tensor.numpy() > 0).astype(np.uint8) * 255)
-            sam_detection_on_mask_count += 1
-
-    final_mask_tensor = (final_mask_tensor > 0).to('cpu').numpy()
-    mask_image = np.dstack((final_mask_tensor, final_mask_tensor, final_mask_tensor)) * 255
-    mask_image = np.array(mask_image, dtype=np.uint8)
+    mask_image = np.empty((H, W, 3), dtype=np.uint8)
+    mask_image[:] = (union.astype(np.uint8) * 255)[:, :, None]
     return result(mask_image)

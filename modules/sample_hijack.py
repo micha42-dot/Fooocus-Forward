@@ -3,7 +3,6 @@ from modules.composition import spatial_metadata
 import ldm_patched.modules.samplers
 import ldm_patched.modules.model_management
 
-from collections import namedtuple
 from ldm_patched.contrib.external_align_your_steps import AlignYourStepsScheduler
 from ldm_patched.contrib.external_custom_sampler import SDTurboScheduler
 from ldm_patched.k_diffusion import sampling as k_diffusion_sampling

@@ -38,3 +38,10 @@ def get_file_name_from_folder_list(filename, folders):
             continue
 
     return os.path.basename(filename)
+
+
+def get_file_from_folder_list(name, folders):
+    if not isinstance(folders, list):
+        folders = [folders]
+
+    return find_file_in_folder_list(name, folders) or os.path.abspath(os.path.realpath(os.path.join(folders[0], name)))

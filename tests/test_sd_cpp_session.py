@@ -37,6 +37,13 @@ for line in sys.stdin.buffer:
         data = sys.stdin.buffer.read(image['width'] * image['height'])
         if data != bytes([255, 0]) * (image['width'] * image['height'] // 2):
             sys.exit(3)
+    for index, (width, height) in enumerate(job.get('ref_sizes', [])):
+        raw = sys.stdin.buffer.read(width * height * 3)
+        if raw != bytes([index, image['seed'], 230]) * (width * height):
+            sys.exit(4)
+    if image['prompt'] == 'no tensor lists' and job.get('ref_sizes'):
+        send('error', 'reference images: RuntimeError')
+        sys.exit(0)
     if image['prompt'] == 'load error':
         send('error', 'model loading: CPP status 1')
         sys.exit(0)
@@ -48,7 +55,8 @@ for line in sys.stdin.buffer:
         send('step', 1)
     if image['prompt'] == 'stall':
         time.sleep(20)
-    send('image', {'sample': .75}, image['width'], image['height'], image['seed'] % 256)
+    send('image', {'sample': .75}, image.get('hires.target_width', image['width']),
+         image.get('hires.target_height', image['height']), image['seed'] % 256)
 """
 
 
@@ -81,6 +89,60 @@ class TestSession(unittest.TestCase):
         return sd_cpp.render(self.cli, request or self.req, options.pop('cancelled', lambda: False),
                              options.pop('progress', Mock()), **options)
 
+    def test_hires_is_per_image_and_preserves_a_warm_session(self):
+        from modules.sd_cpp_finish import HIGH_RES, HighRes
+        req = replace(self.req, width=128, height=256, vae_tiling=True)
+        self.draw(req)
+        first = self.session.process
+        self.assertIsNotNone(first)
+        for method, factor in HIGH_RES.items():
+            current = replace(req, hires=HighRes(method, .31, 7))
+            w, h = int(128 * factor), int(256 * factor)
+            self.assertEqual(self.draw(current).shape, (h, w, 3))
+            self.assertIs(self.session.process, first)
+            self.assertEqual(current.sampling_steps, 23)
+            image = runtime.prepare(self.library, current, False, False)[1]['image']
+            self.assertTrue(image['hires.enabled'] and image['vae_tiling.enabled'])
+            self.assertEqual(image['hires.upscaler'], 'latent')
+            self.assertEqual((image['width'], image['height'], image['sample.steps']), (128, 256, 16))
+            self.assertEqual((image['hires.steps'], image['hires.denoising_strength']), (7, .31))
+        self.assertEqual(self.draw(req).shape, (256, 128, 3))
+        self.assertIs(self.session.process, first)
+
+    def test_hires_cli_and_helper_progress_for_equal_and_different_pass_lengths(self):
+        import ctypes as c
+        from modules.sd_cpp_helper import Event, Sampling
+        from modules.sd_cpp_finish import HIGH_RES, HighRes
+        for extra in (3, 8):
+            req = replace(self.req, width=128, height=128, steps=8, reuse=False,
+                          hires=HighRes(next(iter(HIGH_RES)), .3, extra))
+            counts = [(n, total) for total in (8, extra) for n in range(1, total + 1)]
+            expected = list(range(1, 9 + extra))
+
+            def instant(command, cwd, stdout, **kwargs):
+                for flag, value in [('--width', '128'), ('--steps', '8'), ('--hires-steps', str(extra)),
+                                    ('--hires-denoising-strength', '0.3'), ('--hires-upscaler', 'Latent'),
+                                    ('--hires-width', '192'), ('--hires-height', '192')]:
+                    self.assertEqual(command[command.index(flag) + 1], value)
+                stdout.write(''.join(f'| {n}/{total} - 1s/it ' for n, total in counts).encode())
+                stdout.flush()
+                Image.new('RGB', (192, 192)).save(cwd / 'image.png')
+                return Mock(returncode=0, **{'poll.return_value': 0})
+
+            progress = []
+            with patch('subprocess.Popen', side_effect=instant):
+                self.assertEqual(self.draw(req, progress=progress.append).shape, (192, 192, 3))
+            self.assertEqual(progress, expected)
+            engine = Engine.__new__(Engine)
+            engine.stats, engine.step_times, engine.send = {}, [], Mock()
+            engine.hires_base = 8
+            for index, (n, total) in enumerate(counts):
+                stats = Sampling(1 if index < 8 else 2, 2. if index < 8 else 1.)
+                event = Event(b'sampling', None, None, n, total, c.addressof(stats))
+                engine._progress(c.pointer(event), None)
+            self.assertEqual([call.args[1] for call in engine.send.call_args_list], expected)
+            self.assertEqual(engine.stats['first'], 2.)
+
     def test_z_image_reuses_context_until_encoder_or_family_changes(self):
         root = self.cli.parent
         encoder = root / 'qwen.gguf'
@@ -105,7 +167,9 @@ class TestSession(unittest.TestCase):
 
     def test_reuse_includes_fresh_prompts_seeds_and_previews(self):
         frame, stage, progress = Mock(), Mock(), Mock()
-        result = self.draw(preview=frame, record_stage=stage)
+        counter = Mock()
+        result = self.draw(preview=frame, record_stage=stage, record_counter=counter)
+        counter.assert_called_once_with('cpp_context_start')
         child = self.session.process
         self.assertNotIn(self.req.prompt, ' '.join(child.args))
         self.assertEqual(frame.call_args.args[0], 1)
@@ -114,7 +178,9 @@ class TestSession(unittest.TestCase):
         self.assertTrue(result.flags.writeable)
         stage.assert_called_once_with('sd_cpp_sample', .75)
         self.assertTrue(np.all(result == 42))
-        result = self.draw(replace(self.req, prompt='new', seed=7, sampler='euler'), progress=progress)
+        result = self.draw(replace(self.req, prompt='new', seed=7, sampler='euler'), progress=progress,
+                           record_counter=counter)
+        counter.assert_called_with('cpp_context_reuse')
         progress.assert_called_once_with(1)
         self.assertTrue(np.all(result == 7))
         self.assertIs(child, self.session.process)
@@ -257,7 +323,9 @@ class TestSession(unittest.TestCase):
     def test_context_failure_reports_stage_before_fallback(self):
         warn = Mock()
         with patch.object(sd_cpp, '_run', side_effect=self.cli_result) as cli:
-            self.draw(replace(self.req, prompt='load error'), warn=warn)
+            counters = []
+            self.draw(replace(self.req, prompt='load error'), warn=warn, record_counter=counters.append)
+            self.assertEqual(counters, ['cpp_cli_fallback', 'cpp_cli'])
             cli.assert_called_once()
         self.assertIn('model loading: CPP status 1', warn.call_args.args[0])
         self.assertNotIn('load error', warn.call_args.args[0])
@@ -323,6 +391,104 @@ class TestSession(unittest.TestCase):
         self.assertEqual(stream.read(), b'next')
         with self.assertRaises(EOFError):
             read_job(line, io.BytesIO(rgb + mask[:-1]))
+
+    def test_references_change_per_job_without_model_reload(self):
+        for family in (*sd_cpp.FLUX_BACKENDS, sd_cpp.Z_IMAGE):
+            steps, scheduler = sd_cpp.SPLIT_BACKENDS[family]
+            plain = replace(self.req, split_backend=family, cfg=1., clip_skip=1, sampler='euler',
+                            scheduler=scheduler, steps=steps, negative='', llm=self.req.checkpoint, vae=self.library)
+            self.draw(plain)
+            child = self.session.process
+            with self.subTest(family=family), patch.object(sd_cpp, '_run', side_effect=AssertionError('unexpected CLI')):
+                for seed in (41, 42):
+                    refs = (np.full((32, 96, 3), [0, seed, 230], np.uint8)[:, ::2],
+                            np.full((16, 64, 3), [1, seed, 230], np.uint8))
+                    req = replace(plain, seed=seed, references=refs)
+                    if family == sd_cpp.Z_IMAGE or seed == 42:
+                        req = replace(req, init_image=np.full((80, 64, 3), [seed, 10, 0], np.uint8),
+                                      mask=np.tile(np.array([255, 0], np.uint8), (80, 32)), strength=.5)
+                    _, job = runtime.prepare(self.library, req, True, False)
+                    self.assertEqual(job['ref_sizes'], [[48, 32], [64, 16]])
+                    self.assertNotIn('ref_images', job['image'])
+                    self.assertTrue(np.all(self.draw(req) == seed))
+                    self.assertIs(child, self.session.process)
+                self.draw(plain)
+                self.assertIs(child, self.session.process)
+
+    def test_reference_tensor_lifetime_and_protocol(self):
+        import io
+        from modules.sd_cpp_helper import read_job, options
+        rgb, mask = bytes(64 * 64 * 3), bytes(64 * 64)
+        refs = [bytes(range(256)) * n for n in (3, 6)]
+        line = b'{"masked":true,"image":{"width":64,"height":64,"strength":0.5},"ref_sizes":[[16,16],[32,16]]}'
+        raw = rgb + mask + b''.join(refs)
+        stream = io.BytesIO(raw + b'next')
+        job = read_job(line, stream)
+        self.assertEqual(stream.read(), b'next')
+        self.assertEqual(job['image']['ref_images'], [(16, 16, 3, refs[0]), (32, 16, 3, refs[1])])
+        for bad in (line.replace(b'32,16', b'5000,16'), line.replace(b'32,16', b'32,-1')):
+            with self.assertRaises(ValueError):
+                read_job(bad, io.BytesIO(raw))
+        with self.assertRaises(EOFError):
+            read_job(line, io.BytesIO(raw[:-1]))
+        lib = Mock()
+        lib.sd_tensor_create.side_effect = [11, 12, 13, 14]
+        lib.sd_opt_set_tensor.return_value = lib.sd_opt_set_tensors.return_value = 0
+        lib.sd_opt_set_int.return_value = lib.sd_opt_set_float.return_value = 0
+        handle = options(lib, lambda: 10, job['image'])
+        self.assertEqual(handle, 10)
+        _, name, tensors, count = lib.sd_opt_set_tensors.call_args.args
+        self.assertEqual((name, list(tensors), count), (b'ref_images', [13, 14], 2))
+        self.assertEqual([x.args[0] for x in lib.sd_tensor_free.call_args_list], [11, 12, 13, 14])
+        lib.sd_tensor_free.reset_mock()
+        lib.sd_tensor_create.side_effect = [15, None]
+        with self.assertRaises(ValueError):
+            options(lib, lambda: 20, dict(ref_images=job['image']['ref_images']))
+        lib.sd_tensor_free.assert_called_once_with(15)
+        lib.sd_opt_free.assert_called_once_with(20)
+
+    def test_missing_reference_support_falls_back_only_for_reference_jobs(self):
+        plain = replace(self.req, split_backend=sd_cpp.FLUX_KLEIN, cfg=1., clip_skip=1, sampler='euler',
+                        scheduler='flux2', steps=4, negative='', llm=self.req.checkpoint, vae=self.library)
+        refs = (np.full((16, 16, 3), [0, 42, 230], np.uint8),)
+        missing = replace(plain, prompt='no tensor lists', references=refs)
+        with patch.object(sd_cpp, '_run', side_effect=self.cli_result) as cli:
+            self.draw(missing, warn=Mock())
+            self.assertIsNone(self.session.process)
+            self.draw(plain)
+            self.assertIsNotNone(self.session.process)
+            cli.assert_called_once()
+
+    def test_direct_output_buffer_rejects_truncation_and_preserves_frame_lifetime(self):
+        import ctypes as c
+        import io
+        import queue
+        raw = (c.c_ubyte * 6)(1, 2, 3, 4, 5, 6)
+        engine = Engine.__new__(Engine)
+        engine.lib = Mock()
+        engine.lib.sd_tensor_type.return_value = 1
+        engine.lib.sd_tensor_rank.return_value = 3
+        engine.lib.sd_tensor_dim.side_effect = [3, 2, 1]
+        engine.lib.sd_tensor_byte_size.return_value = 6
+        engine.lib.sd_tensor_data.return_value = c.addressof(raw)
+        width, height, view = engine._pixels(1)
+        self.assertEqual((width, height), (2, 1))
+        self.assertTrue(view.readonly)
+        raw[0] = 9
+        self.assertEqual(view[0], 9)
+        for size in (5, 6):
+            reader = io.BytesIO(b'["image",{},2,1]\n' + view[:size])
+            pipe = Mock(stdin=io.BytesIO(), stdout=reader)
+            events = queue.SimpleQueue()
+            runtime.exchange(pipe, b'{}\n', False, events)
+            kind, _, pixels = events.get_nowait()
+            if size == 5:
+                self.assertEqual(kind, 'failed')
+                self.assertIsNone(pixels)
+            else:
+                self.assertEqual(kind, 'image')
+                self.assertTrue(pixels.flags.writeable)
+                self.assertEqual(pixels.tobytes(), bytes(raw))
 
     def test_preview_interval_preserves_cli_step_numbers(self):
         def instant(command, cwd, **kwargs):

@@ -11,6 +11,7 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from modules.sd_cpp_finish import HighRes
     from modules.sd_cpp_inpaint import Inpaint
     from modules.sd_cpp_ip import ImagePrompts
 
@@ -145,8 +146,7 @@ def sdxl_checkpoint(name, folders):
 
 def local_checkpoint(name, folders, *, encoder=False):
     """Inspect only the header. Require a consistent UNet width and matching CLIP weights."""
-    from safetensors import safe_open
-    from modules.model_families import _is_unet_cross_attention_key
+    from modules.model_signature import inspect_header
 
     if not name:
         raise BackendError('Select an SDXL or SD 1.5 .safetensors checkpoint under Base Model or Refiner.')
@@ -166,20 +166,13 @@ def local_checkpoint(name, folders, *, encoder=False):
         if not model.is_file():
             continue
         try:
-            with safe_open(str(model), framework='pt', device='cpu') as weights:
-                keys = weights.keys()
-                dims = {weights.get_slice(k).get_shape()[-1] for k in keys if _is_unet_cross_attention_key(k)}
-                sd1 = dims == {768} and any(k.startswith('cond_stage_model.transformer.') for k in keys)
-                xl = dims == {2048} and all(any(k.startswith(f'conditioner.embedders.{i}.') for k in keys)
-                                            for i in (0, 1))
-                if encoder and dims == {1280}:
-                    raise BackendError('The dedicated SDXL Refiner needs Fooocus Classic. In CPP select a full SDXL checkpoint.')
-                if ((sd1 or xl) and any(k.startswith('first_stage_model.decoder.') for k in keys)
-                        and (not encoder or any(k.startswith('first_stage_model.encoder.') for k in keys))):
-                    if os.environ.get('FOOOCUS_CPP_PROFILE') == '1':
-                        from modules.sd_cpp_profile import report_weights
-                        report_weights(weights, keys)
-                    return model, sd1
+            if os.environ.get('FOOOCUS_CPP_PROFILE') == '1':
+                # Profiling emits weight statistics for each run, even on a cache hit.
+                sd1 = _checkpoint_header(model, encoder, profile=True)
+            else:
+                sd1 = inspect_header(model, _checkpoint_header, encoder)
+            if sd1 is not None:
+                return model, sd1
         except BackendError:
             raise
         except Exception as exc:
@@ -190,8 +183,38 @@ def local_checkpoint(name, folders, *, encoder=False):
                        'variants without a VAE, no SD 2.x or other architectures.')
 
 
-def resolve_vae(name, folder):
+def _checkpoint_header(model, encoder, profile=False):
     from safetensors import safe_open
+    from modules.model_families import _is_unet_cross_attention_key
+
+    with safe_open(str(model), framework='np') as weights:
+        keys = weights.keys()
+        dims = {weights.get_slice(k).get_shape()[-1] for k in keys if _is_unet_cross_attention_key(k)}
+        sd1 = dims == {768} and any(k.startswith('cond_stage_model.transformer.') for k in keys)
+        xl = dims == {2048} and all(any(k.startswith(f'conditioner.embedders.{i}.') for k in keys)
+                                    for i in (0, 1))
+        if encoder and dims == {1280}:
+            raise BackendError('The dedicated SDXL Refiner needs Fooocus Classic. In CPP select a full SDXL checkpoint.')
+        if ((sd1 or xl) and any(k.startswith('first_stage_model.decoder.') for k in keys)
+                and (not encoder or any(k.startswith('first_stage_model.encoder.') for k in keys))):
+            if profile:
+                from modules.sd_cpp_profile import report_weights
+                report_weights(weights, keys)
+            return sd1
+    return None
+
+
+def _vae_header(path):
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework='np') as weights:
+        keys = weights.keys()
+        return all(any(k.removeprefix('first_stage_model.').startswith(prefix) for k in keys)
+                   for prefix in ('encoder.', 'decoder.'))
+
+
+def resolve_vae(name, folder):
+    from modules.model_signature import inspect_header
 
     root = Path(folder).resolve()
     path = (root / name).resolve()
@@ -199,12 +222,10 @@ def resolve_vae(name, folder):
             or path.suffix.lower() != '.safetensors'):
         raise BackendError('Select an installed .safetensors VAE from the VAE folder.')
     try:
-        with safe_open(str(path), framework='pt', device='cpu') as weights:
-            keys = weights.keys()
+        valid = inspect_header(path, _vae_header)
     except Exception as exc:
         raise BackendError('Cannot read the selected VAE header.') from exc
-    if not all(any(k.removeprefix('first_stage_model.').startswith(prefix) for k in keys)
-               for prefix in ('encoder.', 'decoder.')):
+    if not valid:
         raise BackendError('Select a VAE with both encoder and decoder weights.')
     return path
 
@@ -222,7 +243,8 @@ def check_inline_loras(prompt, filenames, loras):
 
 def resolve_loras(loras, folders):
     """Resolve Fooocus selections in configured folder order, before releasing the model."""
-    from safetensors import safe_open
+    from modules.model_signature import file_signature
+    from modules.sd_cpp_loras import inspect_lora
 
     resolved = []
     for name, strength in loras:
@@ -242,12 +264,11 @@ def resolve_loras(loras, folders):
         else:
             raise BackendError(f'LoRA not found: {name}. Refresh the model list.')
         try:
-            with safe_open(str(path), framework='pt', device='cpu') as weights:
-                keys = weights.keys()
+            inspect_lora(path, file_signature(path))
+        except BackendError:
+            raise
         except Exception as exc:
             raise BackendError(f'Cannot read LoRA: {name}.') from exc
-        if not any(marker in key.lower() for key in keys for marker in ('lora', 'lokr', 'hada_')):
-            raise BackendError(f'Expected a LoRA adapter: {name}.')
         resolved.append((path, float(strength)))
     return tuple(resolved)
 
@@ -286,9 +307,20 @@ class RenderRequest:
     split_backend: str | None = None
     vision: Path | None = None
     references: tuple[np.ndarray, ...] = field(default=(), repr=False, compare=False)
+    box_attention: str | None = None
+    hires: 'HighRes | None' = None
+
+    @property
+    def krea_identity(self):
+        if self.split_backend != KREA_TURBO or not self.references or self.mask is not None:
+            return False
+        from modules.sd_cpp_downloads import KREA_IDENTITY_LORA
+        return any(path.name.casefold() == KREA_IDENTITY_LORA for path, _ in self.loras)
 
     @property
     def cpp_scheduler(self):
+        if self.krea_identity:
+            return 'simple'
         return 'flux2' if self.split_backend == FLUX_KLEIN else SCHEDULERS[self.scheduler]
 
     def sigmas(self, steps):
@@ -298,17 +330,26 @@ class RenderRequest:
 
     @property
     def sampling_steps(self):
-        return self.steps
+        return self.steps + (self.hires.steps if self.hires else 0)
+
+    @property
+    def output_size(self):
+        if self.hires:
+            return self.hires.target_size(self.width, self.height, split=bool(self.split_backend))
+        return self.width, self.height
 
     @property
     def plain_text(self):
         return (self.init_image is None and self.mask is None and not self.fooocus and not self.image_prompts
-                and not self.ucache and not self.vae_tiling)
+                and not self.ucache and not self.vae_tiling and not self.hires)
 
     @property
     def can_reuse(self):
-        return (self.reuse and not self.references and not self.xl_refiner and not self.trace_cfg and not self.fooocus and not self.image_prompts
-                and not self.batch_cfg and not self.conv_off)
+        # Standard C API tensors cover Klein edits and Z-Image masked references.
+        # Krea uses a vision projector or its own Identity program.
+        return (self.reuse and (not self.references or self.split_backend in (*FLUX_BACKENDS, Z_IMAGE))
+                and not self.vision and not self.xl_refiner and not self.trace_cfg and not self.fooocus
+                and not self.image_prompts and not self.batch_cfg and not self.conv_off)
 
     @property
     def conv_off(self):
@@ -400,6 +441,9 @@ class RenderRequest:
 
     @property
     def diffusion_attention(self):
+        # Box passes share the scene's CUDA model options, never its forecast cache.
+        if self.mask is not None and self.box_attention in ('sage', 'int8'):
+            return self.box_attention
         mode = self.speed_mode
         if mode in ('int8', 'int8-spectrum'):
             return 'int8'
@@ -516,7 +560,8 @@ class RenderRequest:
                 raise BackendError('Choose a split model and its matching text encoder.')
             _, scheduler = SPLIT_BACKENDS[self.split_backend]
             if (not self.vae or self.negative or self.sd1 or self.xl_refiner or self.split_sigmas
-                    or self.image_prompts or self.fooocus
+                    or (self.image_prompts and getattr(self.image_prompts, 'split_backend', None) != self.split_backend)
+                    or (self.image_prompts and self.references) or self.fooocus
                     or (self.references and self.init_image is not None
                         and self.mask is None)
                     or self.ucache or self.trace_cfg or self.test_speed is not None or self.detail is not None
@@ -525,6 +570,15 @@ class RenderRequest:
             if self.width % 16 or self.height % 16:
                 raise BackendError(f'{self.split_backend} requires width and height divisible by 16.')
         extra = []
+        if self.hires:
+            if (self.init_image is not None or self.mask is not None or self.fooocus or self.image_prompts
+                    or self.references or self.box_attention or self.xl_refiner or self.trace_cfg or self.ucache):
+                raise BackendError('High-Res requires text to image without a refiner, composition or UCache.')
+            if self.sigmas(self.steps) is not None:
+                raise BackendError('High-Res needs a native CPP scheduler. Try Karras.')
+            w, h = self.output_size
+            extra.extend(['--hires', '--hires-upscaler', 'Latent', '--hires-width', str(w), '--hires-height', str(h),
+                          '--hires-steps', str(self.hires.steps), '--hires-denoising-strength', str(self.hires.strength)])
         if self.trace_cfg and compare_diagnostics():
             extra.extend(['--log-level', 'debug'])
         elif self.trace_cfg or self.batch_cfg:
@@ -599,6 +653,12 @@ class RenderRequest:
                     and not self.fooocus and not self.ucache):
                 raise BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
             return ['-M', 'dgl', '--script', 'ip.dgl']
+        if self.krea_identity:
+            if os.environ.get('FOOOCUS_CPP_RUNTIME_TAG') != '7138cbe':
+                raise BackendError('Krea Identity Edit requires CPP 1265. Upgrade with --install-cpp-1265.')
+            if len(self.references) not in (1, 2):
+                raise BackendError('Use one subject reference or two references with the subject last.')
+            return ['-M', 'dgl', '--script', 'workflow.dgl']
         if self.loras:
             self.cli_prompt()  # Validate the generated tags before a comparison starts.
         if self.batch_cfg:
@@ -725,9 +785,14 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
          profile=False, preview_interval=1, record_counter=None):
     # A file keeps verbose CLI output from filling a pipe while the worker checks Stop/Skip.
     log = directory / 'render.log'
-    frame_count = steps // preview_interval
+    # Each native sampling pass has its own progress denominator and preview interval.
+    hires_steps = int(command[command.index('--hires-steps') + 1]) if '--hires-steps' in command else 0
+    base_steps = steps - hires_steps
+    base_frames = base_steps // preview_interval
+    frame_count = base_frames + hires_steps // preview_interval
+    base_done = False
     # Debug logs also contain segment numbers like 2/30.
-    progress_pattern = (rb'\|\s*(\d{1,4})\s*/\s*(\d{1,4})\s*-' if profile
+    progress_pattern = (rb'\|\s*(\d{1,4})\s*/\s*(\d{1,4})\s*-' if profile or hires_steps
                         else rb'\b(\d{1,4})\s*/\s*(\d{1,4})\b')
     with log.open('wb') as output, log.open('rb') as reader:
         process = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
@@ -756,7 +821,9 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                         if cancelled():
                             raise Cancelled()
                         last_frame = step
-                        last_step = max(last_step, step * preview_interval)
+                        frame_step = (step * preview_interval if step <= base_frames else
+                                      base_steps + (step - base_frames) * preview_interval)
+                        last_step = max(last_step, frame_step)
                         preview(last_step, pixels)
                 if chunk:
                     data = tail + chunk
@@ -769,11 +836,22 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                   vulkan_devices.get(match[1], ''),
                                   'flash attention:', match[2].decode('ascii'), flush=True)
                             reported_device = True
-                    tail = data[-64:]
-                    for current, total in re.findall(progress_pattern, data):
-                        if int(total) == steps and last_step < int(current) <= steps:
-                            last_step = int(current)
+                    for match in re.finditer(progress_pattern, data):
+                        if match.end() <= len(tail):
+                            continue
+                        current, total = map(int, match.groups())
+                        if not 0 < current <= total:
+                            continue
+                        if hires_steps and base_done and total == hires_steps:
+                            current += base_steps
+                        elif total == base_steps:
+                            base_done = current == total
+                        elif total != steps:
+                            continue
+                        if last_step < current <= steps:
+                            last_step = current
                             progress(last_step)
+                    tail = data[-64:]
                 if finished:
                     if len(chunk) == 65536:
                         continue
@@ -825,7 +903,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                 raise BackendError(f'CPP batched CFG test failed (exit {process.returncode}). '
                                    'Restart with Start-CPP.bat to use the standard CUDA path.')
         if process.returncode:
-            if '--diffusion-model' in command:
+            if '--diffusion-model' in command or 'workflow.dgl' in command or 'ip.dgl' in command:
                 reader.seek(max(0, reader.tell() - 16_384))
                 diagnostics = [
                     line.strip() for line in reader.read().decode('utf-8', 'replace').splitlines()
@@ -841,7 +919,7 @@ def _run(command, directory, cancelled, progress, steps, timeout, on_start=None,
                                    'Check that both checkpoints are full SDXL models and the LoRAs match.')
             if '--script' in command:
                 raise BackendError(f'CPP Image Prompt failed (exit {process.returncode}). '
-                                   'Check the matching IP-Adapter Plus weights, CLIP Vision, model and available memory.')
+                                   'Check the matching IP-Adapter or ControlNet weights, model and available memory.')
             raise BackendError(f'sd-cli exited with code {process.returncode}. Check the model, device and CLI version.')
         _report_timings(reader, steps, record_stage, trace_cfg=profile or '--verbose' in command,
                         mmap='--mmap' in command, profile=profile, record_counter=record_counter)
@@ -893,7 +971,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                   'step than F16 with merged LoRAs.', flush=True)
     if request.spectrum_enabled:
         print(f'[CPP speed] {request.speed_label} requested. Image details may change.', flush=True)
-    elif not request.llm and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
+    elif not request.llm and not request.box_attention and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
         if request.trace_cfg:
             # Compare keeps the standard path so both engines run the same recipe.
             # The detail starter renders the speed variants side by side instead.
@@ -931,9 +1009,11 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                                           and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
                                           and os.environ.get('FOOOCUS_CPP_MMAP') == '1')
             image = session.render(library, request, mmap, cancelled, progress, timeout,
-                                   on_start, warn, preview, record_stage)
+                                   on_start, warn, preview, record_stage, record_counter)
             if image is not None:
                 return image
+            if record_counter:
+                record_counter('cpp_cli_fallback')
         session.release()
         if request.test_speed is not None:
             raise BackendError('Detail comparison requires the selected DLL. No CLI substitution was made.')
@@ -943,6 +1023,9 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                 request.image_prompts.write(directory, request, cancelled, preview is not None)
                 if cancelled():
                     raise Cancelled()
+            elif request.krea_identity:
+                from modules.sd_cpp_workflows import write_identity
+                write_identity(directory, request, preview is not None)
             elif request.xl_refiner:
                 from modules.sd_cpp_sdxl import refiner_program
                 (directory / 'refiner.dgl').write_text(refiner_program(request, preview is not None), encoding='utf-8')
@@ -958,7 +1041,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
             for index, pixels in enumerate(request.references):
                 if cancelled():
                     raise Cancelled()
-                Image.fromarray(pixels).save(directory / f'reference-{index}.png', compress_level=1)
+                Image.fromarray(pixels).save(directory / f'reference-{index}.png', compress_level=0)
             if request.init_image is not None:
                 # This lossless intermediate is read once by the local CLI.
                 Image.fromarray(request.init_image).save(directory / 'init.png', compress_level=0)
@@ -974,8 +1057,11 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
             if warning:
                 warn(warning)
             with Image.open(directory / 'image.png', formats=['PNG']) as image:
-                if image.size != (request.width, request.height):
+                if image.size != request.output_size:
                     raise BackendError('sd-cli returned unexpected image dimensions.')
-                return np.array(image.convert('RGB'))
+                pixels = np.array(image if image.mode == 'RGB' else image.convert('RGB'))
+                if record_counter:
+                    record_counter('cpp_cli')
+                return pixels
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise BackendError(f'Could not run sd-cli or read its output ({type(exc).__name__}).') from exc

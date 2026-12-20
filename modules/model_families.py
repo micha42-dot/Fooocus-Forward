@@ -2,6 +2,10 @@ import os
 import pickle
 from functools import lru_cache
 from math import gcd
+from stat import S_ISREG
+
+from modules.model_paths import get_file_from_folder_list
+from modules.model_signature import file_signature
 
 
 FAMILY_SD1 = 'sd1'
@@ -47,7 +51,7 @@ def _read_safetensors_context_dimensions(checkpoint_path):
 
     dimensions = set()
     try:
-        with safe_open(checkpoint_path, framework='pt', device='cpu') as checkpoint:
+        with safe_open(checkpoint_path, framework='np') as checkpoint:
             for key in checkpoint.keys():
                 if not _is_unet_cross_attention_key(key):
                     continue
@@ -92,8 +96,7 @@ def _read_torch_context_dimensions(checkpoint_path):
 
 
 @lru_cache(maxsize=256)
-def _detect_checkpoint_family_cached(checkpoint_path, file_size, modified_ns):
-    del file_size, modified_ns
+def _detect_checkpoint_family_cached(checkpoint_path, signature):
     try:
         if checkpoint_path.lower().endswith('.safetensors'):
             dimensions = _read_safetensors_context_dimensions(checkpoint_path)
@@ -107,25 +110,21 @@ def _detect_checkpoint_family_cached(checkpoint_path, file_size, modified_ns):
 
 
 def detect_checkpoint_family(checkpoint_path):
-    if not checkpoint_path or not os.path.isfile(checkpoint_path):
+    if not checkpoint_path:
         return FAMILY_UNKNOWN
-
     try:
         stat = os.stat(checkpoint_path)
-    except OSError:
+        if not S_ISREG(stat.st_mode):
+            return FAMILY_UNKNOWN
+        return _detect_checkpoint_family_cached(os.path.abspath(checkpoint_path),
+                                                file_signature(checkpoint_path, stat))
+    except (OSError, ValueError):
         return FAMILY_UNKNOWN
-    return _detect_checkpoint_family_cached(
-        os.path.abspath(checkpoint_path),
-        stat.st_size,
-        stat.st_mtime_ns,
-    )
 
 
 def detect_model_family(model_name, checkpoint_paths):
     if not model_name or not checkpoint_paths:
         return FAMILY_UNKNOWN
-
-    from modules.util import get_file_from_folder_list
 
     checkpoint_path = get_file_from_folder_list(model_name, checkpoint_paths)
     return detect_checkpoint_family(checkpoint_path)

@@ -3,11 +3,10 @@ import os
 import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import cpu_count
 from threading import RLock
 
-import args_manager
-from modules.util import file_signature, sha256, HASH_SHA256_LENGTH, get_file_from_folder_list
+from modules.model_paths import get_file_from_folder_list
+from modules.model_signature import cached_digest, file_signature, sha256, HASH_SHA256_LENGTH
 
 hash_cache_filename = 'hash_cache.txt'
 hash_cache = {}
@@ -24,8 +23,12 @@ def sha256_from_cache(filepath):
             if cached and cached['signature'] == signature:
                 return cached['sha256']
 
-        print(f"[Cache] Calculating sha256 for {filepath}")
-        hash_value = sha256(filepath)
+        digest = cached_digest(filepath, signature)
+        if digest:
+            hash_value = digest[:HASH_SHA256_LENGTH]
+        else:
+            print(f"[Cache] Calculating sha256 for {filepath}")
+            hash_value = sha256(filepath)
         with _cache_lock:
             if file_signature(filepath) != signature:
                 continue
@@ -35,7 +38,8 @@ def sha256_from_cache(filepath):
     raise OSError(f'Model changed while hashing: {filepath}')
 
 
-def load_cache_from_file():
+def load_cache_from_file(*, validate=False):
+    """Load the index without opening model files. Every lookup checks its live signature."""
     try:
         with _cache_lock, open(hash_cache_filename, 'rb') as fp:
             for line in fp:
@@ -52,12 +56,17 @@ def load_cache_from_file():
                     digest = record.get('sha256')
                     if not isinstance(digest, str) or not re.fullmatch(rf'[0-9a-fA-F]{{{HASH_SHA256_LENGTH}}}', digest):
                         continue
-                    try:
-                        signature = file_signature(filepath)
-                    except (OSError, ValueError):
+                    fields = record.get('signature')
+                    if not (isinstance(fields, list) and len(fields) == 5 and all(type(v) is int for v in fields)):
                         continue
-                    if record.get('signature') == list(signature):
-                        hash_cache[filepath] = {'sha256': digest.lower(), 'signature': signature}
+                    signature = tuple(fields)
+                    if validate:
+                        try:
+                            if signature != file_signature(filepath):
+                                continue
+                        except (OSError, ValueError):
+                            continue
+                    hash_cache[filepath] = {'sha256': digest.lower(), 'signature': signature}
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -87,17 +96,17 @@ def save_cache_to_file(filename=None):
 
 
 def init_cache(model_filenames, paths_checkpoints, lora_filenames, paths_loras):
-    load_cache_from_file()
+    import args_manager
 
-    if args_manager.args.rebuild_hash_cache:
-        max_workers = args_manager.args.rebuild_hash_cache if args_manager.args.rebuild_hash_cache > 0 else cpu_count()
-        rebuild_cache(lora_filenames, model_filenames, paths_checkpoints, paths_loras, max_workers)
+    rebuild = args_manager.args.rebuild_hash_cache
+    load_cache_from_file(validate=bool(rebuild))
+    if rebuild:
+        rebuild_cache(lora_filenames, model_filenames, paths_checkpoints, paths_loras,
+                      max_workers=rebuild if rebuild > 0 else None)
+        save_cache_to_file()
 
-    # write cache to file again for sorting and cleanup of invalid cache entries
-    save_cache_to_file()
 
-
-def rebuild_cache(lora_filenames, model_filenames, paths_checkpoints, paths_loras, max_workers=cpu_count()):
+def rebuild_cache(lora_filenames, model_filenames, paths_checkpoints, paths_loras, max_workers=None):
     def thread(filename, paths):
         filepath = get_file_from_folder_list(filename, paths)
         try:
@@ -106,7 +115,7 @@ def rebuild_cache(lora_filenames, model_filenames, paths_checkpoints, paths_lora
             print(f'[Cache] Skipping {filepath}: {error}')
 
     print('[Cache] Rebuilding hash cache')
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with ThreadPoolExecutor(max_workers=max_workers or os.cpu_count() or 1) as executor:
         for model_filename in model_filenames:
             executor.submit(thread, model_filename, paths_checkpoints)
         for lora_filename in lora_filenames:

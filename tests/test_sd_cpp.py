@@ -540,18 +540,28 @@ runpy.run_path('test_vulkan.py')
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), env)
         return env, job, tasks
 
+    def mock_reference_catalog(self):
+        from hashlib import sha256
+        from modules import sd_cpp_downloads as downloads
+        entries = tuple((folder, name, replace(asset, size=6, sha256=sha256(b'weight').hexdigest()))
+                        for folder, name, asset in downloads.SD_REFERENCE_FILES)
+        catalog = patch.object(downloads, 'SD_REFERENCE_FILES', entries)
+        catalog.start()
+        self.addCleanup(catalog.stop)
+
     def test_cpp_image_prompt_and_face_use_local_adapters_with_independent_stops(self):
+        self.mock_reference_catalog()
         from modules import sd_cpp_ip
         from PIL import Image
         from safetensors.torch import load_file
 
         config = SimpleNamespace(path_controlnet=self.root, path_clip_vision=self.root)
-        (self.root / 'clip_vision_vit_h.safetensors').touch()
+        (self.root / 'clip_vision_vit_h.safetensors').write_bytes(b'weight')
         adapter = self.root / 'ip-adapter-plus_sdxl_vit-h.bin'
         torch.save({'image_proj': {'latents': torch.ones(1, 16, 64)},
                     'ip_adapter': {'1.to_k_ip.weight': torch.eye(64)}}, adapter)
         face = self.root / 'ip-adapter-plus-face_sdxl_vit-h.safetensors'
-        face.touch()
+        face.write_bytes(b'weight')
         save_file({'data': np.ones((1, 16, 2048), np.float16)}, self.root / 'fooocus_ip_negative.safetensors')
         source = np.full((32, 48, 3), 91, np.uint8)
         job = SimpleNamespace(skipping_cn_preprocessor=True, cn_tasks={
@@ -603,8 +613,9 @@ runpy.run_path('test_vulkan.py')
         job = SimpleNamespace(skipping_cn_preprocessor=False, cn_tasks={flags.cn_ip_face: [(image, .9, .75)]})
         with self.assertRaisesRegex(sd_cpp.BackendError, 'plus-face'):
             sd_cpp_ip.prepare(job, config)
+        self.mock_reference_catalog()
         for name in ('ip-adapter-plus-face_sdxl_vit-h.bin', 'clip_vision_vit_h.safetensors'):
-            (self.root / name).touch()
+            (self.root / name).write_bytes(b'weight')
         with self.assertRaisesRegex(sd_cpp.BackendError, 'detection_Resnet50'):
             sd_cpp_ip.prepare(job, config)
         for name in ('detection_Resnet50_Final.pth', 'parsing_parsenet.pth'):
@@ -627,8 +638,9 @@ runpy.run_path('test_vulkan.py')
         env, job, tasks = self.worker_fixture()
         del tasks[1:]
         env['modules'].config.path_clip_vision = env['modules'].config.path_controlnet = self.root
+        self.mock_reference_catalog()
         for name in ('clip_vision_vit_h.safetensors', 'ip-adapter-plus_sdxl_vit-h.safetensors'):
-            (self.root / name).touch()
+            (self.root / name).write_bytes(b'weight')
         job.renderer, job.input_image_checkbox, job.enhance_checkbox = sd_cpp.SD_CPP, True, True
         job.enhance_uov_method = flags.subtle_variation
         job.black_out_nsfw = False
@@ -754,6 +766,15 @@ runpy.run_path('test_vulkan.py')
         pixels = np.full_like(edit.image, 143)
         np.testing.assert_array_equal(edit.finish(pixels), edit.worker.post_process(pixels))
 
+    def install_fixture_upscaler(self, model):
+        from hashlib import sha256
+        from modules import sd_cpp_downloads as downloads
+        model.write_bytes(b'upscale')
+        asset = replace(downloads.FOOOCUS_UPSCALER, size=7, sha256=sha256(b'upscale').hexdigest())
+        fixture = patch.object(downloads, 'FOOOCUS_UPSCALER', asset)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
     def test_companion_large_outpaint_local_upscale_and_fallback(self):
         from modules.sd_cpp_inpaint import prepare_edit
 
@@ -769,7 +790,7 @@ runpy.run_path('test_vulkan.py')
             self.assertIsNone(edit.detail_upscale)
             warn.assert_called_once()
             upscaler.perform_upscale.assert_not_called()
-            model.touch()
+            self.install_fixture_upscaler(model)
             edit = prepare_edit(*args)
             pixels = np.full_like(edit.image, 110)
             upscaler.perform_upscale.return_value = np.full_like(edit.original, 110)
@@ -1437,7 +1458,7 @@ runpy.run_path('test_vulkan.py')
         job.black_out_nsfw = False
         del tasks[1:]
         model = self.root / 'fooocus_upscaler_s409985e5.bin'
-        model.touch()
+        self.install_fixture_upscaler(model)
         upscaler = Mock()
         upscaler.perform_upscale.return_value = job.uov_input_image
         with patch.dict(sys.modules, {'modules.upscaler': upscaler}), patch.object(sd_cpp, 'render') as render:

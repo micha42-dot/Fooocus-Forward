@@ -155,6 +155,7 @@ class TestEnhanceWorker(unittest.TestCase):
                     first_result_index = -1 if first_detected else 0
                     latest = Path(self.task.results[first_result_index])
                     self.assertTrue(latest.is_relative_to(output if last_detected else temp))
+                    self.assertFalse(list(temp.rglob('log.html')))
                     encoded = latest.read_bytes()
                     persist = namespace['persist_last_enhancement']
                     persist(self.task, 0)

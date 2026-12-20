@@ -4,7 +4,7 @@ Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.
 
 ### Features inherited from Fooocus Advanced
 
-- **Compose with Boxes** lets you draw boxes on the canvas and write a prompt in each one to guide where subjects appear in a single SDXL image.
+- **Compose with Boxes** lets you draw boxes on the canvas and write a prompt in each one to guide where subjects appear in an image with either the native or CPP backend.
 - **Tiled SDXL Detail Upscale 2.0** for high-resolution diffusion-based detail reconstruction with balanced tile planning, seam-aware blending, low-frequency color anchoring, stable regional seeds, and automatic batching.
 - **Quality 10 (AYS)** for fast, model-free SDXL generation using a tuned 10-step Align Your Steps schedule with DPM++ 2M SDE.
 - **Optional SAM 3 integration** for more accurate object detection, masks, and Enhance workflows.
@@ -38,7 +38,7 @@ Fooocus Forward/
 |-- Fooocus/
 |   |-- launch.py
 |   `-- modules/
-|-- cuda/
+|-- cuda-1265/
 |-- python_embeded/
 |   `-- python.exe
 |-- test_cuda.py
@@ -84,6 +84,15 @@ included text encoder and VAE. The **Download** button under each file checks
 for an existing copy and asks before downloading again. After copying files manually while Fooocus is
 running, click **Refresh All Files** and select the checkpoint under **Base Model**.
 
+### Optional local editing tools
+
+Model Downloads includes FLUX.2 Green Screen Outpainting, Krea Style Reference
+and Identity Edit, ControlNet for SDXL, SD 1.5 and Z-Image Turbo, and SeedVR2
+Restore. See the [local workflows](docs/local-backends.md#dedicated-local-editing-and-restore-workflows)
+for the required files. [CPP 1265](docs/local-backends.md#cpp-1265-on-windows)
+is the default runtime. Existing installations with the older runtime folders
+can use the new launchers and upgrade separately.
+
 ### Optional Vulkan backend on Windows
 
 Use this add-on with the main Windows x64 package from the **same release**.
@@ -94,9 +103,9 @@ The add-on reuses the Python environment and model folders set up above.
 1. Close Fooocus. Extract the main **Windows-CUDA12-x64.zip** first. Then extract
    **Windows-Vulkan-Optional-x64.zip** and merge their matching top-level
    Fooocus Forward folders.
-2. Check that `Start-Vulkan.bat`, `test_vulkan.py`, and the `vulkan` folder sit
-   beside the existing `Fooocus` folder and `Start-CPP.bat`. Keep the `cuda` and
-   `vulkan` runtime folders separate.
+2. Check that `Start-Vulkan.bat`, `test_vulkan.py`, and the `vulkan-1265` folder sit
+   beside the existing `Fooocus` folder and `Start-CPP.bat`. Keep the `cuda-1265` and
+   `vulkan-1265` runtime folders separate.
 3. In PowerShell, open the folder containing the launchers and run this device check.
 
    ```powershell
@@ -109,7 +118,7 @@ The add-on reuses the Python environment and model folders set up above.
    using Vulkan. Pick a checkpoint under **Advanced → Models → Base Model**.
    The launcher uses the same `Modellordner.txt` and saves images in `Fooocus/outputs`.
 
-The Vulkan add-on also includes `vulkan/fooocus-cli.exe` for the optional Fooocus
+The Vulkan add-on also includes `vulkan-1265/fooocus-cli.exe` for the optional Fooocus
 SDXL inpaint head and patch. Those features require the corresponding local
 inpaint model files. See [local backends](docs/local-backends.md) for the inpaint setup.
 
@@ -222,7 +231,17 @@ For example: main prompt `a photograph in a cafe, warm evening light`, left box 
 right box `a black dog sitting on the floor`. Start with strength 1.0 and two boxes.
 Up to six boxes are supported; empty prompts are ignored. Coordinates remain proportional when resolution changes.
 
-Composition uses **attention coupling**: every box shares the full image's UNet state, self-attention and
+**CPP (experimental)** supports local text-to-image with SDXL, SD 1.5, FLUX.2 Klein 4B,
+FLUX.3 Image Klein, Z-Image Turbo and Krea 2 Turbo. Enter the shared scene in the main prompt.
+The renderer generates that scene once and runs one full-frame masked pass per filled box.
+Two boxes therefore use three sampling passes. Later boxes take precedence in overlaps.
+Each pass keeps the previous image outside its box and feathers the inner edge. Lower the strength
+to retain more of the previous image. Higher strengths increase denoising up to the model limit.
+Use LoRAs from Models. Turn off Compare, Input Image and Refiner, and choose a masked sampler
+such as Euler. UCache is disabled for this mode. Enhance can run after composition.
+History identifies this method as `masked-boxes-v1`. GPU quality and timings still need validation.
+
+**Native Fooocus** uses **attention coupling**: every box shares the full image's UNet state, self-attention and
 global SDXL pooled/size conditioning. Box prompts are blended inside cross-attention using feathered masks.
 There are no separate cropped UNet passes or masked image predictions to assemble. The earlier `regional-v2`
 and `regional-v3` crop-based methods could produce a collage of separately composed scenes and have been replaced.
@@ -242,7 +261,7 @@ projections. The projected query is never cached across denoising steps or model
 
 Background on the technique: [Attention Couple](https://github.com/laksjdjf/attention-couple-ComfyUI).
 
-Supported for local text-to-image, including Image Prompt and subsequent Enhance passes. Disable composition
+Native Fooocus supports local text-to-image, including Image Prompt and subsequent Enhance passes. Disable composition
 for API generation or Vary/Upscale/Inpaint/Enhance input; these paths can change the image coordinate system.
 Regions survive joint, separate and VAE refiner swaps. The layout is saved in history and Fooocus/A1111 image
 metadata when metadata saving is enabled. Importing those settings restores the editor; older metadata and

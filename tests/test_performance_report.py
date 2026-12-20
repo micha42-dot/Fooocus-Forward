@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -13,6 +14,17 @@ from tools.performance_report import compare, compare_images, summarize, workloa
 
 
 class TestPerformanceReport(unittest.TestCase):
+    def test_image_hash_uses_original_storage_for_contiguous_rgb_and_handles_crops(self):
+        metrics = object.__new__(performance_metrics.GenerationMetrics)
+        metrics.record = {'images': []}
+        rgb = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
+        for pixels in (rgb, rgb[:, 1:-1], rgb[::-1]):
+            with patch.object(performance_metrics.hashlib, 'sha256', wraps=hashlib.sha256) as digest:
+                metrics.image('example.png', pixels)
+                if pixels.flags.c_contiguous:
+                    self.assertIs(digest.call_args.args[0].obj, pixels)
+            self.assertEqual(metrics.record['images'][-1]['sha256'], hashlib.sha256(pixels.tobytes()).hexdigest())
+
     def test_comparison_only_matches_complete_pairs_with_identical_workloads(self):
         def run(pair, label, seconds, status='complete', seed=42):
             return dict(comparison_id=pair, label=label, workload={'seed': seed}, status=status,
@@ -39,7 +51,7 @@ class TestPerformanceReport(unittest.TestCase):
                 sampled.set()
             return SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=(2 if pid else 1) * 1024**2))
 
-        with patch('psutil.Process', side_effect=memory):
+        with patch.dict('sys.modules', psutil=SimpleNamespace(Process=memory, Error=OSError)):
             monitor = performance_metrics.ComparisonMemory()
             try:
                 monitor.child = child

@@ -32,8 +32,11 @@ class AsyncTask:
         from modules.config import default_max_lora_number
         import args_manager
 
-        self.args = args.copy()
-        self.yields = []
+        from modules.worker_queue import TaskEvents
+
+        # The UI only needs a non-empty marker. Never copy uploads or API keys here.
+        self.args = [True] if args else []
+        self.yields = TaskEvents()
         self.warnings = set()
         self.results = []
         self.last_stop = False
@@ -183,6 +186,10 @@ class AsyncTask:
                     (bool(args.pop()), str(args.pop()), float(args.pop()))
                     for _ in range(default_max_lora_number)
                 ])
+            method, target, strength, steps, keep = (args.pop() for _ in range(5))
+            if method and method != disabled and self.renderer in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS):
+                family, _ = base_selection(target)
+                self.cpp_finish = (method, target, strength, steps, keep, selections.get(family))
             if split_backend:
                 configure(self, (model_name, *selections[split_backend]), adapters[split_backend])
             elif self.renderer in sd_cpp.SPLIT_BACKENDS:
@@ -229,8 +236,14 @@ class AsyncTask:
         self.should_enhance = self.enhance_checkbox and (self.enhance_uov_method != disabled.casefold() or len(self.enhance_ctrls) > 0)
         self.images_to_enhance_count = 0
         self.enhance_stats = {}
-        # Keep only the non-empty marker used by webui.generate_clicked, not the copied API keys.
-        self.args = [True]
+
+    def release_inputs(self):
+        # Gradio can keep currentTask alive until the next generation, including
+        # after a cancelled submission or a worker startup failure.
+        self.fal_api_key = self.replicate_api_key = ''
+        self.uov_input_image = self.enhance_input_image = None
+        self.inpaint_input_image = self.inpaint_mask_image_upload = None
+        self.cn_tasks = {}
 
     def warn(self, message):
         # Enhance may parse the same prompt for every mask and image.
@@ -264,8 +277,7 @@ def worker(queue):
 
     from modules.sdxl_styles import apply_style, get_random_style, fooocus_expansion, apply_arrays, random_style_name
     from modules.private_logger import log, persist_image_copy
-    from extras.expansion import safe_str
-    from modules.util import (remove_empty_str, HWC3, resize_image, get_image_shape_ceil, set_image_shape_ceil,
+    from modules.util import (safe_str, remove_empty_str, HWC3, resize_image, get_image_shape_ceil, set_image_shape_ceil,
                               get_shape_ceil, resample_image, erode_or_dilate, parse_lora_references_from_prompt,
                               apply_wildcards)
     from modules.tiled_upscale import (
@@ -287,7 +299,6 @@ def worker(queue):
         make_blend_mask,
     )
     from modules.flags import Performance
-    from modules.meta_parser import get_metadata_parser
 
     # CPP and the isolated worker share auxiliary PyTorch models, but neither
     # requires the embedded diffusion pipeline or its process-wide patches.
@@ -352,52 +363,46 @@ def worker(queue):
         return
 
     def build_image_wall(async_task):
-        results = []
-
-        if len(async_task.results) < 2:
+        results = async_task.results
+        if len(results) < 2:
             return
 
-        for img in async_task.results:
-            if isinstance(img, (str, os.PathLike)):
-                try:
-                    with Image.open(img) as source:
-                        img = np.asarray(source.convert('RGB'))
-                except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                    print(f'[Image grid] Skipping grid: {exc}')
+        # Check headers before allocating a large wall. Mixed-resolution
+        # galleries cannot form a grid and need no full image decodes.
+        shape = None
+        try:
+            for item in results:
+                if isinstance(item, (str, os.PathLike)):
+                    with Image.open(item) as source:
+                        size = (source.height, source.width, 3)
+                elif isinstance(item, np.ndarray) and item.ndim == 3:
+                    size = item.shape
+                else:
                     return
-            if not isinstance(img, np.ndarray):
-                return
-            if img.ndim != 3:
-                return
-            results.append(img)
+                if shape is not None and size != shape:
+                    return
+                shape = size
 
-        H, W, C = results[0].shape
+            height, width, channels = shape
+            cols = math.ceil(math.sqrt(len(results)))
+            rows = (len(results) + cols - 1) // cols
+            wall = np.zeros((height * rows, width * cols, channels), dtype=np.uint8)
+            for index, item in enumerate(results):
+                row, col = divmod(index, cols)
+                cell = wall[row * height:(row + 1) * height, col * width:(col + 1) * width]
+                if isinstance(item, np.ndarray):
+                    cell[:] = item
+                else:
+                    with Image.open(item) as source:
+                        if source.size != (width, height):
+                            return  # The file changed after the header check.
+                        cell[:] = np.asarray(source if source.mode == 'RGB' else source.convert('RGB'))
+        except (OSError, ValueError, MemoryError, Image.DecompressionBombError) as exc:
+            print(f'[Image grid] Skipping grid: {exc}')
+            return
 
-        for img in results:
-            Hn, Wn, Cn = img.shape
-            if H != Hn:
-                return
-            if W != Wn:
-                return
-            if C != Cn:
-                return
-
-        cols = float(len(results)) ** 0.5
-        cols = int(math.ceil(cols))
-        rows = float(len(results)) / float(cols)
-        rows = int(math.ceil(rows))
-
-        wall = np.zeros(shape=(H * rows, W * cols, C), dtype=np.uint8)
-
-        for y in range(rows):
-            for x in range(cols):
-                if y * cols + x < len(results):
-                    img = results[y * cols + x]
-                    wall[y * H:y * H + H, x * W:x * W + W, :] = img
-
-        # must use deep copy otherwise gradio is super laggy. Do not use list.append() .
-        async_task.results = async_task.results + [wall]
-        return
+        # A new list keeps Gradio's earlier gallery events stable.
+        async_task.results = results + [wall]
 
     def is_tiled_detail_latent(latent):
         return isinstance(latent, dict) and TILED_DETAIL_LATENT_KEY in latent
@@ -720,7 +725,8 @@ def worker(queue):
             composition_metadata = getattr(async_task, 'composition_metadata', None)
             if composition_metadata:
                 d.append(('Compose with boxes', 'composition', composition_metadata))
-                d.append(('Composition Method', 'composition_method', COMPOSITION_METHOD))
+                d.append(('Composition Method', 'composition_method',
+                          getattr(async_task, 'composition_method', COMPOSITION_METHOD)))
 
             if async_task.refiner_model_name != 'None':
                 if async_task.overwrite_switch > 0:
@@ -745,7 +751,7 @@ def worker(queue):
             if async_task.clip_skip > 1:
                 d.append(('CLIP Skip', 'clip_skip', async_task.clip_skip))
             d.append(('Sampler', 'sampler', async_task.sampler_name))
-            d.append(('Scheduler', 'scheduler', async_task.scheduler_name))
+            d.append(('Scheduler', 'scheduler', task.get('effective_scheduler', async_task.scheduler_name)))
             d.append(('VAE', 'vae', async_task.vae_name))
             d.append(('Seed', 'seed', str(task['task_seed'])))
 
@@ -769,6 +775,8 @@ def worker(queue):
                     d.append(('CPP UCache', 'cpp_ucache', True))
                 if task.get('cpp_tiled_vae'):
                     d.append(('CPP tiled VAE', 'cpp_tiled_vae', True))
+                for key, value in task.get('cpp_finish', {}).items():
+                    d.append((key.replace('_', ' ').capitalize(), key, value))
                 if 'image_operation' in task:
                     d.append(('Image operation', 'image_operation', task['image_operation']))
                     if 'strength' in task:
@@ -776,6 +784,7 @@ def worker(queue):
             if task.get('renderer') in sd_cpp.SPLIT_BACKENDS:
                 d = [field for field in d if field[1] not in ('clip_skip', 'refiner_model', 'tiled_detail_upscale')]
                 d.append(('Text encoder', 'text_encoder', task['text_encoder']))
+                d.append(('Split VAE', 'split_vae', async_task.vae_name))
             if task.get('detail_label'):
                 d.append(('Detail comparison', 'detail_label', task['detail_label']))
             if task.get('renderer'):
@@ -784,18 +793,24 @@ def worker(queue):
             if async_task.save_metadata_to_images:
                 if (async_task.base_model_name != external_api.API_BASE_MODEL
                         or async_task.refiner_model_name != 'None'):
-                    metadata_parser = modules.meta_parser.get_metadata_parser(async_task.metadata_scheme)
+                    from modules.meta_parser import get_metadata_parser
+                    metadata_parser = get_metadata_parser(async_task.metadata_scheme)
                     metadata_base_model = async_task.refiner_model_name \
                         if async_task.base_model_name == external_api.API_BASE_MODEL \
                         else async_task.base_model_name
                     metadata_refiner_model = 'None' \
                         if async_task.base_model_name == external_api.API_BASE_MODEL \
                         else async_task.refiner_model_name
-                    metadata_parser.set_data(
-                        task['log_positive_prompt'], task['positive'],
-                        task['log_negative_prompt'], task['negative'],
-                        sampling_steps, task.get('split_model_path', metadata_base_model), metadata_refiner_model,
-                        loras, async_task.vae_name)
+                    try:
+                        metadata_parser.set_data(
+                            task['log_positive_prompt'], task['positive'],
+                            task['log_negative_prompt'], task['negative'],
+                            sampling_steps, task.get('split_model_path', metadata_base_model), metadata_refiner_model,
+                            loras, async_task.vae_name)
+                    except OSError as exc:
+                        # A library can disappear between inference and hashing, e.g. a shared drive.
+                        async_task.warn(f'Cannot read model metadata ({type(exc).__name__}). Saving without embedded metadata.')
+                        metadata_parser = None
             d.append(('Metadata Scheme', 'metadata_scheme',
                       async_task.metadata_scheme.value if metadata_parser is not None else False))
             d.append(('Version', 'version', fooocus_version.full_version))
@@ -1704,6 +1719,8 @@ def worker(queue):
                 if edit and edit.outpaint_sides:
                     prefix = f'outpaint {tile + 1}/{total} ({current.width}x{current.height}), '
                 message = f'sd-cli {label}, {prefix}step {step}/{count}'
+                if current.hires and step > current.steps:
+                    message = f'sd-cli {label}, High-Res step {step - current.steps}/{current.hires.steps}'
                 if step == count:
                     message += ', finishing image'
                     percent = min(percent, 99)
@@ -1729,6 +1746,11 @@ def worker(queue):
             raise sd_cpp.Cancelled()
         if edit is None:
             image = draw(request)
+        elif getattr(edit, 'restoration', ()):
+            from modules.sd_cpp_workflows import restore
+            progressbar(job, int(start), 'SeedVR2 restoring image ...')
+            image = restore(cli, edit.image, edit.restoration, request.seed, cancelled, lambda _: None,
+                            performance_metrics.track_renderer)
         elif edit.direct:
             image = edit.image
         elif edit.tiled:
@@ -1781,7 +1803,7 @@ def worker(queue):
             model.logits_bias = model.logits_bias.cpu()
             return model
 
-    def enhance_cpp(job, cli, request, source, image, stages, start, span):
+    def enhance_cpp(job, cli, request, source, image, stages, start, span, finish=None):
         from dataclasses import replace
         from modules import sd_cpp_enhance
 
@@ -1829,16 +1851,16 @@ def worker(queue):
             edit.reference_config = modules.config
             current = edit.request(current)
             result = render_cpp_pass(job, cli, current, edit, offset, span / count, label)
-            if number + 1 == count:
+            if number + 1 == count and (not finish or finish.keep):
                 task.update(sampling_steps=steps, renderer=request.split_backend or sd_cpp.SD_CPP,
                             image_operation='Enhance ' + edit.mode)
                 if request.split_backend:
-                    task.update(split_model_path=str(request.checkpoint), text_encoder=request.llm.name)
+                    task.update(split_model_path=str(request.checkpoint), text_encoder=job.split_files[1])
                 if not edit.direct and current.vae_tiling:
                     task['cpp_tiled_vae'] = True
                 if edit.area:
                     task.update(enhance_separate_objects=separate, enhance_object_count=count)
-                persist = not job.save_final_enhanced_image_only or index + 1 == len(stages)
+                persist = bool(finish) or not job.save_final_enhanced_image_only or index + 1 == len(stages)
                 h, w = result.shape[:2]
                 paths = save_and_log(job, h, [result], task, bool(task.get('expansion')), w, loras,
                                      persist_image=persist)
@@ -1846,10 +1868,9 @@ def worker(queue):
                              job.disable_intermediate_results)
             return result
 
-        sd_cpp_enhance.process(job, stages, image, modules.config.path_upscale_models, run, show_mask,
-                               pipeline.release_models,
-                               modules.config if (not request.split_backend and not request.sd1
-                                                  and getattr(args_manager.args, 'sd_cpp_inpaint', None)) else None)
+        companion = (not request.split_backend and not request.sd1 and getattr(args_manager.args, 'sd_cpp_inpaint', None))
+        return sd_cpp_enhance.process(job, stages, image, modules.config.path_upscale_models, run, show_mask,
+                                      pipeline.release_models, modules.config if companion else None)
 
     def sd_cpp_handler(async_task):
         async_task.fal_api_key = async_task.replicate_api_key = ''
@@ -1858,10 +1879,23 @@ def worker(queue):
         if compare and (async_task.input_image_checkbox or async_task.enhance_checkbox
                         or async_task.vae_name != flags.default_vae):
             raise sd_cpp.BackendError('Comparison requires text to image with the built-in VAE.')
-        if (async_task.base_model_name == external_api.API_BASE_MODEL
-                or parse_composition(async_task.composition)['enabled']):
-            raise sd_cpp.BackendError('Use a local model and disable boxes.')
-        from modules import sd_cpp_sd1
+        if async_task.base_model_name == external_api.API_BASE_MODEL:
+            raise sd_cpp.BackendError('Select a local model for CPP.')
+        from modules.composition import CPP_COMPOSITION_METHOD, cpp_layout, render_cpp_boxes
+        layout = cpp_layout(async_task.composition, compare=compare, input_image=async_task.input_image_checkbox,
+                            refiner=async_task.refiner_model_name != 'None', sampler=async_task.sampler_name)
+        if layout:
+            async_task.composition_method = CPP_COMPOSITION_METHOD
+            print(f'[Composition] CPP scene + {len(active_boxes(layout))} masked passes.', flush=True)
+        from modules import sd_cpp_sd1, sd_cpp_finish
+        finish = None if compare else sd_cpp_finish.resolve(async_task, modules.config)
+        hires = None
+        if isinstance(finish, sd_cpp_finish.HighRes):
+            if (layout or async_task.input_image_checkbox or async_task.enhance_checkbox
+                    or async_task.refiner_model_name != 'None'):
+                raise sd_cpp.BackendError('High-Res uses the base model for both passes. Turn off Input Image, '
+                                          'Enhance, box composition and Refiner, or choose another After generation mode.')
+            hires, finish = finish, None
         split_backend = async_task.renderer if async_task.renderer in sd_cpp.SPLIT_BACKENDS else None
         llm = vae = vision = None
         refs = ()
@@ -1921,13 +1955,20 @@ def worker(queue):
         elif refs:
             performance_metrics.update_workload(image_operation=split_backend + ' edit', references=len(refs))
         elif async_task.input_image_checkbox and async_task.current_tab == 'ip':
-            if sd1:
-                raise sd_cpp.BackendError('The installed CPP Image Prompt adapters require SDXL. Use SD 1.5 for masked edits and upscale.')
-            from modules import sd_cpp_ip
             progressbar(async_task, 0, 'Preparing local Image Prompt ...')
-            image_prompts = sd_cpp_ip.prepare(async_task, modules.config)
+            if split_backend == sd_cpp.Z_IMAGE:
+                from modules import sd_cpp_control
+                guides = sd_cpp_control.prepare(async_task, modules.config, 'z_image')
+                if not guides:
+                    raise sd_cpp.BackendError('Provide a PyraCanny image or Control Map for Z-Image Turbo.')
+                image_prompts = sd_cpp_control.ZImageControls(guides)
+            else:
+                from modules import sd_cpp_ip
+                image_prompts = (sd_cpp_ip.prepare(async_task, modules.config, sd1=True) if sd1
+                                 else sd_cpp_ip.prepare(async_task, modules.config))
             if async_task.debugging_cn_preprocessor:
-                yield_result(async_task, [ref.image for ref in image_prompts.references], 100,
+                guides = (*image_prompts.references, *getattr(image_prompts, 'controls', ()))
+                yield_result(async_task, [guide.image for guide in guides], 100,
                              async_task.black_out_nsfw, do_not_show_finished_images=True)
                 raise EarlyReturnException
         elif async_task.input_image_checkbox:
@@ -1975,6 +2016,12 @@ def worker(queue):
         width, height = map(int, async_task.aspect_ratios_selection.replace('×', ' ').split()[:2])
         steps, switch, width, height = apply_overrides(async_task, async_task.steps, height, width)
         ucache = async_task.cpp_ucache
+        if hires and ucache:
+            async_task.warn('CPP UCache is disabled for High-Res.')
+            ucache = False
+        if layout and ucache:
+            async_task.warn('CPP UCache is disabled for box composition.')
+            ucache = False
         if ucache and (steps < 12 or async_task.input_image_checkbox or async_task.enhance_checkbox):
             async_task.warn('CPP UCache skipped. Use text to image with at least 12 steps and no Enhance.')
             ucache = False
@@ -1982,16 +2029,52 @@ def worker(queue):
         if async_task.cpp_tiled_vae and not tiled_vae:
             async_task.warn('This edit uses its own VAE decode settings.')
         # The stock DLL accepts grayscale masks. Fooocus head/patch needs its own companion.
-        reuse_edit = (edit is not None and not edit.direct and not edit.fooocus
-                      and (edit.mask is not None or edit.tiled or (not edit.upscale and len(tasks) > 1)))
+        reuse_edit = (edit is not None and not edit.direct and not edit.fooocus) or (
+            bool(refs) and split_backend in sd_cpp.FLUX_BACKENDS)
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
             loras=adapters, vae=vae, llm=llm, split_backend=split_backend, references=refs, vision=vision,
-            image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae,
+            image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae, hires=hires,
             sd1=sd1, trace_cfg=compare, reuse=(not async_task.input_image_checkbox or reuse_edit) and not (
                 compare or async_task.enhance_checkbox or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
             for t in tasks]
+        if hires:
+            # Keep the original size/steps in each request and in replay metadata.
+            # The native call only returns the final, high-resolution image.
+            settings = dict(finish_method=hires.method, finish_strength=hires.strength,
+                            finish_steps=hires.steps, finish_keep=False, source_resolution=str((width, height)))
+            width, height = requests[0].output_size
+            for task in tasks:
+                task['cpp_finish'] = settings
+            performance_metrics.update_workload(**settings)
+            print(f'[CPP] {hires.method} -> {width}x{height}, {steps} + {hires.steps} steps, '
+                  f'strength {hires.strength:g}.', flush=True)
+        if finish:
+            # Use the decoded dimensions, including any earlier upscale or outpaint.
+            output_shape = (height, width)
+            if upload:
+                output_shape = async_task.enhance_input_image.shape[:2]
+            elif edit is not None:
+                output_shape = edit.original.shape[:2] if edit.area else edit.output_shape
+            finish.check_size(output_shape, stages)
+            # Keep resolved prompts before edits add instructions or refiners change the schedule.
+            finish_sources = requests
+            performance_metrics.update_workload(finish_method=finish.method, finish_model=finish.target,
+                                                finish_steps=finish.steps, finish_strength=finish.strength)
+        if layout:
+            import re
+            for task in tasks:
+                resolved = parse_composition(layout)
+                rng = random.Random(task['task_seed'])
+                for box in resolved['boxes']:
+                    box['prompt'] = apply_arrays(apply_wildcards(
+                        box['prompt'], rng, task['image_index'], async_task.read_wildcards_in_order),
+                        task['image_index'])
+                    if re.search(r'<\s*lora\s*:', box['prompt'], re.I):
+                        raise CompositionError('Select LoRAs under Models instead of using tags inside boxes.')
+                validate_composition_mode(resolved)
+                task['cpp_layout'] = resolved
         if edit is not None and not edit.direct:
             requests = [edit.request(request) for request in requests]
         tails = []
@@ -2026,7 +2109,12 @@ def worker(queue):
 
         apply_patch_settings(async_task)
         inpaint_worker.current_task = None
-        pipeline.release_models()
+        # A previous CPP render already cleared PyTorch. Avoid another full GC
+        # and CUDA cache sweep on plain warm jobs with no intervening Torch work.
+        if (sd_cpp.session.process is None or async_task.cpp_expansion or compare
+                or async_task.input_image_checkbox or async_task.enhance_checkbox
+                or getattr(ldm_patched.modules.model_management, 'current_loaded_models', ())):
+            pipeline.release_models()
         if expansion is not None and (not requests or not requests[0].reuse or expansion.patcher.current_device.type != 'cpu'):
             expansion = None
         if not (edit and edit.direct) and not upload and sd_cpp.session.process is None:
@@ -2058,21 +2146,28 @@ def worker(queue):
                                                 tile_count=edit.tile_count)
             if edit.direct:
                 steps, loras = 0, []
-                async_task.warn('Direct upscale uses only the local Fooocus upscaler, without diffusion or LoRAs.')
+                if not getattr(edit, 'restoration', ()):
+                    async_task.warn('Direct upscale uses only the local Fooocus upscaler, without diffusion or LoRAs.')
         elif image_prompts:
             performance_metrics.update_workload(image_operation='Image Prompt')
         performance_metrics.update_workload(resolution=f'{width}x{height}', steps=steps, switch=switch,
                                             loras=[[str(name), float(weight)] for name, weight in loras])
         manager = ldm_patched.modules.model_management
+        # Group plain, multi-image refinements by model. No interleaved model
+        # loads, no second GPU context. Bridge caps RAM and preserves exact RGB.
+        # Keep interactive workflows and intermediate saves in their usual order.
+        batch_refine = (finish is not None and finish.method == sd_cpp_finish.REFINE and not finish.keep
+                        and len(requests) > 1 and not (refiner or layout or stages or async_task.input_image_checkbox)
+                        and requests[0].can_reuse and (finish.checkpoint != model or adapters
+                            or requests[0].diffusion_attention or requests[0].vae != finish.vae)
+                        and sd_cpp.library_for(cli) is not None)
         with sd_cpp_sd1.Bridge() as bridged:
-            if tails:
-                # Render every SDXL pass first, then every SD 1.5 pass. Each phase
-                # keeps one warm context instead of reloading both models for every
-                # image of the order. Consume a skip in the phase where it occurred.
-                covered = 100 * switch / steps
+            if tails or batch_refine:
+                covered = 100 * switch / steps if tails else 50
+                phase = 'SDXL' if tails else 'base'
                 for index, request in enumerate(requests):
                     started = time.perf_counter()
-                    label = f'image {index + 1}/{len(requests)} SDXL'
+                    label = f'image {index + 1}/{len(requests)} {phase}'
                     try:
                         bridged[index] = render_cpp_pass(async_task, cli, request, None,
                                                         covered * index / len(requests),
@@ -2089,40 +2184,55 @@ def worker(queue):
                 sd_cpp.session.release()
             for index, (task, request) in enumerate(zip(tasks, requests)):
                 started = time.perf_counter()
-                span = 100 / len(tasks) / (len(stages) + int(not upload))
+                span = 100 / len(tasks) / (len(stages) + int(not upload) + int(bool(finish)))
                 start = 100 * index / len(tasks)
                 try:
                     if stages:
                         async_task.enhance_image_index = index
+                    # Uploads can also reach the final save through Enhance + After generation.
+                    task.update(sampling_steps=steps, renderer=split_backend or sd_cpp.SD_CPP)
+                    if split_backend:
+                        task.update(split_model_path=str(model), text_encoder=async_task.split_files[1])
                     if upload:
                         image = HWC3(async_task.enhance_input_image)
                         yield_result(async_task, image, 0, async_task.black_out_nsfw, True,
                                      async_task.disable_intermediate_results)
                     else:
                         label = task.get('detail_label', f'image {index + 1}/{len(tasks)}')
-                        if tails:
-                            # The SDXL passes above already filled the first
-                            # switch/steps fraction of the progress bar.
+                        if tails or batch_refine:
                             base_image = bridged.pop(index)
                             if base_image is None:
-                                continue
-                            covered = 100 * switch / steps
-                            tail_start = covered + (100 - covered) * index / len(tasks)
-                            tail = replace(tails[index], init_image=base_image)
-                            try:
-                                image = render_cpp_pass(async_task, cli, tail, None, tail_start,
-                                                        (100 - covered) / len(tasks), label + ' SD 1.5')
-                            finally:
-                                del tail, base_image
+                                continue  # skipped during the first phase
+                            start = covered + (100 - covered) * index / len(tasks)
+                            span = (100 - covered) / len(tasks)
+                            if tails:
+                                span /= 1 + int(bool(finish))
+                                tail = replace(tails[index], init_image=base_image)
+                                try:
+                                    image = render_cpp_pass(async_task, cli, tail, None, start, span, label + ' SD 1.5')
+                                finally:
+                                    del tail, base_image
+                            else:
+                                image = base_image
+                        elif layout:
+                            def draw_box(current, part, total):
+                                phase = 'scene' if part == 0 else f'box {part}/{total - 1}'
+                                return render_cpp_pass(async_task, cli, current, None, start + span * part / total,
+                                                       span / total, f'{label}, {phase}')
+
+                            async_task.composition_metadata = serialize_composition(task['cpp_layout'])
+                            image = render_cpp_boxes(request, task['cpp_layout'], draw_box,
+                                                     lambda: bool(async_task.last_stop))
+                            performance_metrics.record_composition(task['cpp_layout'])
+                            task['image_operation'] = 'Compose with boxes (masked passes)'
                         else:
                             image = render_cpp_pass(async_task, cli, request, edit, start, span, label)
                         if refiner:
                             task.update(cpp_switch=switch, cpp_refiner=bridge)
-                        task.update(sampling_steps=steps, renderer=split_backend or sd_cpp.SD_CPP)
                         if refs:
                             task['image_operation'] = f'{split_backend.removesuffix(" (CPP)")} edit ({len(refs)} references)'
-                        if split_backend:
-                            task.update(split_model_path=str(model), text_encoder=llm.name)
+                        if request.krea_identity:
+                            task['effective_scheduler'] = request.cpp_scheduler
                         if request.speed_mode:
                             task['cpp_speed'] = (f'CFG through step {request.cfg_cutoff}/{steps}, then CFG 1'
                                                  if request.cfg_cutoff else request.speed_label)
@@ -2136,20 +2246,59 @@ def worker(queue):
                                 task['strength'] = edit.strength
                         elif image_prompts:
                             task['image_operation'] = 'Image Prompt'
-                        log_options = {'persist_image': False} if stages and async_task.save_final_enhanced_image_only else {}
-                        paths = save_and_log(async_task, height, [image], task, bool(task.get('expansion')),
-                                             width, loras, **log_options)
-                        if detail:
-                            print(f'[Detail] {label} {time.perf_counter() - started:.2f}s', flush=True)
-                        elif compare:
-                            async_task.comparison_times.append((sd_cpp.SD_CPP, time.perf_counter() - cpp_started))
-                        start += span
-                        yield_result(async_task, paths, int(start), async_task.black_out_nsfw, False,
-                                     async_task.disable_intermediate_results)
+                        if not batch_refine:
+                            start += span
+                        if not finish or finish.keep:
+                            temporary = not finish and stages and async_task.save_final_enhanced_image_only
+                            log_options = {'persist_image': False} if temporary else {}
+                            paths = save_and_log(async_task, height, [image], task, bool(task.get('expansion')),
+                                                 width, loras, **log_options)
+                            if detail:
+                                print(f'[Detail] {label} {time.perf_counter() - started:.2f}s', flush=True)
+                            elif compare:
+                                async_task.comparison_times.append((sd_cpp.SD_CPP, time.perf_counter() - cpp_started))
+                            yield_result(async_task, paths, int(start), async_task.black_out_nsfw, False,
+                                         async_task.disable_intermediate_results)
                     if stages:
                         # Emit each source followed by its own tabs. No gallery reordering needed.
-                        enhance_cpp(async_task, cli, request, task, image, stages, start, span)
+                        image = enhance_cpp(async_task, cli, request, task, image, stages, start, span, finish)
+                        start += span * len(stages)
                         persist_last_enhancement(async_task, index)
+                    if finish:
+                        if async_task.last_stop:
+                            raise sd_cpp.Cancelled()
+                        label = f'image {index + 1}/{len(tasks)}, {finish.method} {finish.target}'.rstrip()
+                        message = f'Preparing {label} ...'
+                        if async_task.disable_preview or async_task.black_out_nsfw or modules.config.default_black_out_nsfw:
+                            progressbar(async_task, int(start), message)
+                        else:
+                            async_task.yields.append(['preview', (int(start), message, image)])
+                        # Upscalers may need GPU memory before the next render. A plain
+                        # RGB refinement lets Session reuse or replace the context by key.
+                        if finish.method != sd_cpp_finish.REFINE:
+                            sd_cpp.session.release()
+                        try:
+                            second, operation = finish.prepare(async_task, finish_sources[index], image, modules.config)
+                            if operation.upscale and not operation.restoration:
+                                pipeline.release_models()
+                            result = render_cpp_pass(async_task, cli, second, operation, start, span, label)
+                        except sd_cpp.BackendError as error:
+                            if not finish.keep and not upload:
+                                yield_result(async_task, image, int(start), async_task.black_out_nsfw, False,
+                                             async_task.disable_intermediate_results)
+                                raise sd_cpp.BackendError(f'{error} The previous result is in the gallery, unsaved.') from error
+                            raise
+                        settings = finish.metadata(second)
+                        if not async_task.input_image_checkbox:
+                            source = finish_sources[index]
+                            settings['source_resolution'] = str((source.width, source.height))
+                        if finish.family:
+                            settings['finish_encoder'], settings['finish_vae'] = async_task.cpp_finish[-1]
+                        final_task = dict(task, cpp_finish=settings)
+                        h, w = result.shape[:2]
+                        paths = save_and_log(async_task, h, [result], final_task, bool(task.get('expansion')), w, loras)
+                        yield_result(async_task, paths, int(start + span), async_task.black_out_nsfw, False,
+                                     async_task.disable_intermediate_results)
                 except sd_cpp.Cancelled:
                     with manager.interrupt_processing_mutex:
                         async_task.interrupted = True
@@ -2801,6 +2950,12 @@ def worker(queue):
             raise sd_cpp.BackendError('Select a base model under Advanced > Models before generating.')
         if job.renderer != sd_cpp.SD_CPP and job.sampler_name in sd_cpp.SAMPLERS and job.sampler_name not in flags.sampler_list:
             raise sd_cpp.BackendError(f'Select stable-diffusion.cpp to use the CPP-only sampler {job.sampler_name}.')
+        if job.renderer in (sd_cpp.NATIVE, sd_cpp.ADVANCED) and job.input_image_checkbox:
+            if job.current_tab == 'ip' and job.cn_tasks.get(flags.cn_control_map):
+                raise sd_cpp.BackendError('Select stable-diffusion.cpp to use Control Map.')
+            if ((job.current_tab == 'uov' and job.uov_method.casefold() == flags.upscale_seedvr.casefold())
+                    or (job.enhance_checkbox and job.enhance_uov_method.casefold() == flags.upscale_seedvr.casefold())):
+                raise sd_cpp.BackendError('Select stable-diffusion.cpp to use SeedVR2 Restore.')
         from modules.classic_session import classic
 
         def advanced(task):
@@ -2820,7 +2975,16 @@ def worker(queue):
                 return
             manager.interrupt_current_processing(False)
             job.processing = True
-        if (job.renderer not in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS) or job.input_image_checkbox or job.enhance_checkbox
+        # Variations, masks and native Klein references are prepared on the CPU.
+        # The renderer checks the exact model key or frees the context before CLI
+        # fallback. Release early for GPU preprocessing, upscaling and safety.
+        cpu_input = job.input_image_checkbox and (
+            (job.current_tab == 'inpaint' and not (
+                job.renderer == sd_cpp.SD_CPP and getattr(args_manager.args, 'sd_cpp_inpaint', None)))
+            or (job.current_tab == 'uov' and 'vary' in str(job.uov_method).casefold())
+            or (job.current_tab == 'ip' and job.renderer in sd_cpp.FLUX_BACKENDS))
+        if (job.renderer not in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS)
+                or (job.input_image_checkbox and not cpu_input) or job.enhance_checkbox
                 or job.black_out_nsfw or modules.config.default_black_out_nsfw):
             sd_cpp.session.release()
         if job.renderer != sd_cpp.ADVANCED:

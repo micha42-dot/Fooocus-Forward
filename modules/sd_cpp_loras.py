@@ -3,6 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 
+from modules.model_signature import file_signature
 from modules.sd_cpp import BackendError
 
 
@@ -49,9 +50,12 @@ def family(weights):
 
 
 @lru_cache(maxsize=256)
-def inspect_lora(path, size, mtime_ns):
+def inspect_lora(path, signature):
+    """Validate once and reuse the classification when routing to a refiner."""
     from safetensors import safe_open
-    with safe_open(str(path), framework='pt', device='cpu') as weights:
+    with safe_open(str(path), framework='np') as weights:
+        if not any(marker in key.lower() for key in weights.keys() for marker in ('lora', 'lokr', 'hada_')):
+            raise BackendError(f'Expected a LoRA adapter: {path.name}.')
         return family(weights)
 
 
@@ -64,8 +68,7 @@ def route(selected, resolved, sd1, refiner, warn):
         name, _ = entry
         path, weight = adapter
         try:
-            stat = path.stat()
-            kind = inspect_lora(path, stat.st_size, stat.st_mtime_ns)
+            kind = inspect_lora(path, file_signature(path))
         except Exception as exc:
             raise BackendError(f'Cannot inspect LoRA header: {name}') from exc
         if kind is None:

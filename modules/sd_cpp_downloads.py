@@ -4,11 +4,13 @@ from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+from stat import S_ISREG
 import tempfile
 from threading import Lock
 from urllib.request import urlopen
 
-from modules import sd_cpp, sd_cpp_split
+from modules import model_signature, sd_cpp, sd_cpp_split
+from modules.model_signature import cached_digest, file_signature
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,39 @@ class CommunityAsset:
         return self.lora_name or self.file.filename
 
 
+FLUX_GREEN_LORA = 'flux-2-klein-4b-fal-green-screen-outpaint.safetensors'
+KREA_IDENTITY_LORA = 'krea2_identity_edit_v1_1.safetensors'
+CONTROL_FILES = {
+    'sdxl-canny': ('xinsir-canny-sdxl.safetensors', Download(
+        'xinsir/controlnet-canny-sdxl-1.0', '1271357eda52d54b857c650cacb5b51144643ccb',
+        'diffusion_pytorch_model.safetensors', 2502139104,
+        'bf47cd757ceaf2572c53321329ef819ea38c09a6e3783588387913cd94dff47c')),
+    'sdxl-pose': ('OpenPoseXL2.safetensors', Download(
+        'thibaud/controlnet-openpose-sdxl-1.0', '1db673ed3dad75181fcf2e24f827597fe34e97b7',
+        'OpenPoseXL2.safetensors', 5004167829,
+        '5a4b928cb1e93748217900cb66d4135bf70d932d2924232f925910fad9e43a92')),
+    'sd1-canny': ('control_v11p_sd15_canny_fp16.safetensors', Download(
+        'comfyanonymous/ControlNet-v1-1_fp16_safetensors', 'ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7',
+        'control_v11p_sd15_canny_fp16.safetensors', 722601100,
+        '8932b66e15aae835b3490dbf989f56c253104cee08a88bf21283762f557c9f10')),
+    'sd1-pose': ('control_v11p_sd15_openpose_fp16.safetensors', Download(
+        'comfyanonymous/ControlNet-v1-1_fp16_safetensors', 'ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7',
+        'control_v11p_sd15_openpose_fp16.safetensors', 722601100,
+        '4003c1da17b0e4ba444e02140e1c0d83bb24b79e4dcfd613c3a554d38f0f89c7')),
+    'z-image': ('Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors', Download(
+        'alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union-2.1', '5155fc56d17821007d6f62ac192c09e0f0e72016',
+        'Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors', 2016627488,
+        '3ea098db9bd145be525c7e2366920b6d76c5ffd46b3d7aa8169bbc943fdaee35')),
+}
+SEEDVR_FILES = (
+    Download('Comfy-Org/SeedVR2', 'a31b4bb015e3c4c5e0f518cfbe071c808e3929ce',
+             'diffusion_models/seedvr2_3b_int8_convrot.safetensors', 3458259704,
+             'c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157'),
+    Download('Comfy-Org/SeedVR2', 'a31b4bb015e3c4c5e0f518cfbe071c808e3929ce',
+             'vae/seedvr2_ema_vae_fp16.safetensors', 501324814,
+             '20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1'),
+)
+
 COMMUNITY = (
     CommunityAsset(
         'Z-Image Turbo Realism LoRA', sd_cpp.Z_IMAGE,
@@ -159,7 +194,7 @@ COMMUNITY = (
                  'LyNiaZ53Tudg0J6sT8Xbx_pytorch_lora_weights_comfy_converted.safetensors', 76038936,
                  'b8a5142b40f2e24aa1f5cfd0710323188836f49ea70b15b5f85b1e364316bc5b'),
         'Use Image Prompt with a reference image whose canvas extension is marked in green.',
-        'flux-2-klein-4b-fal-green-screen-outpaint.safetensors',
+        FLUX_GREEN_LORA,
     ),
     CommunityAsset(
         'FLUX.3 Klein Sint Angle LoRA', sd_cpp.FLUX3_KLEIN,
@@ -176,6 +211,22 @@ COMMUNITY = (
                  'cc7d35e9275a4d92887b1b68ed8b1ae1f94b55b98f448931d21e137b48c620cc'),
         'Distilled FLUX.3 Klein photography adapter. Model card settings use 16 steps.',
         'flux-3-klein-simpletuner-photo-aesthetics.safetensors',
+    ),
+    CommunityAsset(
+        'Krea 2 Turbo Style Reference', sd_cpp.KREA_TURBO,
+        Download('ostris/krea2_turbo_style_reference', '269e1e4266b89bbabdc64a4f8cebfa0b7254078a',
+                 'krea2_style_reference.safetensors', 457111760,
+                 'f50df5a9e62e4be8aa926a63dd5bb1a64770c4004f763c1208007ae13daa82b8'),
+        'Use Image Prompt with one or two style images. CPP 1265 includes the corrected vision conditioning.',
+        'krea2_style_reference.safetensors',
+    ),
+    CommunityAsset(
+        'Krea 2 Turbo Identity Edit v1.1', sd_cpp.KREA_TURBO,
+        Download('conradlocke/krea2-identity-edit', 'f33b26291c640e8ec50b0da420bfee3c9a660daa',
+                 KREA_IDENTITY_LORA, 1828256432,
+                 '89fe1ebdc6e9d0399d161103f7696adfd71ce613696aeac5962aa7f20e163ff6'),
+        'Select this LoRA and use Image Prompt with the subject last and an optional scene first. Requires CPP 1265.',
+        KREA_IDENTITY_LORA,
     ),
     CommunityAsset(
         'Krea 2 Turbo 4-Step Distillation LoRA', sd_cpp.KREA_TURBO,
@@ -200,20 +251,10 @@ def _target(folder, relative):
     return target
 
 
-def file_signature(path):
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino
-
-
-def _digest_path(path):
-    key = hashlib.sha256(os.fsencode(str(path))).hexdigest()
-    return Path(__file__).resolve().parents[1] / 'cache' / 'model-digests' / key
-
-
 def _remember_digest(path, signature, digest):
     if signature[0] < 1024 * 1024:
         return
-    target = _digest_path(path)
+    target = model_signature.digest_path(path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
@@ -227,16 +268,23 @@ def _remember_digest(path, signature, digest):
         pass  # Read-only installs still use the in-memory cache.
 
 
+def _digest(path, signature):
+    # Consecutive tiny fixture/config writes can share a filesystem clock tick.
+    if signature[0] < 1024 * 1024:
+        with path.open('rb') as stream:
+            block = stream.read(signature[0] + 1)
+        if len(block) != signature[0]:
+            raise OSError('Model changed during verification')
+        return hashlib.sha256(block).hexdigest()
+    return _file_digest(path, signature)
+
+
 @lru_cache(maxsize=128)
 def _file_digest(path, signature):
-    if signature[0] >= 1024 * 1024:
-        try:
-            stamp, digest = _digest_path(path).read_text(encoding='ascii').rsplit(' ', 1)
-            if stamp == str(signature) and len(digest) == 64:
-                return digest
-        except (OSError, ValueError):
-            pass
-        print(f'[Models] Verifying {path.name} ...')
+    cached = cached_digest(path, signature)
+    if cached:
+        return cached
+    print(f'[Models] Verifying {path.name} ...')
     digest = hashlib.sha256()
     with path.open('rb') as stream:
         while chunk := stream.read(1024 * 1024):
@@ -248,26 +296,60 @@ def _file_digest(path, signature):
     return result
 
 
+def verified(path, asset):
+    """Reuse a catalog asset only after matching size and cached SHA-256."""
+    try:
+        stat = path.stat()
+        if stat.st_size != asset.size or not S_ISREG(stat.st_mode):
+            return False
+        return _digest(path, file_signature(path, stat)) == asset.sha256
+    except OSError:
+        return False
+
+
+def installed_asset(target, asset):
+    if verified(target, asset):
+        return target
+    legacy = os.environ.get('FOOOCUS_CPP_LEGACY_ASSETS')
+    if legacy:
+        path = Path(legacy) / target.name
+        if not path.is_symlink() and verified(path, asset):
+            return path
+    return None
+
+
 def compatible_assets(slot, backend):
     yield CATALOG[backend][slot]
+    if slot == 0:
+        yield from (entry.file for entry in COMMUNITY if not entry.lora_name and entry.backend == backend)
     if backend == sd_cpp.Z_IMAGE and slot == 1:
         yield QWEN3_INSTRUCT
     if slot == 1 and backend in (sd_cpp.FLUX3_KLEIN, sd_cpp.KREA_TURBO):
         yield from ATOMICCHAT_ENCODERS.values()
 
 
-def catalog_match(path, slot, backend, signature=None):
-    """Return None for custom files, False for a damaged catalog file."""
-    if signature is None:
-        signature = file_signature(path)
-    for asset in compatible_assets(slot, backend):
-        named = path.name.casefold() == asset.filename.casefold()
-        if path.suffix.lower() == Path(asset.filename).suffix.lower() and signature[0] == asset.size:
-            if _file_digest(path, signature) == asset.sha256:
-                return True
-        if named:
-            return False
-    return None
+class CatalogIndex:
+    """Group shared weights once per refresh. Hash only plausible matches."""
+    def __init__(self, slot, backends):
+        self.by_size = {}
+        self.names = {}
+        for backend in backends:
+            for asset in compatible_assets(slot, backend):
+                key = (asset.size, Path(asset.filename).suffix.lower())
+                self.by_size.setdefault(key, []).append((backend, asset.sha256))
+                self.names.setdefault(asset.filename.casefold(), set()).add(backend)
+
+    def matches(self, path, stat):
+        # A known name with the wrong content must never fall back to a
+        # permissive header check. Renamed files can match by digest alone.
+        result = dict.fromkeys(self.names.get(path.name.casefold(), ()), False)
+        candidates = self.by_size.get((stat.st_size, path.suffix.lower()))
+        if candidates:
+            digest = _digest(path, file_signature(path, stat))
+            for backend, expected in candidates:
+                if digest == expected:
+                    result[backend] = True
+        return result
 
 
 def model_target(config, backend, slot):
@@ -288,10 +370,9 @@ def encoder_location(config, asset):
                 continue
             try:
                 path = candidate.resolve()
-                if not path.is_relative_to(root) or path.suffix.lower() != '.gguf' or not path.is_file():
+                if not path.is_relative_to(root) or path.suffix.lower() != '.gguf':
                     continue
-                signature = file_signature(path)
-                if signature[0] == asset.size and _file_digest(path, signature) == asset.sha256:
+                if verified(path, asset):
                     return target, path
             except (OSError, RuntimeError):
                 continue
@@ -303,9 +384,7 @@ def checkpoint_location(config, family, asset):
     target = _target(config.paths_checkpoints[0], relative)
     candidates = [_target(root, relative) for root in config.paths_checkpoints]
     candidates.extend(_target(root, asset.filename) for root in config.paths_checkpoints)
-    existing = next((path for path in candidates if path.is_file() and path.stat().st_size == asset.size), None)
-    if existing is None:
-        existing = next((path for path in candidates if path.exists() or path.is_symlink()), None)
+    existing = next((path for path in candidates if verified(path, asset)), None)
     return target, existing
 
 
@@ -313,17 +392,50 @@ def reference_asset_location(config, folder, filename):
     root = getattr(config, 'path_' + folder)
     target = _target(root, filename)
     alternate = 'clip_vision_h.safetensors' if folder == 'clip_vision' else Path(filename).with_suffix('.bin')
-    existing = next((path for path in (target, _target(root, alternate)) if path.is_file()), None)
+    asset = next(asset for kind, name, asset in SD_REFERENCE_FILES if (kind, name) == (folder, filename))
+    existing = installed_asset(target, asset)
+    if existing is None:
+        alternative = _target(root, alternate)
+        if alternative.is_file() and alternative.stat().st_size:
+            existing = alternative
     return target, existing
+
+
+def control_location(config, key):
+    filename, asset = CONTROL_FILES[key]
+    target = _target(config.path_controlnet, filename)
+    return target, installed_asset(target, asset)
+
+
+def seedvr_location(config, slot):
+    folders = sd_cpp_split.model_folders(config)
+    roots = folders[0 if slot == 0 else 2]
+    asset = SEEDVR_FILES[slot]
+    subdir = Path('SeedVR2') / asset.filename
+    target = _target(roots[0], subdir)
+    for root in roots:
+        for relative in (subdir, asset.filename):
+            path = _target(root, relative)
+            if verified(path, asset):
+                return target, path
+    return target, None
+
+
+def model_file(config, backend, slot, index=None):
+    """Check one component without walking unrelated weight directories."""
+    if index is None:
+        index = sd_cpp_split.scan(config, (backend,), slots=(slot,))
+    files = index[backend][slot]
+    installed = next(iter(files), None)
+    path = files[installed] if installed else model_target(config, backend, slot)
+    return CATALOG[backend][slot], installed, path
 
 
 def model_files(config, backend, index=None):
     if index is None:
         index = sd_cpp_split.scan(config, (backend,))
-    rows = index[backend]
-    for slot, (asset, files) in enumerate(zip(CATALOG[backend], rows)):
-        installed = next(iter(files), None)
-        yield asset, installed, files[installed] if installed else model_target(config, backend, slot)
+    for slot in range(len(CATALOG[backend])):
+        yield model_file(config, backend, slot, index)
 
 
 def replacement_signature(target):
@@ -419,11 +531,16 @@ def download_one(asset, target, progress, *, replace_signature=None):
 
 
 def download_model(config, backend, progress):
-    missing = [(asset, target) for asset, installed, target in model_files(config, backend) if installed is None]
+    missing = []
+    slots = {}
+    for slot, (asset, installed, target) in enumerate(model_files(config, backend)):
+        if installed is None:
+            missing.append((asset, target))
+            slots[target] = slot
 
     def still_missing(target):
-        return any(path == target and installed is None
-                   for _, installed, path in model_files(config, backend))
+        _, installed, current = model_file(config, backend, slots[target])
+        return installed is None and current == target
 
     return _download_assets(missing, progress, still_missing=still_missing)
 
@@ -442,12 +559,17 @@ def download_vision(config, progress):
 
 
 def upscaler_target(config):
-    return Path(config.path_upscale_models).resolve() / FOOOCUS_UPSCALER.filename
+    return _target(config.path_upscale_models, FOOOCUS_UPSCALER.filename)
+
+
+def installed_upscaler(folder):
+    target = _target(folder, FOOOCUS_UPSCALER.filename)
+    return target if verified(target, FOOOCUS_UPSCALER) else None
 
 
 def download_upscaler(config, progress):
     target = upscaler_target(config)
-    if target.is_file() and target.stat().st_size == FOOOCUS_UPSCALER.size:
+    if verified(target, FOOOCUS_UPSCALER):
         progress(1., 'Ready')
         return
     _download_assets([(FOOOCUS_UPSCALER, target)], progress)
@@ -466,9 +588,8 @@ def community_paths(config, entry):
 def community_file(config, entry):
     paths = community_paths(config, entry)
     for path in paths:
-        if path.exists() or path.is_symlink():
-            if path.is_file() and path.stat().st_size == entry.file.size:
-                return path, True
+        if verified(path, entry.file):
+            return path, True
     return paths[0], False
 
 

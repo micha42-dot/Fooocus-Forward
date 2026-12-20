@@ -67,7 +67,55 @@ class ConvertFalLoraTest(unittest.TestCase):
             self.assertEqual(report['mapped'], 0)
             self.assertEqual(report['layerwise'], 0)
             self.assertEqual(report['unmapped'], ['lora_unet_blocks.0.attn.wq.lora_down.weight'])
-            self.assertEqual(set(load_file(target)), {'lora_unet_blocks.0.attn.wq.lora_down.weight'})
+            self.assertFalse(target.exists())
+
+    def test_invalid_inputs_existing_output_and_nested_folders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            config = SimpleNamespace(paths_loras=[root])
+            src = root / 'FLUX.3' / 'nested' / 'test.safetensors'
+            src.parent.mkdir(parents=True)
+            target = src.with_name('test (sd-cpp).safetensors')
+            for data in (b'', b'not valid', bytes(9)):
+                src.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    convert(src, target)
+                self.assertFalse(target.exists())
+            save_file({'base_model.model.a': np.zeros(2)}, src)
+            target.write_bytes(b'keep')
+            with self.assertRaises(FileExistsError):
+                convert(src, target)
+            self.assertEqual(target.read_bytes(), b'keep')
+            relative = src.relative_to(root).as_posix()
+            self.assertEqual(split_lora_files(config), [relative])
+            self.assertEqual(resolve(config, relative), src)
+            for name in (str(src), 'FLUX.3/../' + relative, 'SDXL/test.safetensors', None):
+                with self.assertRaises(FileNotFoundError):
+                    resolve(config, name)
+
+    def test_interrupted_and_concurrent_conversion_leave_no_partial_output(self):
+        from unittest.mock import patch
+        import shutil
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, target = root / 'src.safetensors', root / 'out.safetensors'
+            save_file({'base_model.model.layer': np.ones(8)}, source)
+            with patch.object(shutil, 'copyfileobj', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    convert(source, target)
+            self.assertEqual(list(root.iterdir()), [source])
+            copy = shutil.copyfileobj
+
+            def concurrent_copy(*args, **kwargs):
+                copy(*args, **kwargs)
+                target.write_bytes(b'other writer')
+
+            with patch.object(shutil, 'copyfileobj', side_effect=concurrent_copy):
+                with self.assertRaises(FileExistsError):
+                    convert(source, target)
+            self.assertEqual(target.read_bytes(), b'other writer')
+            self.assertEqual(set(root.iterdir()), {source, target})
 
     def test_folder_listing_covers_every_split_family(self):
         with tempfile.TemporaryDirectory() as temporary:

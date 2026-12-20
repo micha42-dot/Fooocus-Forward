@@ -1,4 +1,4 @@
-"""Isolated worker for the 999f489 / bb5af6a stable-diffusion.cpp C API. Standard library only."""
+"""Isolated worker for the stable-diffusion.cpp C API (1265, 1247 and 1243). Standard library only."""
 import ctypes as c
 import json
 import os
@@ -19,7 +19,7 @@ class Frames(c.Structure):
 
 
 class Sampling(c.Structure):
-    _fields_ = [('number', Int), ('seconds', c.c_float), ('denoised', Frames), ('noisy', Frames)]
+    _fields_ = [('sample_pass', Int), ('seconds', c.c_float), ('denoised', Frames), ('noisy', Frames)]
 
 
 class Event(c.Structure):
@@ -49,8 +49,8 @@ def load(path):
         fn.argtypes, fn.restype = args, result
         return fn
 
-    # Identical public C headers in official builds 1243 and 1247.
-    if bind('commit', String)() not in (b'999f489', b'bb5af6a'):
+    # Identical public C headers in official builds 1243, 1247 and 1265.
+    if bind('commit', String)() not in (b'999f489', b'bb5af6a', b'7138cbe'):
         raise RuntimeError('Unsupported library version')
     bind('list_devices', Size, String, Size)
     bind('set_log_callback', None, Logger, Ptr, c.c_bool)
@@ -72,6 +72,8 @@ def load(path):
     bind('tensor_create', Ptr, c.c_int32, Size, c.POINTER(c.c_int64), Ptr, Size)
     bind('tensor_free', None, Ptr)
     bind('opt_set_tensor', Int, Ptr, String, Ptr)
+    if hasattr(lib, 'sd_opt_set_tensors'):
+        bind('opt_set_tensors', Int, Ptr, String, c.POINTER(Ptr), Size)
     bind('tensor_rank', Size, Ptr)
     bind('tensor_dim', c.c_int64, Ptr, Size)
     bind('tensor_type', c.c_int32, Ptr)
@@ -85,6 +87,26 @@ def check(status):
         raise RuntimeError(f'CPP status {status}')
 
 
+def _set_images(lib, handle, name, images, *, multiple=False):
+    # sd_opt_set_tensor(s) retain immutable U8 storage. Release the caller's
+    # references even if creating a later tensor or setting the list fails.
+    tensors = (Ptr * len(images))()
+    try:
+        for index, (width, height, channels, raw) in enumerate(images):
+            shape = (c.c_int64 * 3)(channels, width, height)
+            tensors[index] = lib.sd_tensor_create(1, 3, shape, raw, len(raw))
+            if not tensors[index]:
+                raise ValueError('Invalid CPP source image')
+        if multiple:
+            check(lib.sd_opt_set_tensors(handle, name, tensors, len(tensors)))
+        else:
+            check(lib.sd_opt_set_tensor(handle, name, tensors[0]))
+    finally:
+        for tensor in tensors:
+            if tensor:
+                lib.sd_tensor_free(tensor)
+
+
 def options(lib, create, values):
     handle = create()
     if not handle:
@@ -94,15 +116,9 @@ def options(lib, create, values):
             name = key.encode()
             if key in ('init_image', 'mask_image'):
                 channels = 3 if key == 'init_image' else 1
-                shape = (c.c_int64 * 3)(channels, values['width'], values['height'])
-                tensor = lib.sd_tensor_create(1, 3, shape, value, len(value))
-                if not tensor:
-                    raise ValueError('Invalid CPP source image')
-                try:
-                    # sd_opt_set_tensor retains the immutable U8 storage.
-                    check(lib.sd_opt_set_tensor(handle, name, tensor))
-                finally:
-                    lib.sd_tensor_free(tensor)
+                _set_images(lib, handle, name, [(values['width'], values['height'], channels, value)])
+            elif key == 'ref_images':
+                _set_images(lib, handle, name, value, multiple=True)
             elif key == 'loras':
                 items = (Lora * len(value))(*(Lora(False, weight, path.encode()) for path, weight in value))
                 check(lib.sd_opt_set_loras(handle, name, items, len(items)))
@@ -319,7 +335,10 @@ class Engine:
         data = lib.sd_tensor_data(tensor)
         if not data or channels != 3 or not (0 < w <= 4096 and 0 < h <= 4096) or size != w*h*3:
             raise ValueError('Invalid image dimensions')
-        return w, h, c.string_at(data, size)
+        # Native frames are borrowed until the callback returns (or the final
+        # result is freed). send() writes and flushes synchronously in that scope.
+        pixels = memoryview((c.c_ubyte * size).from_address(data)).cast('B').toreadonly()
+        return w, h, pixels
 
     def _progress(self, event, _):
         try:
@@ -327,23 +346,28 @@ class Engine:
             if item.stage != b'sampling' or not item.data:
                 return
             self.sampling = item.completed < item.total
+            stats = c.cast(item.data, c.POINTER(Sampling)).contents
+            # CPP numbers passes from 1. Each begins at completed == 0.
+            second = stats.sample_pass == 2 and getattr(self, 'hires_base', 0)
+            if second and getattr(self, 'profile', False):
+                self.phase = 'hires'
             if item.completed <= 0:
                 return
-            stats = c.cast(item.data, c.POINTER(Sampling)).contents
-            if item.completed == 1:
+            step = item.completed + (self.hires_base if second else 0)
+            if step == 1:
                 self.step_times = []
                 self.stats['first'] = stats.seconds
                 if getattr(self, 'profile', False):
                     self.phase = 'steps'
             else:
-                self.stats['step_mean'] = (self.stats.get('step_mean', 0.) * (item.completed - 2)
-                                           + stats.seconds) / (item.completed - 1)
+                self.stats['step_mean'] = (self.stats.get('step_mean', 0.) * (step - 2)
+                                           + stats.seconds) / (step - 1)
             self.step_times.append(stats.seconds)
             frames = stats.denoised
             if frames.count:
-                self.send('step', item.completed, *self._pixels(frames.frames[0]))
+                self.send('step', step, *self._pixels(frames.frames[0]))
             else:
-                self.send('step', item.completed)
+                self.send('step', step)
         except Exception:
             # Exceptions must never propagate through a C callback.
             self.stats['preview_error'] = True
@@ -355,6 +379,9 @@ class Engine:
         self.sampling = False
         if getattr(self, 'profile', False):
             self.phase = 'encode' if self.ctx else 'load'
+        if 'ref_images' in image and not hasattr(lib, 'sd_opt_set_tensors'):
+            self.operation = 'reference images'
+            raise RuntimeError('Missing reference tensor support')
         self.operation = 'model options'
         if not self.ctx:
             opt = options(lib, lib.sd_ctx_opt_create, context)
@@ -365,6 +392,7 @@ class Engine:
                 lib.sd_opt_free(opt)
             if getattr(self, 'profile', False):
                 self.phase = 'encode'
+        self.hires_base = image['sample.steps'] if image.get('hires.enabled') else 0
         self.operation = 'image options'
         settings = ProgressOptions(False, Preview(b'proj' if preview else b'none', preview or 1, True, False))
         check(lib.sd_ctx_set_progress_callback(self.ctx, self.progress, None, c.byref(settings)))
@@ -409,10 +437,28 @@ def read_job(line, stream):
             if len(mask) != w * h:
                 raise EOFError('Incomplete CPP mask')
             image['mask_image'] = mask
+    sizes = job.pop('ref_sizes', [])
+    if not isinstance(sizes, list) or len(sizes) > 4:
+        raise ValueError('Invalid CPP reference count')
+    if sizes:
+        references = []
+        for width, height in sizes:
+            if not all(type(side) is int and 16 <= side <= 4096 for side in (width, height)):
+                raise ValueError('Invalid CPP reference dimensions')
+            count = width * height * 3
+            data = stream.read(count)
+            if len(data) != count:
+                raise EOFError('Incomplete CPP reference image')
+            references.append((width, height, 3, data))
+        image['ref_images'] = references
     return job
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[2] == '--check':
+        lib = load(Path(sys.argv[1]))
+        print('CPP C API:', lib.sd_commit().decode('ascii'), flush=True)
+        return
     # Reserve a separate handle so native console output cannot corrupt the pipe.
     with os.fdopen(os.dup(1), 'wb') as wire:
         os.dup2(2, 1)

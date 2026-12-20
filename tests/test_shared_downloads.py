@@ -3,7 +3,9 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from struct import pack
+import os
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -11,7 +13,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from safetensors.numpy import save
 
-from modules import sd_cpp, sd_cpp_downloads as downloads, sd_cpp_split as split
+from modules import model_signature, sd_cpp, sd_cpp_downloads as downloads, sd_cpp_split as split
 
 
 class SharedDownloads(unittest.TestCase):
@@ -105,7 +107,7 @@ class SharedDownloads(unittest.TestCase):
         self.shared.mkdir()
         self.assertFalse(split.scan(self.config)[sd_cpp.FLUX_KLEIN][1])
         (self.shared / asset.filename).write_bytes(self.content[asset.url])
-        with patch.object(Path, 'rglob', autospec=True, side_effect=Path.rglob) as walk:
+        with patch.object(os, 'scandir', wraps=os.scandir) as walk:
             index = split.scan(self.config)
             for family in downloads.CATALOG:
                 list(downloads.model_files(self.config, family, index))
@@ -114,12 +116,77 @@ class SharedDownloads(unittest.TestCase):
         for family in (sd_cpp.Z_IMAGE, sd_cpp.FLUX_KLEIN):
             self.assertIn(asset.filename, index[family][1])
 
+    def test_refresh_skips_unrelated_weights_and_reads_shared_encoder_once(self):
+        self.shared.mkdir()
+        asset = downloads.CATALOG[sd_cpp.FLUX_KLEIN][1]
+        (self.shared / 'renamed.gguf').write_bytes(self.content[asset.url])
+        for i in range(25):
+            (self.shared / f'unrelated-{i}.gguf').write_bytes(b'other')
+        with patch.object(downloads, 'file_signature', wraps=downloads.file_signature) as signature, \
+                patch.object(downloads, '_digest', wraps=downloads._digest) as digest:
+            index = split.scan(self.config)
+        signature.assert_called_once()
+        digest.assert_called_once()
+        for family in (sd_cpp.Z_IMAGE, sd_cpp.FLUX_KLEIN):
+            self.assertEqual(list(index[family][1]), ['renamed.gguf'])
+
+    def test_in_place_copy_retaining_mtime_invalidates_both_caches(self):
+        from modules.sd_cpp_session import identity
+        self.shared.mkdir()
+        path = self.shared / 'large.gguf'
+        path.write_bytes(bytes(1024 * 1024))
+        signature = downloads.file_signature(path)
+        key = identity(path)
+        with patch.object(model_signature, 'digest_path', return_value=self.shared / 'digest'):
+            expected = downloads._file_digest(path, signature)
+            time.sleep(.025)
+            with path.open('r+b') as f:
+                f.seek(512 * 1024)
+                f.write(b'?')
+            os.utime(path, ns=(signature[1], signature[1]))
+            updated = downloads.file_signature(path)
+            self.assertEqual(updated[:2], signature[:2])
+            self.assertNotEqual(key, identity(path))
+            self.assertNotEqual(downloads._file_digest(path, updated), expected)
+            downloads._file_digest.cache_clear()
+            self.assertNotEqual(downloads._file_digest(path, updated), expected)
+
+    def test_optional_downloads_reject_empty_and_equal_size_corruption(self):
+        def fixture(asset):
+            return replace(asset, size=3, sha256=sha256(b'abc').hexdigest())
+
+        self.config.path_controlnet = self.shared
+        self.config.path_clip_vision = self.shared
+        self.config.paths_loras = [self.shared]
+        self.shared.mkdir()
+        controls = {key: (name, fixture(asset)) for key, (name, asset) in downloads.CONTROL_FILES.items()}
+        refs = tuple((folder, name, fixture(asset)) for folder, name, asset in downloads.SD_REFERENCE_FILES)
+        with patch.dict(downloads.CONTROL_FILES, controls), patch.object(downloads, 'SD_REFERENCE_FILES', refs), \
+                patch.object(downloads, 'SEEDVR_FILES', tuple(map(fixture, downloads.SEEDVR_FILES))), \
+                patch.dict(os.environ, {'FOOOCUS_CPP_LEGACY_ASSETS': str(self.shared / 'legacy')}):
+            checks = [lambda k=k: downloads.control_location(self.config, k) for k in controls]
+            checks += [lambda f=f, n=n: downloads.reference_asset_location(self.config, f, n) for f, n, _ in refs]
+            checks += [lambda i=i: downloads.seedvr_location(self.config, i) for i in range(2)]
+            for locate in checks:
+                path, _ = locate()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                for data in (b'', b'xyz', b'abc'):
+                    path.write_bytes(data)
+                    self.assertEqual(locate()[1], path if data == b'abc' else None)
+            target, _ = checks[0]()
+            legacy = self.shared / 'legacy' / target.name
+            legacy.parent.mkdir()
+            target.replace(legacy)
+            self.assertEqual(checks[0](), (target, legacy))
+            legacy.write_bytes(b'xyz')
+            self.assertIsNone(checks[0]()[1])
+
     def test_disk_digest_cache_survives_restart_and_detects_replacement(self):
         self.shared.mkdir()
         path = self.shared / 'large.gguf'
         path.write_bytes(bytes(1024 * 1024))
         signature = downloads.file_signature(path)
-        with patch.object(downloads, '_digest_path', return_value=self.shared / 'digest'):
+        with patch.object(model_signature, 'digest_path', return_value=self.shared / 'digest'):
             expected = downloads._file_digest(path, signature)
             downloads._file_digest.cache_clear()
             with patch.object(downloads.hashlib, 'sha256', side_effect=AssertionError('rehashed')):
@@ -168,6 +235,21 @@ class SharedDownloads(unittest.TestCase):
         for family in downloads.CATALOG:
             installed = list(downloads.model_files(self.config, family))[1][1]
             self.assertEqual(installed, asset.filename if family == sd_cpp.Z_IMAGE else None)
+
+    def test_each_download_rechecks_only_its_own_directories(self):
+        family = sd_cpp.FLUX3_KLEIN
+        with patch.object(split, '_weight_candidates', wraps=split._weight_candidates) as candidates, \
+                patch.object(downloads, 'urlopen', side_effect=lambda url, timeout: BytesIO(self.content[url])):
+            downloads.download_model(self.config, family, Mock())
+            expected = [(Path(root).resolve(), slot) for slot, roots in enumerate(split.model_folders(self.config))
+                        for root in roots]
+            self.assertEqual([call.args[:2] for call in candidates.call_args_list], expected * 2)
+            candidates.reset_mock()
+            _, installed, path = downloads.model_file(self.config, family, 1)
+            self.assertEqual(installed, downloads.CATALOG[family][1].filename)
+            self.assertTrue(path.is_file())
+            self.assertEqual([call.args[:2] for call in candidates.call_args_list],
+                             [(root, 1) for root in self.config.paths_text_encoders])
 
     def test_copy_during_checkpoint_transfer_skips_encoder(self):
         family = sd_cpp.FLUX_KLEIN

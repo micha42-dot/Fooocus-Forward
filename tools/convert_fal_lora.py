@@ -27,7 +27,7 @@ def main() -> int:
     target = args.output or args.source.with_name(args.source.stem + SDCPP_SUFFIX + args.source.suffix)
     try:
         report = convert(args.source, target)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f'Konvertierung fehlgeschlagen: {error}')
         return 1
     print(f'Schluessel umbenannt ({FAL_PREFIX} -> {CPP_PREFIX}): {report["mapped"]}')
@@ -36,10 +36,10 @@ def main() -> int:
         preview = ', '.join(report['unmapped'][:5])
         print(f'  Ohne fal-Präfix unverändert gelassen: {len(report["unmapped"])} ({preview}'
               + (' ...' if len(report['unmapped']) > 5 else '') + ')')
-    print(f'Geschrieben: {target}')
     if not report['mapped']:
         print('Hinweis: Keine fal-PEFT-Schluessel gefunden. Die Datei nutzt vermutlich ein anderes Format.')
         return 1
+    print(f'Geschrieben: {target}')
     print('In Fooocus die konvertierte Datei im passenden Split-Backend auswählen '
           '(oder Advanced → fal.ai LoRA Converter benutzen).')
     return 0

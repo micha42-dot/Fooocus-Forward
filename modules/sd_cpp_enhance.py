@@ -125,3 +125,4 @@ def process(job, operations, image, model_folder, run, show_mask, release, edit_
             else:
                 edit = inpaint(image, mask, stage.strength, field, disable_initial=stage.disable_initial)
             image = run(edit, (stage.prompt, stage.negative), index, number, len(masks), separate)
+    return image

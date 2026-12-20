@@ -17,6 +17,14 @@ class TestUtils(unittest.TestCase):
             warn.assert_called_once()
             self.assertIn('portrait', warn.call_args.args[0])
 
+    def test_inline_loras_share_a_single_pass_and_keep_ambiguous_names_separate(self):
+        files = ['A/portrait.safetensors', r'B\portrait.safetensors', 'portrait.safetensors', 'skin.v2.safetensors']
+        prompt = 'fox, <lora:portrait:1>, <lora:./portrait:0.3>, <lora:B/portrait:0.5>, <lora:skin.v2:-1>'
+        warn = Mock()
+        result = util.parse_lora_references_from_prompt(prompt, [], lora_filenames=iter(files), warn=warn)
+        self.assertEqual(result, ([(files[2], .3), (files[1], .5), (files[3], -1.)], 'fox'))
+        warn.assert_called_once()
+
     def test_inline_lora_relative_paths_and_extensions(self):
         files = ['A/portrait.safetensors', r'B\portrait.safetensors', 'portrait.safetensors',
                  'C/unique.v2.safetensors', 'C/other.ckpt', 'C/other.safetensors']

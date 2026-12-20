@@ -1085,11 +1085,14 @@ def worker(queue):
         has_prompt = bool(prompt)
         extra_positive_prompts = prompts[1:] if len(prompts) > 1 else []
         extra_negative_prompts = negative_prompts[1:] if len(negative_prompts) > 1 else []
-        filenames = modules.config.lora_filenames
-        if async_task.renderer in sd_cpp.SPLIT_BACKENDS:
-            from modules.sd_cpp_split import lora_choices
-            filenames = lora_choices(filenames, async_task.renderer)
-        lora_filenames = modules.util.remove_performance_lora(filenames, async_task.performance_selection)
+        # Only inline tags need the catalog. Keep prompt cleanup and menu LoRAs on both paths.
+        lora_filenames = None
+        if '<lora:' in prompt:
+            filenames = modules.config.lora_filenames
+            if async_task.renderer in sd_cpp.SPLIT_BACKENDS:
+                from modules.sd_cpp_split import lora_choices
+                filenames = lora_choices(filenames, async_task.renderer)
+            lora_filenames = modules.util.remove_performance_lora(filenames, async_task.performance_selection)
         loras, prompt = parse_lora_references_from_prompt(prompt, async_task.loras,
                                                           modules.config.default_max_lora_number,
                                                           lora_filenames=lora_filenames, warn=async_task.warn)
@@ -1823,8 +1826,6 @@ def worker(queue):
                 else:
                     expand_cpp_prompts(job, tasks)
                     pipeline.release_models()
-            if not edit.direct and '<lora:' in positive:
-                sd_cpp.check_inline_loras(positive, modules.config.lora_filenames, loras)
             steps = job.performance_selection.steps_uov() if edit.upscale else job.original_steps
             if request.split_backend:
                 steps = request.steps
@@ -1834,13 +1835,10 @@ def worker(queue):
                 steps, loras = 0, []
             else:
                 task['strength'] = edit.strength
+                sd_cpp.check_loras(positive, getattr(modules.config, 'lora_filenames', ()), loras,
+                                   request.split_backend)
             adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
-            if request.split_backend:
-                from modules.sd_cpp_split import lora_choices
-                available = lora_choices(modules.config.lora_filenames, request.split_backend)
-                if any(name not in available for name, _ in loras):
-                    raise sd_cpp.BackendError('Select a LoRA for this Enhance model family.')
-            elif adapters:
+            if adapters and not request.split_backend:
                 from modules.sd_cpp_loras import route
                 loras, adapters, _ = route(loras, adapters, request.sd1, None, job.warn)
             current = replace(request, prompt='\n'.join(task['positive']), negative='\n'.join(task['negative']),
@@ -1997,16 +1995,10 @@ def worker(queue):
         expansion = None
         if async_task.cpp_expansion and not upload and (edit is None or not edit.direct):
             expansion = expand_cpp_prompts(async_task, tasks)
-        available_loras = getattr(modules.config, 'lora_filenames', ())
-        if split_backend:
-            from modules.sd_cpp_split import LORA_FOLDERS, lora_choices
-            available_loras = lora_choices(available_loras, split_backend)
-            if not (edit and edit.direct) and any(name not in available_loras for name, _ in loras):
-                raise sd_cpp.BackendError(f'Select compatible LoRAs from models/loras/{LORA_FOLDERS[split_backend]}.')
         if edit is not None and edit.direct:
             loras = []
-        elif '<lora:' in async_task.prompt:
-            sd_cpp.check_inline_loras(async_task.prompt, available_loras, loras)
+        else:
+            sd_cpp.check_loras(async_task.prompt, getattr(modules.config, 'lora_filenames', ()), loras, split_backend)
         adapters = sd_cpp.resolve_loras(loras, modules.config.paths_loras)
         refiner_loras = ()
         if adapters and not split_backend:

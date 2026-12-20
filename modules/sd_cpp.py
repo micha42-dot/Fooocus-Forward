@@ -230,19 +230,33 @@ def resolve_vae(name, folder):
     return path
 
 
+def check_loras(prompt, filenames, loras, split_backend=None):
+    """Use the same family for menu selections and inline tags, including Enhance."""
+    inline = '<lora:' in prompt
+    if split_backend and (loras or inline):
+        from modules.sd_cpp_split import LORA_FOLDERS, lora_choices
+        filenames = lora_choices(filenames, split_backend)
+        if any(name not in filenames for name, _ in loras):
+            raise BackendError(f'Select compatible LoRAs from models/loras/{LORA_FOLDERS[split_backend]}.')
+    if inline:
+        check_inline_loras(prompt, filenames, loras)
+
+
 def check_inline_loras(prompt, filenames, loras):
     """The native parser removes unresolved tags. Don't silently run without them."""
-    from modules.util import LORAS_PROMPT_PATTERN, resolve_lora_reference
+    from modules.util import LORAS_PROMPT_PATTERN, resolve_lora_references
 
     selected = {name for name, _ in loras}
-    for _, reference, _ in LORAS_PROMPT_PATTERN.findall(prompt):
-        name = resolve_lora_reference(reference, filenames, warn=lambda _: None)
-        if name not in selected:
-            raise BackendError('LoRA not selected. Check its relative path and the number of available LoRA slots.')
+    names = (name for _, name, _ in LORAS_PROMPT_PATTERN.findall(prompt))
+    resolved = resolve_lora_references(names, filenames, warn=lambda _: None)
+    if any(name not in selected for name in resolved.values()):
+        raise BackendError('LoRA not selected. Check its relative path and the number of available LoRA slots.')
 
 
 def resolve_loras(loras, folders):
     """Resolve Fooocus selections in configured folder order, before releasing the model."""
+    if not loras:
+        return ()
     from modules.model_signature import file_signature
     from modules.sd_cpp_loras import inspect_lora
 

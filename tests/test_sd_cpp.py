@@ -2,6 +2,7 @@
 
 import ast
 import json
+from importlib.util import find_spec
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -16,10 +17,13 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from safetensors.numpy import save_file
-import torch
 
 from modules import flags, sd_cpp
 from modules.composition import active_boxes, parse_composition
+
+
+requires_cv2 = unittest.skipUnless(find_spec('cv2'), 'OpenCV is required for pixel editing')
+requires_torch = unittest.skipUnless(find_spec('torch'), 'PyTorch is required for this reference test')
 
 
 class TestSDCpp(unittest.TestCase):
@@ -139,7 +143,7 @@ class TestSDCpp(unittest.TestCase):
                 sd_cpp.render(sys.executable, self.request, lambda: True, Mock())
             popen.assert_not_called()
 
-    def test_cpp_samplers_and_custom_sdxl_schedules(self):
+    def test_cpp_sampler_mapping_and_limits(self):
         self.assertEqual(len(set(sd_cpp.SAMPLERS.values())), 21)
         for sampler, name in sd_cpp.SAMPLERS.items():
             args = replace(self.request, sampler=sampler).arguments()
@@ -151,6 +155,9 @@ class TestSDCpp(unittest.TestCase):
         with self.assertRaisesRegex(sd_cpp.BackendError, 'Turbo'):
             replace(self.request, scheduler='turbo', steps=11).arguments()
 
+    @requires_torch
+    def test_custom_sdxl_schedules(self):
+        import torch
         # Standard Fooocus SDXL noise table, sampled at the original training timesteps.
         betas = torch.linspace(.00085 ** .5, .012 ** .5, 1000, dtype=torch.float64).square()
         alphas = (1 - betas).cumprod(0)
@@ -525,6 +532,12 @@ runpy.run_path('test_vulkan.py')
         config = SimpleNamespace(paths_checkpoints=[self.root], paths_loras=[self.root], default_black_out_nsfw=False)
         from modules.util import HWC3, erode_or_dilate, resample_image
         config.path_upscale_models = config.path_vae = config.path_fooocus_expansion = self.root
+        # These tests mock the renderer. Keep worker decorators callable on CPU-only test hosts.
+        if find_spec('torch'):
+            import torch
+        else:
+            torch = SimpleNamespace(no_grad=lambda: lambda fn: fn, inference_mode=lambda: lambda fn: fn,
+                                    cuda=SimpleNamespace(is_available=lambda: False, OutOfMemoryError=MemoryError))
         env = dict(torch=torch, sd_cpp=sd_cpp, flags=flags, Performance=flags.Performance, time=time,
                    np=np, HWC3=HWC3, erode_or_dilate=erode_or_dilate, resample_image=resample_image,
                    handler=Mock(), pipeline=Mock(), performance_metrics=Mock(), apply_patch_settings=Mock(),
@@ -549,7 +562,9 @@ runpy.run_path('test_vulkan.py')
         catalog.start()
         self.addCleanup(catalog.stop)
 
+    @requires_torch
     def test_cpp_image_prompt_and_face_use_local_adapters_with_independent_stops(self):
+        import torch
         self.mock_reference_catalog()
         from modules import sd_cpp_ip
         from PIL import Image
@@ -605,6 +620,8 @@ runpy.run_path('test_vulkan.py')
         with self.assertRaisesRegex(sd_cpp.BackendError, 'Mixing'):
             replace(request, init_image=np.zeros((80, 64, 3), np.uint8)).arguments()
 
+    @requires_cv2
+    @requires_torch
     def test_cpp_image_prompt_checks_local_files_and_uses_native_crop(self):
         from modules import sd_cpp_ip
 
@@ -634,6 +651,7 @@ runpy.run_path('test_vulkan.py')
             with self.assertRaises(sd_cpp.BackendError):
                 sd_cpp_ip.prepare(job, config)
 
+    @requires_cv2
     def test_cpp_image_prompt_worker_accepts_empty_prompt_and_resets_references_for_enhance(self):
         env, job, tasks = self.worker_fixture()
         del tasks[1:]
@@ -667,7 +685,9 @@ runpy.run_path('test_vulkan.py')
             self.assertEqual(min(int(fraction * schedule) + 1, schedule), 30)
             self.assertEqual(req.sampling_steps, 30)
 
+    @requires_torch
     def test_fooocus_inpaint_uses_local_head_and_indexes_zip_without_copy(self):
+        import torch
         from modules.sd_cpp_inpaint import Inpaint
         import json
 
@@ -706,6 +726,8 @@ runpy.run_path('test_vulkan.py')
         with self.assertRaises(sd_cpp.BackendError):
             task.prepare(folder)
 
+    @requires_cv2
+    @requires_torch
     def test_extended_outpaint_reuses_original_worker_and_restores_protected_pixels(self):
         env, job, _ = self.worker_fixture()
         env['args_manager'].args.sd_cpp_inpaint = 'fooocus-cli.exe'
@@ -732,6 +754,8 @@ runpy.run_path('test_vulkan.py')
         with self.assertRaisesRegex(sd_cpp.BackendError, 'Missing local'):
             env['prepare_cpp_edit'](job)
 
+    @requires_cv2
+    @requires_torch
     def test_companion_outpaint_matches_sky_and_keeps_brush_and_corners(self):
         from modules.sd_cpp_inpaint import prepare_edit
 
@@ -751,6 +775,8 @@ runpy.run_path('test_vulkan.py')
             self.assertLessEqual(np.abs(corner - image[0, 0].astype(int)).max(), 1)
         np.testing.assert_array_equal(result[top+32:-bottom-32, left+32:-right-112], image[32:-32, 32:-112])
 
+    @requires_cv2
+    @requires_torch
     def test_companion_outpaint_handles_partial_crop_and_plain_inpaint_unchanged(self):
         from modules.sd_cpp_inpaint import prepare_edit
 
@@ -775,6 +801,8 @@ runpy.run_path('test_vulkan.py')
         fixture.start()
         self.addCleanup(fixture.stop)
 
+    @requires_cv2
+    @requires_torch
     def test_companion_large_outpaint_local_upscale_and_fallback(self):
         from modules.sd_cpp_inpaint import prepare_edit
 
@@ -804,6 +832,7 @@ runpy.run_path('test_vulkan.py')
             self.assertTrue(np.all(edit.finish(pixels) == 110))
             warn.assert_called_once()
 
+    @requires_cv2
     def test_companion_matches_scaled_color_transition_without_flattening_gradient(self):
         from modules.sd_cpp_images import _match_outpaint_edges
 
@@ -817,6 +846,8 @@ runpy.run_path('test_vulkan.py')
         self.assertLess(error[:, 224:352].mean(), .5)
         self.assertLess(error[:, 352:].mean(), .5)
 
+    @requires_cv2
+    @requires_torch
     def test_large_companion_outpaint_generates_both_sides_against_source(self):
         from modules.sd_cpp_inpaint import prepare_edit
 
@@ -895,6 +926,8 @@ runpy.run_path('test_vulkan.py')
         self.assertFalse(list(_side_crops((3240, 6912), ((600, 0), (0, 1296)))))
         self.assertFalse(list(_side_crops((512, 2048), ((0, 0), (0, 384)))))
 
+    @requires_cv2
+    @requires_torch
     def test_companion_preview_shows_each_actual_side_mask(self):
         env, job, _ = self.worker_fixture()
         env['args_manager'].args.sd_cpp_inpaint = 'fooocus-cli.exe'
@@ -915,6 +948,8 @@ runpy.run_path('test_vulkan.py')
             self.assertTrue(np.all(mask[0] == (255 if offset == 0 else 0)))
             self.assertTrue(np.all(mask[-1] == (0 if offset == 0 else 255)))
 
+    @requires_cv2
+    @requires_torch
     def test_extended_enhance_uses_stage_engine_and_does_not_inherit_initial_mask(self):
         from modules import sd_cpp_enhance
         env, job, tasks = self.worker_fixture()
@@ -975,6 +1010,8 @@ runpy.run_path('test_vulkan.py')
             with self.assertRaises(sd_cpp.BackendError):
                 replace(req, **change).arguments()
 
+    @requires_cv2
+    @requires_torch
     def test_inpaint_composites_only_requested_pixels_and_saves_original_dimensions(self):
         env, job, tasks = self.worker_fixture()
         job.renderer, job.input_image_checkbox, job.current_tab = sd_cpp.SD_CPP, True, 'inpaint'
@@ -1008,6 +1045,8 @@ runpy.run_path('test_vulkan.py')
         _, inverted = env['read_inpaint_input'](job)
         self.assertEqual((inverted[30, 50], inverted[0, 0]), (0, 255))
 
+    @requires_cv2
+    @requires_torch
     def test_small_inpaint_mask_retains_surroundings_and_initial_content(self):
         from modules import sd_cpp_images
         source = np.full((61, 93, 3), 34, np.uint8)
@@ -1032,6 +1071,8 @@ runpy.run_path('test_vulkan.py')
         first = np.flatnonzero(edit.mask[-1])[0]
         self.assertFalse((edit.image[-1, first] == 127).all())
 
+    @requires_cv2
+    @requires_torch
     def test_inpaint_compensates_shared_vae_cast_without_changing_protected_pixels(self):
         from modules import sd_cpp_images
 
@@ -1045,6 +1086,7 @@ runpy.run_path('test_vulkan.py')
         self.assertTrue((output[420:480, 420:480] == 135).all())
         np.testing.assert_array_equal(output[mask == 0], image[mask == 0])
 
+    @requires_cv2
     def test_large_outpaint_renders_only_affected_regions_with_context(self):
         from modules import sd_cpp_images
 
@@ -1077,6 +1119,7 @@ runpy.run_path('test_vulkan.py')
         with self.assertRaises(sd_cpp.Cancelled):
             edit.render_tiles(request, draw, lambda: True)
 
+    @requires_cv2
     def test_outpaint_detects_displaced_color_seam_without_flattening_textures(self):
         from modules import sd_cpp_images
 
@@ -1094,6 +1137,8 @@ runpy.run_path('test_vulkan.py')
         sd_cpp_images._level_outer_step(band, edge, 0, band.shape[1], 32)
         np.testing.assert_array_equal(band, before)
 
+    @requires_cv2
+    @requires_torch
     def test_outpaint_all_sides_keep_center_with_odd_dimensions(self):
         env, job, _ = self.worker_fixture()
         job.current_tab = 'inpaint'
@@ -1115,6 +1160,7 @@ runpy.run_path('test_vulkan.py')
         self.assertTrue(np.all(result[0] == 199))
         self.assertTrue(np.all(result[:, -1] == 199))
 
+    @requires_cv2
     def test_outpaint_fades_color_steps_at_each_join_including_corners(self):
         from modules import sd_cpp_images
 
@@ -1139,6 +1185,7 @@ runpy.run_path('test_vulkan.py')
                     self.assertLessEqual(np.abs(edge[:, :2].astype(int) - 120).max(), 1)
                     self.assertLess(np.abs(edge[:, 2].astype(int) - 120).max(), 20)
 
+    @requires_cv2
     def test_outpaint_matches_a_gradual_cast_across_the_extension_and_keeps_sky_gradient(self):
         from modules import sd_cpp_images
 
@@ -1156,6 +1203,7 @@ runpy.run_path('test_vulkan.py')
         self.assertLess(error[top - 8:top + 8].mean(), 1.)
         np.testing.assert_array_equal(result[top + edit.overlap:], sky[top + edit.overlap:])
 
+    @requires_cv2
     def test_outpaint_does_not_spread_a_thin_line_of_color_to_the_far_edge(self):
         from modules import sd_cpp_images
 
@@ -1165,6 +1213,7 @@ runpy.run_path('test_vulkan.py')
         painted[120 - edit.overlap] = [180, 90, 65]
         np.testing.assert_array_equal(edit.finish(painted), painted)
 
+    @requires_cv2
     def test_outpaint_corrects_local_casts_preserving_texture_and_painted_regions(self):
         from modules import sd_cpp_images
 
@@ -1191,6 +1240,7 @@ runpy.run_path('test_vulkan.py')
         work_row = int(hidden_row * edit.mask.shape[0] / edit.original.shape[0])
         self.assertEqual(edit.mask[work_row, 0], 255)
 
+    @requires_cv2
     def test_outpaint_uses_reflected_context_and_skips_styles_for_empty_prompt(self):
         env, job, tasks = self.worker_fixture()
         job.renderer, job.input_image_checkbox, job.current_tab = sd_cpp.SD_CPP, True, 'inpaint'
@@ -1218,6 +1268,7 @@ runpy.run_path('test_vulkan.py')
         self.assertEqual(result.shape, (120, 260, 3))
         np.testing.assert_array_equal(result[:, 64:], image[:, 4:])
 
+    @requires_cv2
     def test_variation_upscale_and_tiled_detail(self):
         env, job, _ = self.worker_fixture()
         job.current_tab = 'uov'
@@ -1252,6 +1303,8 @@ runpy.run_path('test_vulkan.py')
         with self.assertRaises(sd_cpp.Cancelled):
             edit.render_tiles(edit.request(self.request), draw, lambda: True)
 
+    @requires_cv2
+    @requires_torch
     def test_enhance_upload_runs_objects_sequentially_then_variation(self):
         from modules import sd_cpp_enhance
         env, job, tasks = self.worker_fixture()
@@ -1440,6 +1493,7 @@ runpy.run_path('test_vulkan.py')
         self.assertFalse(job.last_stop)
         self.assertTrue(job.interrupted)
 
+    @requires_cv2
     def test_small_upscale_saves_at_requested_factor(self):
         env, job, _ = self.worker_fixture()
         job.current_tab = 'uov'
@@ -1450,6 +1504,7 @@ runpy.run_path('test_vulkan.py')
             self.assertEqual(edit.output_shape, expected)
             self.assertEqual(edit.finish(edit.image).shape[:2], expected)
 
+    @requires_cv2
     def test_fast_uses_only_existing_upscaler_and_no_diffusion(self):
         env, job, tasks = self.worker_fixture()
         job.renderer, job.current_tab, job.input_image_checkbox = sd_cpp.SD_CPP, 'uov', True

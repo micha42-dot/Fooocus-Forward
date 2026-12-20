@@ -331,25 +331,48 @@ def is_json(data: str) -> bool:
     return True
 
 
-def resolve_lora_reference(lora_name, filenames: List[str], warn=print) -> str | None:
-    """Resolve only installed names, accepting either slash in relative paths."""
-    reference = lora_name.strip().replace('\\', '/')
-    qualified = '/' in reference
-    # An explicit ./ selects a file in the LoRA root.
-    reference = os.path.normcase(reference.removeprefix('./'))
-    matches = []
+def resolve_lora_references(names, filenames, warn=print):
+    """Match all tags in one catalog pass, keeping explicit paths separate from bare names."""
+    paths, leaves, requests = {}, {}, {}
+    for name in names:
+        reference = name.strip().replace('\\', '/')
+        # An explicit ./ selects a file in the LoRA root.
+        table = paths if '/' in reference else leaves
+        key = os.path.normcase(reference.removeprefix('./'))
+        requests[name] = table.setdefault(key, [])
+    if not requests:
+        return {}
+
     for filename in filenames:
-        candidate = filename.replace('\\', '/')
-        if not qualified:
-            candidate = candidate.rsplit('/', 1)[-1]
-        candidate = os.path.normcase(candidate)
-        if reference in (candidate, os.path.splitext(candidate)[0]):
-            matches.append(filename)
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        warn(f'Skipped ambiguous LoRA "{lora_name}". Specify its relative path or select it in the LoRA menu.')
-    return None
+        path = filename.replace('\\', '/')
+        if not paths:
+            path = path.rpartition('/')[2]
+        path = os.path.normcase(path)
+        leaf = path.rpartition(os.sep)[2] if paths else path
+        if path in paths:
+            paths[path].append(filename)
+        if leaf in leaves:
+            leaves[leaf].append(filename)
+        # Match splitext's treatment of leading dots, without constructing a Path for each entry.
+        stem, dot, extension = leaf.rpartition('.')
+        if dot and stem.lstrip('.'):
+            if stem in leaves:
+                leaves[stem].append(filename)
+            if paths:
+                qualified = path[:-(len(extension) + 1)]
+                if qualified in paths:
+                    paths[qualified].append(filename)
+
+    resolved = {}
+    for name, matches in requests.items():
+        resolved[name] = matches[0] if len(matches) == 1 else None
+        if len(matches) > 1:
+            warn(f'Skipped ambiguous LoRA "{name}". Specify its relative path or select it in the LoRA menu.')
+    return resolved
+
+
+def resolve_lora_reference(lora_name, filenames: List[str], warn=print) -> str | None:
+    return resolve_lora_references((lora_name,), filenames, warn)[lora_name]
 
 
 def get_enabled_loras(loras: list, remove_none=True) -> list:
@@ -369,16 +392,14 @@ def parse_lora_references_from_prompt(prompt: str, loras: List[Tuple[AnyStr, flo
     prompt_without_loras = ''
     cleaned_prompt = ''
 
-    for token in prompt.split(','):
-        matches = LORAS_PROMPT_PATTERN.findall(token)
-
-        if len(matches) == 0:
-            prompt_without_loras += token + ', '
-            continue
+    tokens = prompt.split(',')
+    groups = [LORAS_PROMPT_PATTERN.findall(token) for token in tokens]
+    if not skip_file_check:
+        names = (name for group in groups for _, name, _ in group)
+        resolved = resolve_lora_references(names, lora_filenames, warn)
+    for token, matches in zip(tokens, groups):
         for match in matches:
-            lora_name = match[1] + '.safetensors'
-            if not skip_file_check:
-                lora_name = resolve_lora_reference(match[1], lora_filenames, warn)
+            lora_name = match[1] + '.safetensors' if skip_file_check else resolved[match[1]]
             if lora_name is not None:
                 found_loras.append((lora_name, float(match[2])))
             token = token.replace(match[0], '')
@@ -409,19 +430,10 @@ def parse_lora_references_from_prompt(prompt: str, loras: List[Tuple[AnyStr, flo
 
 
 def remove_performance_lora(filenames: list, performance: Performance | None):
-    loras_without_performance = filenames.copy()
-
-    if performance is None:
-        return loras_without_performance
-
-    performance_lora = performance.lora_filename()
-
-    for filename in filenames:
-        path = Path(filename)
-        if performance_lora == path.name:
-            loras_without_performance.remove(filename)
-
-    return loras_without_performance
+    excluded = performance.lora_filename() if performance is not None else None
+    if not excluded:
+        return filenames.copy()
+    return [name for name in filenames if os.fspath(name).replace('\\', '/').rpartition('/')[2] != excluded]
 
 
 def cleanup_prompt(prompt):

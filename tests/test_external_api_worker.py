@@ -53,6 +53,30 @@ class TestExternalAPIWorker(unittest.TestCase):
                                clip_skip=2, cfg_scale=4, warn=Mock())
         return env, task
 
+    def test_split_prompt_skips_unused_catalog_and_checks_only_its_own_family(self):
+        from modules import config, sd_cpp, sd_cpp_split as split
+        env, task = self.prompt_worker()
+        task.renderer = sd_cpp.FLUX3_KLEIN
+        files = [str(Path(folder) / 'fine.safetensors') for folder in ('FLUX.3', 'SDXL')]
+        task.loras = [(files[0], .7)]
+        prepare = env['prepare_prompt_tasks']
+        with patch.object(config, 'lora_filenames', files), patch.object(
+                split, 'lora_choices', wraps=split.lora_choices) as choices:
+            _, selected, _ = prepare(task, 'tree, , sky', '', 1, False, False)
+            self.assertEqual(selected, task.loras)
+            sd_cpp.check_loras('tree', files, [], task.renderer)
+            choices.assert_not_called()
+            sd_cpp.check_loras('tree', files, selected, task.renderer)
+            task.loras = []
+            inline = 'tree, <lora:fine:0.6>'
+            _, selected, _ = prepare(task, inline, '', 1, False, False)
+            self.assertEqual(selected, [(files[0], .6)])
+            sd_cpp.check_loras(inline, files, selected, task.renderer)
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.check_loras('tree', files, [(files[1], .6)], task.renderer)
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp.check_loras(inline, files, [], task.renderer)
+
     def test_enhance_uses_source_seed_array_position_and_style_after_skip(self):
         import inspect
 

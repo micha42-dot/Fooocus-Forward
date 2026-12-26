@@ -39,15 +39,15 @@ def main(argv) -> int:
         print('Usage: python convert_ckpt_standalone.py "model.ckpt"')
         return 2
     source = Path(argv[1])
-    if source.suffix.lower() == '.safetensors':
-        print('Already in safetensors format. Nothing to convert.')
-        return 0
-    if source.suffix.lower() not in PICKLE_SUFFIXES:
+    if source.suffix.lower() not in PICKLE_SUFFIXES and source.suffix.lower() != '.safetensors':
         print(f"'{source.name}' is not a .ckpt, .pt, .pth or .bin file.")
         return 2
     if not source.is_file():
         print(f'File not found: {source}')
         return 1
+    if source.suffix.lower() == '.safetensors':
+        print('Already in safetensors format. Nothing to convert.')
+        return 0
     target = source.with_suffix('.safetensors')
     if target.exists() or target.is_symlink():
         print(f'Output already exists: {target}. Nothing was overwritten.')
@@ -62,7 +62,13 @@ def main(argv) -> int:
             import inspect
             if 'mmap' in inspect.signature(torch.load).parameters:
                 options['mmap'] = True
-        data = torch.load(str(source), map_location='cpu', weights_only=True, **options)
+        try:
+            data = torch.load(str(source), map_location='cpu', weights_only=True, **options)
+        except RuntimeError as error:
+            # Some legacy ZIP pickles reject demand paging even on newer torch.
+            if not options.get('mmap') or 'mmap' not in str(error).lower():
+                raise
+            data = torch.load(str(source), map_location='cpu', weights_only=True)
         cleaned = prepare(data)
         del data
         if not cleaned:

@@ -93,6 +93,9 @@ SD_REFERENCE_FILES = (
         IP_ADAPTER_REPO, IP_ADAPTER_REVISION, 'models/ip-adapter-plus_sd15.safetensors',
         98183288, 'a1c250be40455cc61a43da1201ec3f1edaea71214865fb47f57927e06cbe4996')),
 )
+# Same-format names used by existing Fooocus installations. They must satisfy
+# the primary asset's integrity check just like the primary filename.
+REFERENCE_ALIASES = {'clip_vision_h.safetensors': 'clip_vision_vit_h.safetensors'}
 
 CATALOG = {
     sd_cpp.FLUX_KLEIN: (
@@ -225,7 +228,7 @@ COMMUNITY = (
         Download('conradlocke/krea2-identity-edit', 'f33b26291c640e8ec50b0da420bfee3c9a660daa',
                  KREA_IDENTITY_LORA, 1828256432,
                  '89fe1ebdc6e9d0399d161103f7696adfd71ce613696aeac5962aa7f20e163ff6'),
-        'Select this LoRA and use Image Prompt with the subject last and an optional scene first. Requires CPP 1265.',
+        'Select this LoRA and use Image Prompt with the subject last and an optional scene first. Requires CPP 1265 or 1307.',
         KREA_IDENTITY_LORA,
     ),
     CommunityAsset(
@@ -310,12 +313,30 @@ def verified(path, asset):
 def installed_asset(target, asset):
     if verified(target, asset):
         return target
-    legacy = os.environ.get('FOOOCUS_CPP_LEGACY_ASSETS')
-    if legacy:
-        path = Path(legacy) / target.name
+    for folder in os.environ.get('FOOOCUS_CPP_LEGACY_ASSETS', '').split(os.pathsep):
+        if not folder:
+            continue
+        path = Path(folder) / target.name
         if not path.is_symlink() and verified(path, asset):
             return path
     return None
+
+
+def installed_alternative(path, asset):
+    """Verify same-format aliases; retain explicit legacy-format support.
+
+    A renamed .safetensors file is still the catalog asset and must match its
+    size and SHA-256. Older .bin adapters use a different serialization and
+    therefore cannot be checked against the .safetensors catalog digest.
+    """
+    path = Path(path)
+    if path.suffix.lower() == Path(asset.filename).suffix.lower():
+        return installed_asset(path, asset)
+    try:
+        stat = path.stat()
+        return path if S_ISREG(stat.st_mode) and stat.st_size else None
+    except OSError:
+        return None
 
 
 def compatible_assets(slot, backend):
@@ -360,32 +381,35 @@ def model_target(config, backend, slot):
     return _target(sd_cpp_split.model_folders(config)[slot][0], relative)
 
 
-def encoder_location(config, asset):
-    """Match this particular quantization, including renamed copies in shared libraries."""
-    target = _target(config.paths_text_encoders[0], asset.filename)
-    for folder in config.paths_text_encoders:
-        root = Path(folder).resolve()
-        for candidate in root.rglob('*'):
-            if candidate.suffix.lower() != '.gguf':
-                continue
+def _catalog_location(folders, asset, relative):
+    """Prefer standard paths, then look for verified renamed or nested copies."""
+    target = _target(folders[0], relative)
+    roots = dict.fromkeys(Path(folder).resolve() for folder in folders)
+    for name in dict.fromkeys((Path(relative), Path(asset.filename))):
+        for root in roots:
+            path = _target(root, name)
+            if verified(path, asset):
+                return target, path
+    suffix = Path(asset.filename).suffix.lower()
+    for root in roots:
+        for entry in sd_cpp_split.weight_entries(root, suffix):
             try:
-                path = candidate.resolve()
-                if not path.is_relative_to(root) or path.suffix.lower() != '.gguf':
+                if entry.stat().st_size != asset.size:
                     continue
-                if verified(path, asset):
+                path = Path(entry.path).resolve()
+                if path.is_relative_to(root) and path.suffix.lower() == suffix and verified(path, asset):
                     return target, path
             except (OSError, RuntimeError):
                 continue
     return target, None
 
 
+def encoder_location(config, asset):
+    return _catalog_location(config.paths_text_encoders, asset, asset.filename)
+
+
 def checkpoint_location(config, family, asset):
-    relative = Path(family) / asset.filename
-    target = _target(config.paths_checkpoints[0], relative)
-    candidates = [_target(root, relative) for root in config.paths_checkpoints]
-    candidates.extend(_target(root, asset.filename) for root in config.paths_checkpoints)
-    existing = next((path for path in candidates if verified(path, asset)), None)
-    return target, existing
+    return _catalog_location(config.paths_checkpoints, asset, Path(family) / asset.filename)
 
 
 def reference_asset_location(config, folder, filename):
@@ -395,9 +419,7 @@ def reference_asset_location(config, folder, filename):
     asset = next(asset for kind, name, asset in SD_REFERENCE_FILES if (kind, name) == (folder, filename))
     existing = installed_asset(target, asset)
     if existing is None:
-        alternative = _target(root, alternate)
-        if alternative.is_file() and alternative.stat().st_size:
-            existing = alternative
+        existing = installed_alternative(_target(root, alternate), asset)
     return target, existing
 
 
@@ -411,14 +433,7 @@ def seedvr_location(config, slot):
     folders = sd_cpp_split.model_folders(config)
     roots = folders[0 if slot == 0 else 2]
     asset = SEEDVR_FILES[slot]
-    subdir = Path('SeedVR2') / asset.filename
-    target = _target(roots[0], subdir)
-    for root in roots:
-        for relative in (subdir, asset.filename):
-            path = _target(root, relative)
-            if verified(path, asset):
-                return target, path
-    return target, None
+    return _catalog_location(roots, asset, Path('SeedVR2') / asset.filename)
 
 
 def model_file(config, backend, slot, index=None):
@@ -564,12 +579,12 @@ def upscaler_target(config):
 
 def installed_upscaler(folder):
     target = _target(folder, FOOOCUS_UPSCALER.filename)
-    return target if verified(target, FOOOCUS_UPSCALER) else None
+    return installed_asset(target, FOOOCUS_UPSCALER)
 
 
 def download_upscaler(config, progress):
     target = upscaler_target(config)
-    if verified(target, FOOOCUS_UPSCALER):
+    if installed_asset(target, FOOOCUS_UPSCALER) is not None:
         progress(1., 'Ready')
         return
     _download_assets([(FOOOCUS_UPSCALER, target)], progress)

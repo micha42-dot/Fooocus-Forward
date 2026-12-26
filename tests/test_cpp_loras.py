@@ -137,3 +137,12 @@ class TestRoute(unittest.TestCase):
         with self.assertRaises(BackendError):
             route([('missing.safetensors', 1.)], [(missing, 1.)],
                   sd1=False, refiner=None, warn=self.warn)
+
+    def test_specific_lora_errors_are_not_wrapped_as_generic_header_errors(self):
+        path = Path('broken.safetensors')
+        with patch.object(sd_cpp_loras, 'file_signature', return_value=(0, 0, 0)):
+            with patch.object(sd_cpp_loras, 'inspect_lora',
+                              side_effect=BackendError('Expected a LoRA adapter.')):
+                with self.assertRaisesRegex(BackendError, '^Expected a LoRA adapter'):
+                    route([('broken.safetensors', 1.)], [(path, 1.)],
+                          sd1=False, refiner=None, warn=self.warn)

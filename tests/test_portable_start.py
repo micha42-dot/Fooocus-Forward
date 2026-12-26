@@ -79,6 +79,68 @@ assert label == 'cuda-mmap-cuda-1247', label
                 self.assertEqual(Path(data['path_' + name]), root / name)
                 self.assertTrue((root / name).is_dir())
 
+    def test_shared_library_takes_priority_over_host_config_and_reads_it_once(self):
+        import json
+        root = self.root / 'primary'
+        root.mkdir()
+        second = self.root / 'secondary'
+        (second / 'checkpoints').mkdir(parents=True)
+        (self.root / 'Modellordner.txt').write_text(f'{root}\n{second}', encoding='utf-8')
+        host = self.root / 'host models'
+        settings = {}
+        for folder in ('controlnet', 'clip_vision', 'upscale_models', 'vae', 'loras'):
+            (host / folder).mkdir(parents=True)
+            settings['path_' + folder] = str(host / folder)
+        host_config = self.root / 'Fooocus/config.txt'
+        host_config.write_text(json.dumps(settings), encoding='utf-8-sig')
+        (host / 'clip_vision/clip_vision_vit_h.safetensors').touch()
+        script = self.script().replace("runpy.run_path('test_cuda.py')", """
+import os
+from collections import Counter
+reads = Counter()
+launcher_root = Path.cwd().resolve()
+original = Path.read_text
+def read_text(path, *args, **kwargs):
+    if path.name == 'config.txt':
+        reads[path] += 1
+    return original(path, *args, **kwargs)
+Path.read_text = read_text
+runpy.run_path('test_cuda.py')
+assert reads and max(reads.values()) == 1, reads
+legacy = os.environ['FOOOCUS_CPP_LEGACY_ASSETS'].split(os.pathsep)
+for folder in ('controlnet', 'clip_vision', 'upscale_models'):
+    assert str(launcher_root / 'host models' / folder) in legacy, legacy
+""")
+        env = dict(os.environ, FOOOCUS_CPP_RUNTIME='cuda-1247', FOOOCUS_CPP_GRAPHS='', FOOOCUS_CPP_SPEED='')
+        result = subprocess.run([sys.executable, '-B', '-c', script], cwd=self.root,
+                                capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = self.root / 'Test-Konfiguration-CUDA.txt'
+        data = json.loads(config.read_text())
+        self.assertEqual(data['path_checkpoints'], [str(root / 'checkpoints'), str(second / 'checkpoints')])
+        self.assertEqual(data['path_loras'][:2], [str(root / 'loras'), str(host / 'loras')])
+        self.assertEqual(data['path_z_image_vae'][:2], [str(root / 'vae'), str(host / 'vae')])
+        for name in ('controlnet', 'clip_vision', 'upscale_models', 'vae'):
+            self.assertEqual(Path(data['path_' + name]), root / name)
+            self.assertTrue((root / name).is_dir())
+        (self.root / 'LoRA-Ordner.txt').write_text(str(host / 'loras'), encoding='utf-8')
+        result = self.start('cuda-1247')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(config.read_text())['path_loras'], [str(host / 'loras')])
+        self.assertEqual(json.loads(host_config.read_text(encoding='utf-8-sig')), settings)
+
+    def test_broken_portable_config_is_backed_up_before_launch(self):
+        import json
+        config = self.root / 'Test-Konfiguration-CUDA.txt'
+        original = b'{"default_sampler":\xff'
+        config.write_bytes(original)
+        result = self.start('cuda-1247')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Damaged config', result.stdout)
+        self.assertIn('default_sampler', json.loads(config.read_text()))
+        backups = list(self.root.glob(config.name + '.*.corrupted'))
+        self.assertEqual([p.read_bytes() for p in backups], [original])
+
     def test_split_model_root_without_sd_checkpoints(self):
         import json
         root = self.root / 'split weights'
@@ -109,7 +171,8 @@ assert label == 'cuda-mmap-cuda-1247', label
     def test_runtime_folder_is_explicit_and_labeled(self):
         result = self.start('cuda-1247')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('[CPP runtime] Using the pinned official build in cuda-1247.', result.stdout)
+        self.assertIn('[CPP runtime] Using custom runtime folder cuda-1247.', result.stdout)
+        self.assertIn('Benchmark: cuda-mmap-cuda-1247', result.stdout)
 
     def test_runtime_folder_rejects_traversal_and_graphs_conflict(self):
         result = self.start('../evil')
@@ -143,6 +206,55 @@ assert sys.argv[sys.argv.index('--performance-run-label')+1].endswith('{backend}
                     self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.start('cuda-1247').returncode, 0)
 
+    def test_1307_is_opt_in_checks_the_selected_dll_and_labels_autofit(self):
+        for backend in ('cuda', 'vulkan'):
+            for version in ('1265', '1307'):
+                folder = self.root / (backend + '-' + version)
+                folder.mkdir()
+                for name in ('sd-cli.exe', 'stable-diffusion.dll', 'stable-diffusion.cpp.txt', f'ggml-{backend}.dll'):
+                    (folder / name).touch()
+            env = dict(os.environ, FOOOCUS_CPP_RUNTIME='', FOOOCUS_CPP_GRAPHS='', FOOOCUS_CPP_SPEED='none',
+                       FOOOCUS_CPP_PLACEMENT='cpu', FOOOCUS_CPP_LORA_REUSE='0')
+            for extra, version, reported, cli_commit, expected in (
+                    ([], '1265', '7138cbe', '7138cbe', True),
+                    (['--cpp-1307', '--auto-fit'], '1307', '0a45f1e', '0a45f1e', True),
+                    (['--cpp-1307', '--check'], '1307', '7138cbe', '0a45f1e', False),
+                    (['--cpp-1307', '--check'], '1307', '0a45f1e', '7138cbe', False),
+                    (['--cpp-1307', '--cpp-1265'], '1307', '0a45f1e', '0a45f1e', False)):
+                with self.subTest(backend=backend, extra=extra, cli_commit=cli_commit):
+                    script = self.script().split('def probe(')[0] + f"""
+import os
+sys.argv = {['test_cuda.py', backend, *extra]!r}
+expected = Path({str(self.root)!r}) / '{backend}-{version}'
+def probe(command, **kwargs):
+    if '--check' in command:
+        assert Path(command[-2]) == expected / 'stable-diffusion.dll'
+        print('checked native helper')
+        return subprocess.CompletedProcess(command, 0, 'CPP C API: {reported}', '')
+    assert Path(command[0]) == expected / 'sd-cli.exe'
+    if '--version' in command:
+        return subprocess.CompletedProcess(command, 0, 'version unknown, commit {cli_commit}', '')
+    return subprocess.CompletedProcess(command, 0, 'CUDA0 fake\\nVulkan0 fake', '')
+subprocess.run = probe
+runpy.run_path('test_cuda.py')
+assert Path(sys.argv[sys.argv.index('--sd-cpp')+1]) == expected / 'sd-cli.exe'
+assert os.environ['FOOOCUS_CPP_RUNTIME_TAG'] == '{reported}'
+label = sys.argv[sys.argv.index('--performance-run-label')+1]
+assert label.endswith('{backend}-{version}'), label
+assert ('autofit' in label) == {('--auto-fit' in extra)!r}
+"""
+                    run = subprocess.run([sys.executable, '-B', '-c', script], cwd=self.root, env=env,
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode == 0, expected, run.stderr)
+                    if expected and version == '1307':
+                        self.assertIn('checked native helper', run.stdout)
+                    if '--check' in extra:
+                        if cli_commit != '0a45f1e':
+                            self.assertIn('CPP 1307 CLI mismatch', run.stderr)
+                            self.assertNotIn('checked native helper', run.stdout)
+                        else:
+                            self.assertIn('CPP 1307 C API check failed', run.stderr)
+
     def test_1265_rejects_an_incomplete_installation(self):
         folder = self.root / 'cuda-1265'
         folder.mkdir()
@@ -150,6 +262,12 @@ assert sys.argv[sys.argv.index('--performance-run-label')+1].endswith('{backend}
         result = self.start('')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Incomplete CPP 1265', result.stderr)
+
+    def test_invalid_speed_mode_fails_before_launch(self):
+        result = self.start('cuda-1247', speed='sage-specrtum')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FOOOCUS_CPP_SPEED', result.stderr)
+        self.assertIn('sage-spectrum', result.stderr)
 
     def test_default_startup_stays_on_the_installed_cuda_folder(self):
         env = dict(os.environ)

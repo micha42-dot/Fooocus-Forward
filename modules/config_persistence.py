@@ -71,6 +71,48 @@ def _write_user_config(config_path, config):
                 pass
 
 
+def write_portable_config(config_path, defaults):
+    """Refresh discovered paths while keeping valid user sampling overrides."""
+    path = Path(config_path)
+    with _CONFIG_LOCK:
+        if path.is_symlink():
+            raise ConfigPersistenceError('Refusing to replace a symbolic-link config file.')
+        config = dict(defaults)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ConfigPersistenceError(f'Could not read {path}.') from exc
+        else:
+            try:
+                saved = json.loads(raw.decode('utf-8-sig'))
+                if not isinstance(saved, dict):
+                    raise ValueError('Expected a JSON object.')
+            except ValueError:
+                # A truncated generated config should not block startup. Preserve
+                # every byte before replacing it, including invalid UTF-8.
+                try:
+                    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.',
+                                                     suffix='.corrupted', delete=False) as backup:
+                        backup.write(raw)
+                        backup.flush()
+                        os.fsync(backup.fileno())
+                except OSError as exc:
+                    raise ConfigPersistenceError(f'Could not back up {path}.') from exc
+                print(f'[Forward] Damaged config preserved at {backup.name}. Restoring defaults.')
+            else:
+                for key, choices in ((SAMPLER_CONFIG_KEY, flags.sampler_list),
+                                     (SCHEDULER_CONFIG_KEY, flags.scheduler_list)):
+                    if isinstance(saved.get(key), str) and saved[key] in choices:
+                        config[key] = saved[key]
+                # The app reads plain UTF-8. Normalize a BOM even when the
+                # contents match, but avoid rewriting identical settings.
+                if config == saved and not raw.startswith(b'\xef\xbb\xbf'):
+                    return
+        _write_user_config(path, config)
+
+
 def save_sampling_defaults(config_path, sampler, scheduler):
     if sampler not in flags.sampler_list:
         raise ConfigPersistenceError(f'Unknown sampler: {sampler}')

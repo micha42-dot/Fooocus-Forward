@@ -264,6 +264,7 @@ class CppModels(unittest.TestCase):
         job.split_files = ('base.gguf', 'my/encoder.gguf', 'vae.safetensors')
         job.input_image_checkbox = job.enhance_checkbox = True
         job.current_tab = 'enhance'
+        job.enhance_ctrls, job.enhance_uov_method = [['face']], 'Disabled'
         job.enhance_input_image = np.zeros((64, 64, 3), np.uint8)
         job.cpp_finish = (finish.REFINE, self.base.name, .25, 0, False, None)
         env['args_manager'].args.sam3_url = ''

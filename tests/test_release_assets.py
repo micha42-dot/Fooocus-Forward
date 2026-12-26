@@ -43,6 +43,98 @@ class TestReleaseAssets(unittest.TestCase):
                         self.assertIn(f'BACKEND={backend}"\r\n'.encode(), result.read(name))
             self.assertTrue(packaged['cuda'].isdisjoint(packaged['vulkan']))
 
+    def test_runtime_constants_come_from_the_shared_helper(self):
+        from modules import sd_cpp_helper
+        from tools.sd_cpp import install_runtime
+
+        self.assertEqual(install_runtime.VERSION, sd_cpp_helper.CPP_VERSION)
+        self.assertEqual(install_runtime.COMMIT, sd_cpp_helper.CPP_COMMIT)
+        self.assertEqual(install_runtime.runtime_folder('cuda'),
+                         'cuda-' + sd_cpp_helper.CPP_VERSION)
+
+    def test_optional_runtime_uses_separate_pins_and_preserves_installed_version(self):
+        from modules import sd_cpp_helper
+        from tools.sd_cpp import install_runtime as installer
+
+        self.assertIn(installer.TEST_COMMIT.encode(), sd_cpp_helper.SUPPORTED_COMMITS)
+        self.assertEqual(installer.TEST_VERSION, '1307')
+        self.assertEqual(installer.TEST_COMMIT, '0a45f1e')
+        self.assertNotEqual(installer.TEST_ASSETS, installer.ASSETS)
+        with self.assertRaises(ValueError):
+            installer.runtime_folder('cuda', 'invalid')
+        for backend in ('cuda', 'vulkan'):
+            archive = BytesIO()
+            with ZipFile(archive, 'w') as bundle:
+                for name in ('sd-cli.exe', f'ggml-{backend}.dll', 'stable-diffusion.cpp.txt',
+                             'stable-diffusion.dll', 'sd-server.exe'):
+                    bundle.writestr(name, b'test')
+            data = archive.getvalue()
+            digest = hashlib.sha256(data).hexdigest()
+            with tempfile.TemporaryDirectory() as temp, patch.object(installer, 'urlopen') as fetch:
+                root = Path(temp)
+                default = root / installer.runtime_folder(backend)
+                default.mkdir()
+                (default / 'sd-cli.exe').write_bytes(b'keep')
+                tag = installer.TEST_VERSION
+                target = root / installer.runtime_folder(backend, tag)
+                spec = installer.TEST_ASSETS[backend][0], len(data), digest
+                with patch.dict(installer.TEST_ASSETS, {backend: spec}):
+                    fetch.return_value = BytesIO(b'x' * len(data))
+                    with self.assertRaisesRegex(ValueError, 'verification failed'):
+                        installer.install_runtime(root, backend, tag)
+                    self.assertFalse(target.exists())
+                    fetch.return_value = BytesIO(data)
+                    self.assertEqual(installer.install_runtime(root, backend, tag), target)
+                    self.assertIn('master-1307-0a45f1e/' + installer.archive_name(backend, tag),
+                                  fetch.call_args.args[0])
+                    with self.assertRaisesRegex(ValueError, 'already exists'):
+                        installer.install_runtime(root, backend, tag)
+                self.assertEqual((default / 'sd-cli.exe').read_bytes(), b'keep')
+                self.assertEqual((target / 'sd-cli.exe').read_bytes(), b'test')
+                self.assertFalse((target / 'sd-server.exe').exists())
+
+    def test_backend_launcher_marker_is_unambiguous(self):
+        from tools.sd_cpp.install_runtime import launcher_for_backend
+
+        source = b'set "BACKEND=cuda"\r\n'
+        self.assertEqual(launcher_for_backend(source, 'vulkan'), b'set "BACKEND=vulkan"\r\n')
+        for invalid in (b'', b'BACKEND=cuda\nBACKEND=cuda\n', b'BACKEND=cuda\nBACKEND=vulkan\n'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                launcher_for_backend(invalid, 'vulkan')
+
+    def test_sync_has_crlf_bats_alias_and_no_internal_merge_list(self):
+        from tools import build_sync
+
+        files = build_sync.payload()
+        self.assertIn('Start-CUDA.bat', files)
+        self.assertEqual(files['Start-CUDA.bat'], files['Start-CPP.bat'])
+        self.assertFalse(any(name.endswith('MERKLISTE.md') for name in files))
+        for name, data in files.items():
+            if name.endswith('.bat'):
+                self.assertNotIn(b'\n', data.replace(b'\r\n', b''), name)
+
+    def test_public_payload_rejects_model_files_even_in_subdirectories(self):
+        from tools import build_release
+        for ext in ('.GGUF', '.sft', '.part', '.safetensors', '.ckpt'):
+            with self.subTest(ext=ext), ZipFile(BytesIO(), 'w') as archive:
+                archive.writestr('models/nested/model' + ext, b'weight')
+                with self.assertRaisesRegex(ValueError, 'model or partial'):
+                    build_release.validate_payload(archive)
+
+    def test_windows_empty_git_config_survives_environment_restore(self):
+        from tools import build_release
+        import os
+        with patch.dict(os.environ, GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='test.empty', GIT_CONFIG_VALUE_0=''):
+            self.assertEqual(build_release.git('config', '--get', 'test.empty').strip(), b'')
+
+    def test_public_payload_rejects_internal_merge_list(self):
+        from tools import build_release
+
+        with ZipFile(BytesIO(), 'w') as archive:
+            archive.writestr('MERKLISTE.md', b'internal')
+            with self.assertRaisesRegex(ValueError, 'Local configuration'):
+                build_release.validate_payload(archive)
+
     def test_forward_release_pins_runtime_and_ignores_old_starters(self):
         from tools import build_release
         with tempfile.TemporaryDirectory() as temporary:

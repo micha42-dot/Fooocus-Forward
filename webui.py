@@ -157,35 +157,30 @@ def sort_enhance_images(images, task):
     return sorted_images
 
 
-def inpaint_mode_change(mode, inpaint_engine_version):
-    assert mode in modules.flags.inpaint_options
-
-    # inpaint_additional_prompt, outpaint_selections, example_inpaint_prompts,
-    # inpaint_disable_initial_latent, inpaint_engine,
-    # inpaint_strength, inpaint_respective_field
-
-    if mode == modules.flags.inpaint_option_detail:
-        return [
-            gr.update(visible=True), gr.update(visible=False, value=[]),
-            gr.Dataset.update(visible=True, samples=modules.config.example_inpaint_prompts),
-            False, 'None', 0.5, 0.0
-        ]
-
+def enhance_mode_change(mode, inpaint_engine_version):
+    assert mode in flags.inpaint_options
+    if mode == flags.inpaint_option_detail:
+        return False, 'None', 0.5, 0.0
     if inpaint_engine_version == 'empty':
         inpaint_engine_version = modules.config.default_inpaint_engine_version
+    modify = mode == flags.inpaint_option_modify
+    return modify, inpaint_engine_version, 1.0, 0.0 if modify else 0.618
 
-    if mode == modules.flags.inpaint_option_modify:
-        return [
-            gr.update(visible=True), gr.update(visible=False, value=[]),
-            gr.Dataset.update(visible=False, samples=modules.config.example_inpaint_prompts),
-            True, inpaint_engine_version, 1.0, 0.0
-        ]
 
+def inpaint_mode_change(mode, inpaint_engine_version):
+    # Only the main editor owns the extra prompt, outpaint directions and examples.
+    outpaint = mode == flags.inpaint_option_default
     return [
-        gr.update(visible=False, value=''), gr.update(visible=True),
-        gr.Dataset.update(visible=False, samples=modules.config.example_inpaint_prompts),
-        False, inpaint_engine_version, 1.0, 0.618
+        gr.update(visible=False, value='') if outpaint else gr.update(visible=True),
+        gr.update(visible=True) if outpaint else gr.update(visible=False, value=[]),
+        gr.Dataset.update(visible=mode == flags.inpaint_option_detail,
+                          samples=modules.config.example_inpaint_prompts),
+        *enhance_mode_change(mode, inpaint_engine_version),
     ]
+
+
+def input_tab_name(tab_id):
+    return 'desc' if tab_id == 'describe_tab' else tab_id.removesuffix('_tab')
 
 
 reload_javascript()
@@ -266,28 +261,22 @@ with shared.gradio_root:
                                 gr.HTML('<a href="https://github.com/lllyasviel/Fooocus/discussions/390" target="_blank">\U0001F4D4 Documentation</a>')
                     with gr.Tab(label='Image Prompt', id='ip_tab') as ip_tab:
                         with gr.Row():
-                            ip_images = []
                             ip_types = []
                             ip_type_choices = [kind for kind in flags.ip_list
                                                if args_manager.args.sd_cpp or kind != flags.cn_control_map]
-                            ip_stops = []
-                            ip_weights = []
                             ip_ctrls = []
                             ip_ad_cols = []
                             for image_count in range(modules.config.default_controlnet_image_count):
                                 image_count += 1
                                 with gr.Column():
                                     ip_image = grh.Image(label='Image', source='upload', type='numpy', show_label=False, height=300, value=modules.config.default_ip_images[image_count])
-                                    ip_images.append(ip_image)
                                     ip_ctrls.append(ip_image)
                                     with gr.Column(visible=modules.config.default_image_prompt_advanced_checkbox) as ad_col:
                                         with gr.Row():
                                             ip_stop = gr.Slider(label='Stop At', minimum=0.0, maximum=1.0, step=0.001, value=modules.config.default_ip_stop_ats[image_count])
-                                            ip_stops.append(ip_stop)
                                             ip_ctrls.append(ip_stop)
 
                                             ip_weight = gr.Slider(label='Weight', minimum=0.0, maximum=2.0, step=0.001, value=modules.config.default_ip_weights[image_count])
-                                            ip_weights.append(ip_weight)
                                             ip_ctrls.append(ip_weight)
 
                                         ip_type = gr.Radio(label='Type', choices=ip_type_choices,
@@ -301,13 +290,10 @@ with shared.gradio_root:
                         gr.HTML('* \"Image Prompt\" is powered by Fooocus Image Mixture Engine (v1.0.1). <a href="https://github.com/lllyasviel/Fooocus/discussions/557" target="_blank">\U0001F4D4 Documentation</a>')
 
                         def ip_advance_checked(x):
-                            return [gr.update(visible=x)] * len(ip_ad_cols) + \
-                                [flags.default_ip] * len(ip_types) + \
-                                [flags.default_parameters[flags.default_ip][0]] * len(ip_stops) + \
-                                [flags.default_parameters[flags.default_ip][1]] * len(ip_weights)
+                            updates = [gr.update(visible=x) for _ in ip_ad_cols]
+                            return updates[0] if len(updates) == 1 else updates
 
-                        ip_advanced.change(ip_advance_checked, inputs=ip_advanced,
-                                           outputs=ip_ad_cols + ip_types + ip_stops + ip_weights,
+                        ip_advanced.change(ip_advance_checked, inputs=ip_advanced, outputs=ip_ad_cols,
                                            queue=False, show_progress=False)
 
                     with gr.Tab(label='Inpaint or Outpaint', id='inpaint_tab') as inpaint_tab:
@@ -548,7 +534,6 @@ with shared.gradio_root:
                     enhance_ctrls = []
                     enhance_inpaint_mode_ctrls = []
                     enhance_inpaint_engine_ctrls = []
-                    enhance_inpaint_update_ctrls = []
                     for index in range(modules.config.default_enhance_tabs):
                         with gr.Tab(label=f'#{index + 1}') as enhance_tab_item:
                             enhance_enabled = gr.Checkbox(label='Enable', value=False, elem_classes='min_check',
@@ -689,16 +674,11 @@ with shared.gradio_root:
                         enhance_inpaint_mode_ctrls += [enhance_inpaint_mode]
                         enhance_inpaint_engine_ctrls += [enhance_inpaint_engine]
 
-                        enhance_inpaint_update_ctrls += [[
-                            enhance_inpaint_mode, enhance_inpaint_disable_initial_latent, enhance_inpaint_engine,
-                            enhance_inpaint_strength, enhance_inpaint_respective_field
-                        ]]
-
-                        enhance_inpaint_mode.change(inpaint_mode_change, inputs=[enhance_inpaint_mode, inpaint_engine_state], outputs=[
-                            inpaint_additional_prompt, outpaint_selections, example_inpaint_prompts,
-                            enhance_inpaint_disable_initial_latent, enhance_inpaint_engine,
-                            enhance_inpaint_strength, enhance_inpaint_respective_field
-                        ], show_progress=False, queue=False)
+                        for bind in (enhance_inpaint_mode.change, shared.gradio_root.load):
+                            bind(enhance_mode_change, inputs=[enhance_inpaint_mode, inpaint_engine_state],
+                                 outputs=[enhance_inpaint_disable_initial_latent, enhance_inpaint_engine,
+                                          enhance_inpaint_strength, enhance_inpaint_respective_field],
+                                 show_progress=False, queue=False)
 
                         enhance_mask_model.change(
                             lambda x: [gr.update(visible=flags.normalize_inpaint_mask_model(x) == 'u2net_cloth_seg')] +
@@ -717,7 +697,8 @@ with shared.gradio_root:
                                         outputs=image_input_panel, queue=False, show_progress=False, _js=switch_js)
             ip_advanced.change(lambda: None, queue=False, show_progress=False, _js=down_js)
 
-            current_tab = gr.Textbox(value='uov', visible=False)
+            active_input = input_tab_name(modules.config.default_selected_image_input_tab_id)
+            current_tab = gr.Textbox(value=active_input, visible=False)
             uov_tab.select(lambda: 'uov', outputs=current_tab, queue=False, _js=down_js, show_progress=False)
             inpaint_tab.select(lambda: 'inpaint', outputs=current_tab, queue=False, _js=down_js, show_progress=False)
             ip_tab.select(lambda: 'ip', outputs=current_tab, queue=False, _js=down_js, show_progress=False)
@@ -729,6 +710,10 @@ with shared.gradio_root:
 
         initial_base_model = modules.config.default_base_model_name
         initial_split = getattr(modules.config, 'default_split_backend', None) if not initial_base_model else None
+        if initial_base_model == external_api.API_BASE_MODEL:
+            # Startup presets must also wait for an explicit choice of external generation.
+            initial_base_model = None
+            print('[Models] Select Other via API under Advanced > Models to use an external provider.')
         start_split = initial_split is not None
 
         initial_index = vars(modules.config).pop('initial_split_index', None)
@@ -774,33 +759,24 @@ with shared.gradio_root:
         if start_split:
             name = next(iter(initial_index[initial_split][0]))
             initial_base_choice = sd_cpp_split.BASE_PREFIX[initial_split] + name
-        initial_model_family = model_families.detect_model_family(
-            initial_base_model,
-            modules.config.paths_checkpoints,
-        )
-        initial_sd1_mode = initial_model_family == model_families.FAMILY_SD1
 
-        def get_aspect_ratio_state(base_name, current_value):
-            family = model_families.detect_model_family(
-                base_name,
-                modules.config.paths_checkpoints,
-            )
-            ratios = flags.sd15_aspect_ratios \
-                if family == model_families.FAMILY_SD1 \
-                else modules.config.available_aspect_ratios
-            choices = [modules.config.add_ratio(ratio) for ratio in ratios]
-            preferred = modules.config.add_ratio('512*512') \
-                if family == model_families.FAMILY_SD1 \
-                else modules.config.default_aspect_ratio
+        def is_sd1_base(name):
+            # Neither split model labels nor API selections are checkpoint paths.
+            return (name in modules.config.model_filenames
+                    and model_families.detect_model_family(name, modules.config.paths_checkpoints)
+                    == model_families.FAMILY_SD1)
+
+        initial_sd1_mode = is_sd1_base(initial_base_model)
+
+        def get_aspect_ratio_state(is_sd1, current_value):
+            choices = ([modules.config.add_ratio(ratio) for ratio in flags.sd15_aspect_ratios]
+                       if is_sd1 else modules.config.available_aspect_ratios_labels)
+            preferred = modules.config.add_ratio('512*512') if is_sd1 else modules.config.default_aspect_ratio
             value = model_families.choose_resolution(current_value, choices, preferred)
             return model_families.resolution_choices(choices), value
 
-        def get_performance_state(base_name, current_value):
-            family = model_families.detect_model_family(
-                base_name,
-                modules.config.paths_checkpoints,
-            )
-            if family == model_families.FAMILY_SD1:
+        def get_performance_state(is_sd1, current_value):
+            if is_sd1:
                 choices = [
                     choice for choice in flags.performance_selections
                     if not flags.Performance.has_restricted_features(choice[1])
@@ -811,11 +787,11 @@ with shared.gradio_root:
             return flags.performance_selections, current_value
 
         initial_aspect_choices, initial_aspect_value = get_aspect_ratio_state(
-            initial_base_model,
+            initial_sd1_mode,
             modules.config.default_aspect_ratio,
         )
         initial_performance_choices, initial_performance_value = get_performance_state(
-            initial_base_model,
+            initial_sd1_mode,
             modules.config.default_performance,
         )
 
@@ -957,7 +933,6 @@ with shared.gradio_root:
                         reset_api_refiner=True)
                     if initial_sd1_mode:
                         initial_refiner_model = 'None'
-                    initial_api_mode = initial_base_model == external_api.API_BASE_MODEL
                     device = os.environ.get('FOOOCUS_CPP_DEVICE') if args_manager.args.sd_cpp else None
                     start_cpp = device in ('cuda', 'vulkan')
                     initial_renderer = sd_cpp.SD_CPP if start_cpp else sd_cpp.NATIVE
@@ -1100,9 +1075,9 @@ with shared.gradio_root:
                                                         'or 0.8 for XL-refiners; '
                                                         'or any value for switching two SDXL models.',
                                                    value=modules.config.default_refiner_switch,
-                                                   visible=initial_refiner_model != 'None' and not initial_api_mode)
+                                                   visible=initial_refiner_model != 'None')
 
-                        with gr.Column(visible=initial_api_mode) as api_model_group:
+                        with gr.Column(visible=False) as api_model_group:
                             api_model = gr.Dropdown(
                                 label='External API Model',
                                 choices=external_api.get_model_choices(external_api.PROVIDER_FAL),
@@ -1113,7 +1088,7 @@ with shared.gradio_root:
                                 maximum=0.6,
                                 step=0.01,
                                 value=0.25,
-                                visible=initial_api_mode and initial_refiner_model != 'None',
+                                visible=False,
                                 info='Uses the selected full SDXL checkpoint as a local low-denoise image pass.')
 
                         vae_name = gr.Dropdown(label='VAE', choices=[flags.default_vae] + modules.config.vae_filenames,
@@ -1131,13 +1106,14 @@ with shared.gradio_root:
                     def base_model_changed(base_name, refiner_name, current_aspect, current_performance,
                                            reset_api_refiner=False):
                         # The searchable dropdown can briefly be empty while switching checkpoints.
-                        if not base_name or base_name.startswith(sd_cpp_split.HEADING) or sd_cpp_split.base_selection(base_name)[0]:
+                        if not base_name or base_name.startswith(sd_cpp_split.HEADING):
                             return tuple(gr.update() for _ in range(6))
-                        family = model_families.detect_model_family(
-                            base_name,
-                            modules.config.paths_checkpoints,
-                        )
-                        is_sd1 = family == model_families.FAMILY_SD1
+                        is_sd1 = is_sd1_base(base_name)
+                        aspect_choices, aspect_value = get_aspect_ratio_state(is_sd1, current_aspect)
+                        aspect_update = gr.update(choices=aspect_choices, value=aspect_value)
+                        if sd_cpp_split.base_selection(base_name)[0]:
+                            # Split models use the large resolutions, even directly after SD 1.5.
+                            return gr.update(), gr.update(), gr.update(), gr.update(), aspect_update, gr.update()
                         if is_sd1:
                             refiner_name = 'None'
                         else:
@@ -1145,34 +1121,17 @@ with shared.gradio_root:
                                 base_name, refiner_name, reset_api_refiner=reset_api_refiner)
                         api_group_update, refiner_switch_update, api_refine_update = \
                             update_model_controls(base_name, refiner_name)
-                        aspect_choices, aspect_value = get_aspect_ratio_state(
-                            base_name, current_aspect)
                         performance_choices, performance_value = get_performance_state(
-                            base_name, current_performance)
+                            is_sd1, current_performance)
                         return (
                             api_group_update,
                             gr.update(value=refiner_name, interactive=not is_sd1),
                             refiner_switch_update,
                             api_refine_update,
-                            gr.update(choices=aspect_choices, value=aspect_value),
+                            aspect_update,
                             gr.update(choices=performance_choices, value=performance_value),
                         )
 
-                    # Reset the refiner only for a manual switch to API mode.
-                    base_model.input(
-                        lambda base, refiner, aspect, performance: base_model_changed(
-                            base, refiner, aspect, performance, reset_api_refiner=True),
-                        inputs=[
-                            base_model, refiner_model,
-                            aspect_ratios_selection, performance_selection,
-                        ],
-                        outputs=[
-                            api_model_group, refiner_model,
-                            refiner_switch, api_refine_strength,
-                            aspect_ratios_selection, performance_selection,
-                        ],
-                        show_progress=False,
-                        queue=False)
                     refiner_model.change(
                         update_model_controls,
                         inputs=[base_model, refiner_model],
@@ -1562,6 +1521,12 @@ with shared.gradio_root:
                                            outputs=[sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history],
                                            queue=False, show_progress=False)
 
+                            def select_api_backend(base, sampler, scheduler, history):
+                                if base != external_api.API_BASE_MODEL:
+                                    return (*[gr.update() for _ in range(5)], history)
+                                return (gr.update(value=sd_cpp.NATIVE),
+                                        *change_sampling_backend(sd_cpp.NATIVE, sampler, scheduler, history))
+
                             model_outputs = [z_models, flux_models, flux3_models, krea_models, sd_models, sd_loras,
                                              renderer, cpp_ucache, cpp_tiled_vae, performance_selection, negative_prompt,
                                              *split_lora_groups.values()]
@@ -1571,13 +1536,14 @@ with shared.gradio_root:
                                     return tuple(gr.update() for _ in model_outputs)
                                 family, _ = sd_cpp_split.base_selection(base)
                                 sd = family is None
-                                cpp = backend in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
+                                local_sd = sd and base != external_api.API_BASE_MODEL
+                                cpp = local_sd and backend in (sd_cpp.SD_CPP, sd_cpp.COMPARE)
                                 return (gr.update(visible=family == sd_cpp.Z_IMAGE),
                                         gr.update(visible=family == sd_cpp.FLUX_KLEIN),
                                         gr.update(visible=family == sd_cpp.FLUX3_KLEIN),
                                         gr.update(visible=family == sd_cpp.KREA_TURBO),
                                         gr.update(visible=sd), gr.update(visible=sd),
-                                        gr.update(visible=sd), gr.update(visible=cpp and sd),
+                                        gr.update(visible=local_sd), gr.update(visible=cpp),
                                         gr.update(visible=cpp or not sd), gr.update(visible=sd),
                                         gr.update(visible=sd and not flags.Performance.has_restricted_features(performance)),
                                         *(gr.update(visible=family == key) for key in split_lora_groups))
@@ -1897,12 +1863,6 @@ with shared.gradio_root:
                     def all_model_statuses(index):
                         return [model_file_status(key, index) for key in sd_cpp_downloads.CATALOG]
 
-                    def rescan_models(*current):
-                        index = sd_cpp_split.scan(modules.config)
-                        choices, second_choices = base_model_choices(index)
-                        return [gr.update(choices=choices), *refresh_split_models(index, current),
-                                *all_model_statuses(index), gr.update(choices=second_choices)]
-
                     model_cards = []
                     model_buttons = []
                     file_download_events = []
@@ -2038,13 +1998,12 @@ with shared.gradio_root:
                             model_button.click(handler, inputs=[base_model, *split_fields],
                                                outputs=[base_model, model_message, *split_fields, *model_cards, finish_model],
                                                queue=True, show_progress=True)
-                        check_models.click(rescan_models, inputs=split_fields,
-                                           outputs=[base_model, *split_fields, *model_cards, finish_model], queue=False)
                         refresh_inputs = split_fields
                         refresh_outputs.extend([*split_fields, *model_cards, finish_model])
-                        refresh_files.click(refresh_files_clicked, refresh_inputs, refresh_outputs,
-                                            queue=False, show_progress=False).then(
-                            split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
+                        for button in (refresh_files, check_models):
+                            button.click(refresh_files_clicked, refresh_inputs, refresh_outputs,
+                                         queue=False, show_progress=False).then(
+                                split_lora_updates, adapter_fields, adapter_fields, queue=False, show_progress=False)
 
                         with gr.Accordion('FLUX.3 Image Klein · AtomicChat Text Encoders', open=False):
                             gr.Markdown('Optional **Qwen3-VL 4B Instruct Uncensored** variants. Choose one '
@@ -2096,7 +2055,7 @@ with shared.gradio_root:
 
                             def locate_upscaler():
                                 path = sd_cpp_downloads.upscaler_target(modules.config)
-                                return path, path if sd_cpp_downloads.verified(path, sd_cpp_downloads.FOOOCUS_UPSCALER) else None
+                                return path, sd_cpp_downloads.installed_upscaler(modules.config.path_upscale_models)
 
                             add_file_download(sd_cpp_downloads.FOOOCUS_UPSCALER, locate_upscaler)
 
@@ -2154,8 +2113,9 @@ with shared.gradio_root:
                             names = sd_cpp_lora_convert.split_lora_files(modules.config)
                             return gr.update(choices=names, value=current if current in names else None)
 
-                        refresh_files.click(refresh_converter, fal_convert_choice, fal_convert_choice,
-                                            queue=False, show_progress=False)
+                        for button in (refresh_files, check_models):
+                            button.click(refresh_converter, fal_convert_choice, fal_convert_choice,
+                                         queue=False, show_progress=False)
                         for event in file_download_events:
                             event.then(refresh_converter, fal_convert_choice, fal_convert_choice,
                                        queue=False, show_progress=False)
@@ -2221,16 +2181,35 @@ with shared.gradio_root:
                                  api_provider, api_model, api_refine_strength, api_enhance_prompt,
                                  api_creativity, composition_data]
         sampling_inputs = []
+        sampling_outputs = []
         if args_manager.args.sd_cpp:
             sampling_inputs = [sampler_name, scheduler_name, sampling_history]
+            sampling_outputs = [renderer, sampler_name, scheduler_name, cpp_ucache, cpp_tiled_vae, sampling_history]
             load_data_outputs += [*split_fields, *z_loras, *flux_loras, *flux3_loras, *krea_loras,
                                   finish_method, finish_model, finish_strength, finish_steps, finish_keep,
                                   cpp_ucache, cpp_tiled_vae, renderer, sampling_history]
+
+        def select_base_model(base, refiner, aspect, performance, *sampling):
+            updates = base_model_changed(base, refiner, aspect, performance, reset_api_refiner=True)
+            return (*updates, *select_api_backend(base, *sampling)) if sampling else updates
+
+        # Only a manual choice may switch to the external provider and its native backend.
+        base_model.input(select_base_model,
+                         inputs=[base_model, refiner_model, aspect_ratios_selection, performance_selection,
+                                 *sampling_inputs],
+                         outputs=[*model_dependent_outputs, *sampling_outputs],
+                         queue=False, show_progress=False)
 
         def load_recipe(raw_metadata, is_generating, current_inpaint_mode, *sampling, metadata_scheme=None):
             values = modules.meta_parser.load_parameter_button_click(
                 raw_metadata, is_generating, current_inpaint_mode, cpp=bool(args_manager.args.sd_cpp),
                 metadata_scheme=metadata_scheme)
+            base_index = load_data_outputs.index(base_model)
+            if values[base_index] == external_api.API_BASE_MODEL:
+                # A preset, clipboard or image must never enable external generation.
+                values[base_index] = gr.update(value=None)
+                gr.Warning('This recipe uses an external service. Choose Other via API under Models '
+                           'to send your prompt to the selected provider, or select a local model.')
             if sampling:
                 sampler, scheduler, history = sampling
                 backend = values[load_data_outputs.index(renderer)]
@@ -2244,6 +2223,9 @@ with shared.gradio_root:
                 values.append(history)
             return values
 
+        # A manual choice supersedes custom dimensions. Recipe updates must keep them.
+        aspect_ratios_selection.input(lambda: (-1, -1), outputs=[overwrite_width, overwrite_height],
+                                      queue=False, show_progress=False)
         for dimension_control in (aspect_ratios_selection, overwrite_width, overwrite_height):
             dimension_control.change(fn=None, inputs=[aspect_ratios_selection, overwrite_width, overwrite_height],
                                      outputs=[], queue=False,
@@ -2300,11 +2282,7 @@ with shared.gradio_root:
 
         def performance_selection_changed(performance, base_name):
             restricted = flags.Performance.has_restricted_features(performance)
-            family = model_families.detect_model_family(
-                base_name,
-                modules.config.paths_checkpoints,
-            )
-            refiner_available = not restricted and family != model_families.FAMILY_SD1
+            refiner_available = not restricted and not is_sd1_base(base_name)
             updates = [gr.update(interactive=not restricted)] * 15
             updates[5] = gr.update(interactive=refiner_available)
             updates[6] = gr.update(interactive=refiner_available)
@@ -2333,18 +2311,11 @@ with shared.gradio_root:
                                  queue=False, show_progress=False) \
             .then(fn=lambda: None, _js='refresh_grid_delayed', queue=False, show_progress=False)
 
-        inpaint_mode.change(inpaint_mode_change, inputs=[inpaint_mode, inpaint_engine_state], outputs=[
-            inpaint_additional_prompt, outpaint_selections, example_inpaint_prompts,
-            inpaint_disable_initial_latent, inpaint_engine,
-            inpaint_strength, inpaint_respective_field
-        ], show_progress=False, queue=False)
-
-        # load configured default_inpaint_method
-        default_inpaint_ctrls = [inpaint_mode, inpaint_disable_initial_latent, inpaint_engine, inpaint_strength, inpaint_respective_field]
-        for mode, disable_initial_latent, engine, strength, respective_field in [default_inpaint_ctrls] + enhance_inpaint_update_ctrls:
-            shared.gradio_root.load(inpaint_mode_change, inputs=[mode, inpaint_engine_state], outputs=[
-                inpaint_additional_prompt, outpaint_selections, example_inpaint_prompts, disable_initial_latent,
-                engine, strength, respective_field
+        for bind in (inpaint_mode.change, shared.gradio_root.load):
+            bind(inpaint_mode_change, inputs=[inpaint_mode, inpaint_engine_state], outputs=[
+                inpaint_additional_prompt, outpaint_selections, example_inpaint_prompts,
+                inpaint_disable_initial_latent, inpaint_engine,
+                inpaint_strength, inpaint_respective_field
             ], show_progress=False, queue=False)
 
         generate_mask_button.click(fn=generate_mask,

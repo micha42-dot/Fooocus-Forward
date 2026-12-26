@@ -9,7 +9,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import fooocus_version
 from modules import sd_cpp, sd_cpp_downloads as downloads
 from tools import build_release
-from tools.sd_cpp.install_runtime import runtime_members
+from tools.sd_cpp.install_runtime import (VERSION, TEST_VERSION, TEST_COMMIT, archive_name, launcher_for_backend,
+                                          runtime_folder, runtime_members)
 
 
 ROOT = build_release.ROOT
@@ -17,6 +18,7 @@ OUTPUT = ROOT / 'release/SDXL-Test/Fooocus-Forward-Komplett-Sync.zip'
 
 
 def payload():
+    """Return expected bytes; repeated reads in callers are integrity checks."""
     patterns = ['modules/*.py', 'tools/*.py', 'tools/sd_cpp/*', 'docs/*.md', 'docs/*.html',
                 'docs/model-installation.txt', 'css/*.css', 'javascript/*.js',
                 'extras/expansion.py', 'extras/inpaint_mask.py', 'requirements_versions.txt',
@@ -31,9 +33,15 @@ def payload():
             paths.add(name)
     files = {'Fooocus/' + name: (ROOT / name).read_bytes() for name in sorted(paths)}
     for name in build_release.LAUNCHERS:
-        content = files['Fooocus/tools/sd_cpp/' + name]
-        files[name] = content.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
-    files['Start-Vulkan.bat'] = files['Start-CPP.bat'].replace(b'BACKEND=cuda', b'BACKEND=vulkan')
+        files[name] = files['Fooocus/tools/sd_cpp/' + name]
+    for alias, source_name in build_release.LAUNCHER_ALIASES.items():
+        files[alias] = files[source_name]
+    # Normalize every shipped BAT, including the copies below Fooocus/tools.
+    # This keeps sync packages independent of the cloning machine's autocrlf.
+    for name, content in list(files.items()):
+        if name.endswith('.bat'):
+            files[name] = content.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+    files['Start-Vulkan.bat'] = launcher_for_backend(files['Start-CPP.bat'], 'vulkan')
     for backend in ('cuda', 'vulkan'):
         files[f'test_{backend}.py'] = files['Fooocus/tools/sd_cpp/portable_start.py']
     files['Modellinstallation.txt'] = files['Fooocus/docs/model-installation.txt']
@@ -68,26 +76,26 @@ def payload():
     sync_id = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()[:16]
     info = dict(product=fooocus_version.product_name, version=version, package='local sync',
                 base_commit=build_release.git('rev-parse', 'HEAD').decode().strip(),
-                sync_id=sync_id, cpp=build_release.COMMIT, files=hashes)
+                sync_id=sync_id, cpp=build_release.COMMIT, cpp_test=TEST_COMMIT, files=hashes)
     files['BUILD-INFO.json'] = (json.dumps(info, indent=2) + '\n').encode()
     return files
 
 
-def bundle_runtime(backend, files):
+def bundle_runtime(backend, files, version=VERSION):
     """Build a single offline upgrade alongside the small, code-only sync."""
-    runtime = build_release.CUDA_ARCHIVE if backend == 'cuda' else build_release.VULKAN_ARCHIVE
+    runtime = OUTPUT.parent / archive_name(backend, version)
     companion = build_release.INPAINT_ARCHIVE if backend == 'vulkan' else None
-    target = OUTPUT.with_name(f'Fooocus-Forward-CPP-1265-{backend.upper()}-Sync.zip')
+    target = OUTPUT.with_name(f'Fooocus-Forward-CPP-{version}-{backend.upper()}-Sync.zip')
     with tempfile.TemporaryDirectory(dir=OUTPUT.parent) as temp:
         stage = Path(temp) / target.name
         with ZipFile(stage, 'w', compression=ZIP_DEFLATED, compresslevel=6) as archive:
             for name, data in files.items():
                 archive.writestr(name, data)
-            build_release.add_runtime(archive, '', runtime, backend, companion)
+            build_release.add_runtime(archive, '', runtime, backend, companion, version)
         with ZipFile(stage) as archive, ZipFile(runtime) as upstream:
-            expected = {f'{backend}-1265/{name}': entry for name, entry in
+            expected = {f'{runtime_folder(backend, version)}/{name}': entry for name, entry in
                         runtime_members(upstream, backend).items()}
-            extra = {'vulkan-1265/fooocus-cli.exe'} if companion else set()
+            extra = {f'{runtime_folder("vulkan", version)}/fooocus-cli.exe'} if companion else set()
             if (set(archive.namelist()) != files.keys() | expected.keys() | extra
                     or any(archive.read(k) != v for k, v in payload().items())):
                 raise ValueError('Bundled sync differs from checkout.')
@@ -101,7 +109,7 @@ def bundle_runtime(backend, files):
                             break
             if companion:
                 with ZipFile(companion) as original:
-                    if archive.read('vulkan-1265/fooocus-cli.exe') != original.read('vulkan/fooocus-cli.exe'):
+                    if archive.read(f'{runtime_folder("vulkan", version)}/fooocus-cli.exe') != original.read('vulkan/fooocus-cli.exe'):
                         raise ValueError('Inpaint companion differs from the original.')
         stage.replace(target)
     print(f'{target}: verified code and {backend} runtime')
@@ -111,6 +119,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime', action='append', choices=('cuda', 'vulkan'),
                         help='Also build an offline update for this backend.')
+    parser.add_argument('--test-runtime', action='append', choices=('cuda', 'vulkan'),
+                        help=f'Bundle the optional side-by-side CPP {TEST_VERSION} test runtime.')
     args = parser.parse_args()
     before = OUTPUT.read_bytes() if OUTPUT.exists() else None
     files = payload()
@@ -140,6 +150,8 @@ def main():
     print(f'{OUTPUT}: {len(files)} verified entries (sync {sync_id})')
     for backend in args.runtime or ():
         bundle_runtime(backend, files)
+    for backend in args.test_runtime or ():
+        bundle_runtime(backend, files, TEST_VERSION)
 
 
 if __name__ == '__main__':

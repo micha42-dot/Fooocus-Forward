@@ -1,4 +1,5 @@
 import ast
+import io
 import math
 import os
 from pathlib import Path
@@ -238,3 +239,47 @@ class TestWorkerQueue(unittest.TestCase):
             task.results = task.results[:2]
             grid(task)
             self.assertEqual(task.results, [str(first), str(second)])
+
+    def test_grid_reuses_and_closes_header_handles(self):
+        grid = load_function('modules/async_worker.py', 'build_image_wall',
+                             np=np, os=os, math=math, Image=Image)
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for name, color in (('red.png', 'red'), ('blue.png', 'blue')):
+                path = Path(root) / name
+                Image.new('RGB', (4, 3), color).save(path)
+                paths.append(path)
+            task = Task()
+            task.results = paths
+            opened = []
+            real_open = Image.open
+
+            def tracking_open(*args, **kwargs):
+                source = real_open(*args, **kwargs)
+                opened.append(source)
+                return source
+
+            with patch.object(Image, 'open', side_effect=tracking_open):
+                grid(task)
+            self.assertEqual(len(opened), 2)
+            self.assertTrue(all(getattr(source, 'fp', None) is None or source.fp.closed
+                                for source in opened))
+            self.assertEqual(task.results[-1].shape, (3, 8, 3))
+
+    def test_grid_error_reporting_survives_strict_cp1252(self):
+        import sys
+
+        grid = load_function('modules/async_worker.py', 'build_image_wall',
+                             np=np, os=os, math=math, Image=Image)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'Grüner Baum' / '東京' / 'broken.png'
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'broken')
+            task = Task()
+            task.results = [str(path), str(path)]
+            stream = io.TextIOWrapper(io.BytesIO(), encoding='cp1252', errors='strict')
+            with patch.object(sys, 'stdout', stream):
+                grid(task)
+                stream.flush()
+            self.assertEqual(task.results, [str(path), str(path)])
+            self.assertIn(b'Image grid', stream.buffer.getvalue())

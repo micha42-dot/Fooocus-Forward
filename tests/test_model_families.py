@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from safetensors.numpy import save_file
@@ -62,6 +63,28 @@ class TestModelFamilies(unittest.TestCase):
             os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
             os.replace(other, path)
             self.assertEqual(model_families.detect_model_family(name, [folder]), model_families.FAMILY_SDXL)
+
+    def test_catalog_cache_tracks_large_libraries_and_prunes_removed_files(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(model_families, '_family_cache', {}), \
+                patch.object(model_families, '_read_safetensors_context_dimensions', return_value={2048}) as reader:
+            paths = [os.path.join(folder, f'{i}.safetensors') for i in range(512)]
+            for path in paths:
+                with open(path, 'xb'):
+                    pass
+            for count in (256, 257, 512):
+                names = [os.path.basename(p) for p in paths[:count]]
+                model_families.prune_checkpoint_cache(names, [folder])
+                for _ in range(2):
+                    for path in paths[:count]:
+                        self.assertEqual(model_families.detect_checkpoint_family(path), model_families.FAMILY_SDXL)
+                    self.assertEqual(reader.call_count, count)
+            os.unlink(paths[0])
+            model_families.prune_checkpoint_cache(names[1:], [folder])
+            self.assertEqual(len(model_families._family_cache), 511)
+            with open(paths[-1], 'ab') as stream:
+                stream.write(b'a')
+            model_families.detect_checkpoint_family(paths[-1])
+            self.assertEqual(reader.call_count, 513)
 
     def test_torch_checkpoint_is_detected_on_meta_device(self):
         try:

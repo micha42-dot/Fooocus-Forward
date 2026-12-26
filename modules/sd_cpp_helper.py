@@ -1,4 +1,4 @@
-"""Isolated worker for the stable-diffusion.cpp C API (1265, 1247 and 1243). Standard library only."""
+"""Isolated worker for the stable-diffusion.cpp C API (1307, 1265, 1247 and 1243). Standard library only."""
 import ctypes as c
 import json
 import os
@@ -8,6 +8,16 @@ import sys
 
 
 Ptr, String, Int, Size = c.c_void_p, c.c_char_p, c.c_int, c.c_size_t
+
+# Current official runtime pin. Older commits remain accepted for existing
+# installations; packaging and workflow checks share these two constants.
+CPP_VERSION = '1265'
+CPP_COMMIT_BYTES = b'7138cbe'
+CPP_COMMIT = CPP_COMMIT_BYTES.decode('ascii')
+TEST_VERSION = '1307'
+TEST_COMMIT = '0a45f1e'
+WORKFLOW_COMMITS = (CPP_COMMIT, TEST_COMMIT)
+SUPPORTED_COMMITS = (b'999f489', b'bb5af6a', CPP_COMMIT_BYTES, TEST_COMMIT.encode('ascii'))
 
 
 class Lora(c.Structure):
@@ -49,9 +59,13 @@ def load(path):
         fn.argtypes, fn.restype = args, result
         return fn
 
-    # Identical public C headers in official builds 1243, 1247 and 1265.
-    if bind('commit', String)() not in (b'999f489', b'bb5af6a', b'7138cbe'):
+    # 1307 adds optional preload support without changing the existing ABI.
+    commit = bind('commit', String)()
+    if commit not in SUPPORTED_COMMITS:
         raise RuntimeError('Unsupported library version')
+    expected = os.environ.get('FOOOCUS_CPP_RUNTIME_TAG')
+    if expected and path.name == 'stable-diffusion.dll' and commit.decode('ascii') != expected:
+        raise RuntimeError('The selected CPP runtime and its DLL do not match')
     bind('list_devices', Size, String, Size)
     bind('set_log_callback', None, Logger, Ptr, c.c_bool)
     bind('ctx_opt_create', Ptr)

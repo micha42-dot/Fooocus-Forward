@@ -139,6 +139,26 @@ class ConvertFalLoraTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 resolve(config, 'Krea 2 Turbo/fehlt.safetensors')
 
+    def test_folder_listing_cache_invalidates_nested_changes(self):
+        from modules.sd_cpp_lora_convert import clear_lora_cache
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            nested = root / 'FLUX.2' / 'nested'
+            nested.mkdir(parents=True)
+            first = nested / 'first.safetensors'
+            first.touch()
+            config = SimpleNamespace(paths_loras=[root])
+            clear_lora_cache()
+            self.assertEqual(split_lora_files(config), ['FLUX.2/nested/first.safetensors'])
+            second = nested / 'second.safetensors'
+            second.touch()
+            self.assertEqual(split_lora_files(config), [
+                'FLUX.2/nested/first.safetensors', 'FLUX.2/nested/second.safetensors'])
+            second.unlink()
+            self.assertEqual(split_lora_files(config), ['FLUX.2/nested/first.safetensors'])
+            clear_lora_cache()
+
     def test_cli_wrapper_shares_the_module_entry_points(self):
         self.assertIs(cli.convert, convert)
         self.assertTrue(callable(cli.main))
@@ -160,6 +180,21 @@ class ConvertFalLoraTest(unittest.TestCase):
             self.assertEqual(set(load_file(via_standalone)), {
                 'diffusion_model.blocks.0.attn.gate.lora_A.weight',
                 'diffusion_model.txtfusion.layerwise_blocks.2.attn.wo.lora_B.weight'})
+
+    def test_console_diagnostics_survive_strict_cp1252(self):
+        import io
+        import sys
+        from unittest.mock import patch
+
+        stream = io.TextIOWrapper(io.BytesIO(), encoding='cp1252', errors='strict')
+        with patch.object(sys, 'stdout', stream):
+            cli.emit('Advanced → fal.ai LoRA Converter 東京')
+            convert_fal_lora_standalone.emit('Geschrieben: Grüner Baum/東京.safetensors')
+            stream.flush()
+        output = stream.buffer.getvalue()
+        self.assertIn(b'Advanced', output)
+        self.assertIn(b'\\u2192', output)
+        self.assertIn(b'\\u6771', output)
 
     def test_portable_bat_pair_ships_crlf_and_wires_the_standalone(self):
         bat = (HERE / 'Konvertiere-fal-LoRA.bat').read_bytes()

@@ -44,3 +44,16 @@ class TestModuleGraph(unittest.TestCase):
                                             or (target / '__init__.py').is_file(),
                                             f'{path.relative_to(ROOT)} imports missing {alias.name}')
         self.assertGreater(checked, 20)
+
+    def test_standalone_demo_imports_resolve(self):
+        for relative in ('experiments_expansion.py', 'extras/facexlib/utils/face_utils.py'):
+            path = ROOT / relative
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom) or not node.module:
+                    continue
+                if node.module == 'extras.expansion' or node.module.startswith('extras.facexlib'):
+                    target = ROOT.joinpath(*node.module.split('.'))
+                    self.assertTrue(target.with_suffix('.py').is_file()
+                                    or (target / '__init__.py').is_file(),
+                                    f'{relative} imports missing {node.module}')

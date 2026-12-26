@@ -170,13 +170,14 @@ class ModelSetup(unittest.TestCase):
                     with self.subTest(model=title):
                         self.assertEqual(len(asset.revision), 40)
                         self.assertEqual(len(asset.sha256), 64)
-                        fixture = replace(asset, size=6, sha256=sha256(b'weight').hexdigest())
+                        content = asset.filename.encode()
+                        fixture = replace(asset, size=len(content), sha256=sha256(content).hexdigest())
                         target, existing = downloads.checkpoint_location(config, family, fixture)
                         self.assertEqual(target, root / 'checkpoints' / family / asset.filename)
                         self.assertIsNone(existing)
                         flat = root / 'shared' / asset.filename
                         flat.parent.mkdir(exist_ok=True)
-                        flat.write_bytes(b'weight')
+                        flat.write_bytes(content)
                         self.assertEqual(downloads.checkpoint_location(config, family, fixture), (target, flat))
 
     def test_confirmed_download_replaces_only_a_verified_unchanged_file(self):

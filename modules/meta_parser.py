@@ -10,7 +10,7 @@ import fooocus_version
 import gradio as gr
 import modules.config
 import modules.sdxl_styles
-from modules import external_api
+from modules import external_api, model_families
 from PIL import Image
 from modules.flags import MAX_SAMPLING_STEPS, MetadataScheme, Performance, Steps
 from modules.flags import SAMPLERS, CIVITAI_NO_KARRAS
@@ -333,14 +333,17 @@ def get_resolution(key: str, fallback: str | None, source_dict: dict, results: l
         h = source_dict.get(key, source_dict.get(fallback, default))
         width, height = _resolution(h)
         formatted = modules.config.add_ratio(f'{width}*{height}')
-        if formatted in modules.config.available_aspect_ratios_labels:
-            results.append(formatted)
-            results.append(-1)
-            results.append(-1)
+        base = source_dict.get('base_model', source_dict.get('Base Model'))
+        choices = modules.config.available_aspect_ratios_labels
+        if (isinstance(base, str) and base in modules.config.model_filenames
+                and model_families.detect_model_family(base, modules.config.paths_checkpoints)
+                == model_families.FAMILY_SD1):
+            choices = [modules.config.add_ratio(ratio) for ratio in modules.flags.sd15_aspect_ratios]
+        if formatted in choices:
+            # Switch the radio choices and the selected value together across model families.
+            results.extend([gr.update(choices=model_families.resolution_choices(choices), value=formatted), -1, -1])
         else:
-            results.append(gr.update())
-            results.append(width)
-            results.append(height)
+            results.extend([gr.update(), width, height])
     except (ValueError, SyntaxError, TypeError, RecursionError):
         results.append(gr.update())
         results.append(gr.update())
@@ -732,13 +735,10 @@ class A1111MetadataParser(MetadataParser):
 
         data['styles'] = str(found_styles)
 
-        # try to load performance based on steps, fallback for direct A1111 imports
+        # A step count alone is no reason to activate an LCM LoRA or AYS schedule.
         if 'steps' in data and not data.get('performance'):
-            try:
-                data['performance'] = Performance.by_steps(data['steps']).value
-            except (TypeError, ValueError):
-                # Preserve custom/ambiguous step counts without activating a performance LoRA.
-                data['performance'] = Performance.SPEED.value
+            profile = Performance.QUALITY if data['steps'] == str(Steps.QUALITY.value) else Performance.SPEED
+            data['performance'] = profile.value
 
         if 'sampler' in data:
             label = data['sampler']

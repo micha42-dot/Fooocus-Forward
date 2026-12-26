@@ -1,8 +1,10 @@
 # Ensure that shell scripts always use lf line endings, e.g. entrypoint.sh for docker
 * text=auto
 *.sh text eol=lf
+*.bat text eol=crlf
 /tools/sd_cpp/fooocus-inpaint.patch text eol=lf
 
 /.github export-ignore
 /AGENTS.md export-ignore
+/MERKLISTE.md export-ignore
 "/FOOOCUS Advanced Bat-Files.zip" export-ignore

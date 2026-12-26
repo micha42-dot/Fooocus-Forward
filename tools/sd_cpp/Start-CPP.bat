@@ -4,14 +4,21 @@ pushd "%~dp0" || exit /b 1
 set "BACKEND=cuda"
 if /i "%BACKEND%"=="cuda" if not defined FOOOCUS_CPP_SPEED set "FOOOCUS_CPP_SPEED=sage-spectrum"
 set "OPTION="
-if /i "%~1"=="--check" set "OPTION=--check"
-if /i "%~1"=="--no-mmap" set "OPTION=--no-mmap"
-if /i "%~1"=="--conv-off" set "OPTION=--conv-off"
-if /i "%~1"=="--install-cpp-1265" set "OPTION=--install-cpp-1265"
-if /i "%~1"=="--cpp-1265" (
-    set "OPTION=--cpp-1265"
-    if /i "%~2"=="--check" set "OPTION=--cpp-1265 --check"
+set "CHECK_ONLY="
+:next_option
+if "%~1"=="" goto find_python
+for %%A in (--check --no-mmap --conv-off --cpp-1265 --cpp-1307 --install-cpp-1265 --install-cpp-1307 --auto-fit) do (
+    if /i "%~1"=="%%A" (
+        if /i "%%A"=="--check" set "CHECK_ONLY=1"
+        set "OPTION=%OPTION% %%A"
+        shift
+        goto next_option
+    )
 )
+echo Unknown CPP option. Use --check, --cpp-1265, --cpp-1307 or --auto-fit.
+popd
+exit /b 2
+:find_python
 set "PY="
 for %%P in (
     ".\python_embeded\python.exe"
@@ -30,7 +37,7 @@ for %%P in (
 if not defined PY (
     echo Fooocus-Python fehlt. Das Paket neben run.bat und python_embeded entpacken.
     popd
-    if /i not "%~1"=="--check" if /i not "%~2"=="--check" pause
+    if not defined CHECK_ONLY pause
     exit /b 1
 )
 echo Python: "%PY%"
@@ -41,5 +48,5 @@ if /i "%BACKEND%"=="cuda" if "%FOOOCUS_CPP_SPEED%"=="sage-spectrum" (
 "%PY%" -B -s "test_%BACKEND%.py" %BACKEND% %OPTION%
 set "RC=%ERRORLEVEL%"
 popd
-if /i not "%~1"=="--check" if /i not "%~2"=="--check" pause
+if not defined CHECK_ONLY pause
 exit /b %RC%

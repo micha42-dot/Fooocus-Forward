@@ -1,6 +1,6 @@
 import os
 import pickle
-from functools import lru_cache
+from threading import Lock
 from math import gcd
 from stat import S_ISREG
 
@@ -95,8 +95,25 @@ def _read_torch_context_dimensions(checkpoint_path):
     return dimensions
 
 
-@lru_cache(maxsize=256)
-def _detect_checkpoint_family_cached(checkpoint_path, signature):
+# One entry per file. A fixed-size LRU thrashes when the menu is walked
+# in order and the catalog contains just one more entry than the limit.
+_family_cache = {}
+_family_lock = Lock()
+
+
+def prune_checkpoint_cache(names, folders):
+    """Prune the previous catalog without walking or opening model files again."""
+    if not isinstance(folders, (tuple, list)):
+        folders = [folders]
+    roots = [os.path.realpath(folder) for folder in folders]
+    live = {os.path.normcase(os.path.normpath(os.path.join(root, name)))
+            for root in roots for name in names}
+    with _family_lock:
+        for path in _family_cache.keys() - live:
+            del _family_cache[path]
+
+
+def _read_family(checkpoint_path):
     try:
         if checkpoint_path.lower().endswith('.safetensors'):
             dimensions = _read_safetensors_context_dimensions(checkpoint_path)
@@ -116,8 +133,21 @@ def detect_checkpoint_family(checkpoint_path):
         stat = os.stat(checkpoint_path)
         if not S_ISREG(stat.st_mode):
             return FAMILY_UNKNOWN
-        return _detect_checkpoint_family_cached(os.path.abspath(checkpoint_path),
-                                                file_signature(checkpoint_path, stat))
+        path = os.path.abspath(checkpoint_path)
+        key = os.path.normcase(path)
+        signature = file_signature(path, stat)
+        with _family_lock:
+            cached = _family_cache.get(key)
+        if cached and cached[0] == signature:
+            return cached[1]
+        family = _read_family(path)
+        # Disk access stays outside the lock. A file being replaced during
+        # inspection must not poison the next refresh.
+        if signature != file_signature(path):
+            return FAMILY_UNKNOWN
+        with _family_lock:
+            _family_cache[key] = (signature, family)
+        return family
     except (OSError, ValueError):
         return FAMILY_UNKNOWN
 

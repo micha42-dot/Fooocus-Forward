@@ -12,6 +12,16 @@ CPP_PREFIX = 'diffusion_model.'
 SDCPP_SUFFIX = ' (sd-cpp)'
 
 
+def emit(message):
+    """Keep standalone diagnostics usable on strict cp1252 consoles."""
+    encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+    try:
+        text = str(message).encode(encoding, errors='backslashreplace').decode(encoding, errors='replace')
+    except (LookupError, UnicodeError):
+        text = str(message).encode('utf-8', errors='backslashreplace').decode('utf-8')
+    print(text)
+
+
 def convert(source: Path, target: Path) -> dict:
     """Rewrite only the header, then publish the complete file without replacing anything."""
     from safetensors import SafetensorError, safe_open
@@ -74,29 +84,29 @@ def convert(source: Path, target: Path) -> dict:
 
 def main(argv) -> int:
     if len(argv) != 2:
-        print('Aufruf: python convert_fal_lora_standalone.py "<lora>.safetensors"')
+        emit('Aufruf: python convert_fal_lora_standalone.py "<lora>.safetensors"')
         return 2
     source = Path(argv[1])
     if not source.is_file():
-        print(f'Datei nicht gefunden: {source}')
+        emit(f'Datei nicht gefunden: {source}')
         return 1
     target = source.with_name(source.stem + SDCPP_SUFFIX + source.suffix)
     try:
         report = convert(source, target)
     except (OSError, ValueError, ImportError) as error:
-        print(f'Konvertierung fehlgeschlagen: {error}')
+        emit(f'Konvertierung fehlgeschlagen: {error}')
         return 1
-    print(f'Schluessel umbenannt ({FAL_PREFIX} -> {CPP_PREFIX}): {report["mapped"]}')
-    print(f'  davon Textfusions-Bloecke (layerwise_blocks): {report["layerwise"]}')
+    emit(f'Schluessel umbenannt ({FAL_PREFIX} -> {CPP_PREFIX}): {report["mapped"]}')
+    emit(f'  davon Textfusions-Bloecke (layerwise_blocks): {report["layerwise"]}')
     if report['unmapped']:
         preview = ', '.join(report['unmapped'][:5])
-        print(f'  Ohne fal-Praefix unveraendert gelassen: {len(report["unmapped"])} ({preview}'
+        emit(f'  Ohne fal-Praefix unveraendert gelassen: {len(report["unmapped"])} ({preview}'
               + (' ...' if len(report['unmapped']) > 5 else '') + ')')
     if not report['mapped']:
-        print('Keine fal-PEFT-Schluessel gefunden. Die Datei nutzt vermutlich ein anderes Format.')
+        emit('Keine fal-PEFT-Schluessel gefunden. Die Datei nutzt vermutlich ein anderes Format.')
         return 1
-    print(f'Geschrieben: {target}')
-    print('Die (sd-cpp)-Datei anschliessend in Fooocus auswaehlen.')
+    emit(f'Geschrieben: {target}')
+    emit('Die (sd-cpp)-Datei anschliessend in Fooocus auswaehlen.')
     return 0
 
 

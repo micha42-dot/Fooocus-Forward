@@ -93,6 +93,10 @@ class AsyncTask:
                                         range(default_max_lora_number)])
         self.input_image_checkbox = args.pop()
         self.current_tab = args.pop()
+        # Describe and Metadata populate the prompt/settings only. They never
+        # supply pixels to the worker, even with the Input Image panel open.
+        if self.current_tab in ('desc', 'metadata'):
+            self.input_image_checkbox = False
         self.uov_method = args.pop()
         self.uov_input_image = args.pop()
         self.outpaint_selections = args.pop()
@@ -233,7 +237,8 @@ class AsyncTask:
                     enhance_separate_objects
                 ])
         self.composition = args.pop() if args else EMPTY_COMPOSITION
-        self.should_enhance = self.enhance_checkbox and (self.enhance_uov_method != disabled.casefold() or len(self.enhance_ctrls) > 0)
+        self.should_enhance = self.enhance_checkbox and (
+            self.enhance_uov_method.casefold() != disabled.casefold() or bool(self.enhance_ctrls))
         self.images_to_enhance_count = 0
         self.enhance_stats = {}
 
@@ -367,14 +372,22 @@ def worker(queue):
         if len(results) < 2:
             return
 
-        # Check headers before allocating a large wall. Mixed-resolution
-        # galleries cannot form a grid and need no full image decodes.
+        # Open headers once and retain the handles for the decode pass. Mixed
+        # sizes still return before any pixel decode; equal-sized galleries avoid
+        # a second open/decode setup for every file.
         shape = None
+        sources = [None] * len(results)
+        signatures = [None] * len(results)
+        opened = []
         try:
-            for item in results:
+            for index, item in enumerate(results):
                 if isinstance(item, (str, os.PathLike)):
-                    with Image.open(item) as source:
-                        size = (source.height, source.width, 3)
+                    source = Image.open(item)
+                    opened.append(source)
+                    sources[index] = source
+                    stat = os.stat(item)
+                    signatures[index] = (stat.st_mtime_ns, stat.st_size)
+                    size = (source.height, source.width, 3)
                 elif isinstance(item, np.ndarray) and item.ndim == 3:
                     size = item.shape
                 else:
@@ -392,14 +405,35 @@ def worker(queue):
                 cell = wall[row * height:(row + 1) * height, col * width:(col + 1) * width]
                 if isinstance(item, np.ndarray):
                     cell[:] = item
-                else:
-                    with Image.open(item) as source:
-                        if source.size != (width, height):
-                            return  # The file changed after the header check.
-                        cell[:] = np.asarray(source if source.mode == 'RGB' else source.convert('RGB'))
-        except (OSError, ValueError, MemoryError, Image.DecompressionBombError) as exc:
-            print(f'[Image grid] Skipping grid: {exc}')
+                    continue
+                source = sources[index]
+                if source is None:
+                    return
+                stat = os.stat(item)
+                if signatures[index] != (stat.st_mtime_ns, stat.st_size):
+                    return  # The file changed after the header check.
+                source.seek(0)
+                if source.size != (width, height):
+                    return
+                cell[:] = np.asarray(source if source.mode == 'RGB' else source.convert('RGB'))
+        except (OSError, EOFError, ValueError, MemoryError, Image.DecompressionBombError) as exc:
+            # Exception messages can contain arbitrary user paths. Do not let a
+            # legacy console encoding abort the whole worker while reporting them.
+            import sys
+            encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+            message = f'[Image grid] Skipping grid: {exc}'
+            try:
+                message = message.encode(encoding, errors='backslashreplace').decode(encoding, errors='replace')
+            except (LookupError, UnicodeError):
+                message = message.encode('utf-8', errors='backslashreplace').decode('utf-8')
+            print(message)
             return
+        finally:
+            for source in opened:
+                try:
+                    source.close()
+                except OSError:
+                    pass
 
         # A new list keeps Gradio's earlier gallery events stable.
         async_task.results = results + [wall]
@@ -1751,12 +1785,15 @@ def worker(queue):
             image = draw(request)
         elif getattr(edit, 'restoration', ()):
             from modules.sd_cpp_workflows import restore
+            performance_metrics.record_counter('cpp_seedvr')
             progressbar(job, int(start), 'SeedVR2 restoring image ...')
             image = restore(cli, edit.image, edit.restoration, request.seed, cancelled, lambda _: None,
                             performance_metrics.track_renderer)
         elif edit.direct:
+            performance_metrics.record_counter('cpp_direct_upscale')
             image = edit.image
         elif edit.tiled:
+            performance_metrics.record_counter('cpp_edit_tiles', edit.tile_count)
             image = edit.render_tiles(request, draw, cancelled)
         else:
             image = edit.finish(draw(request))
@@ -2023,13 +2060,18 @@ def worker(queue):
         # The stock DLL accepts grayscale masks. Fooocus head/patch needs its own companion.
         reuse_edit = (edit is not None and not edit.direct and not edit.fooocus) or (
             bool(refs) and split_backend in sd_cpp.FLUX_BACKENDS)
+        variation_only = sd_cpp.variation_only(async_task)
+        # Reuse the stock model for a generated source and its variations,
+        # without opting Enhance into text-only speed/quality experiments.
+        reuse = ((not async_task.input_image_checkbox or reuse_edit or upload)
+                 and (not async_task.enhance_checkbox or variation_only)
+                 and not (compare or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
         requests = [sd_cpp.RenderRequest(
             model, '\n'.join(t['positive']), '\n'.join(t['negative']), width, height, t['task_seed'],
             steps, async_task.cfg_scale, async_task.sampler_name, async_task.scheduler_name, async_task.clip_skip,
             loras=adapters, vae=vae, llm=llm, split_backend=split_backend, references=refs, vision=vision,
             image_prompts=image_prompts, ucache=ucache, vae_tiling=tiled_vae, hires=hires,
-            sd1=sd1, trace_cfg=compare, reuse=(not async_task.input_image_checkbox or reuse_edit) and not (
-                compare or async_task.enhance_checkbox or async_task.black_out_nsfw or modules.config.default_black_out_nsfw))
+            sd1=sd1, trace_cfg=compare, reuse=reuse, enhance=async_task.enhance_checkbox)
             for t in tasks]
         if hires:
             # Keep the original size/steps in each request and in replay metadata.
@@ -2132,6 +2174,8 @@ def worker(queue):
                                                 base_loras=len(adapters), refiner_loras=len(refiner_loras))
         if stages:
             performance_metrics.update_workload(enhance_stages=len(stages))
+            if variation_only:
+                performance_metrics.record_counter('cpp_enhance_variation_only')
         if edit is not None:
             height, width = edit.original.shape[:2] if edit.area else edit.output_shape
             performance_metrics.update_workload(image_operation=edit.mode, strength=None if edit.direct else edit.strength,
@@ -2942,10 +2986,11 @@ def worker(queue):
             raise sd_cpp.BackendError('Select a base model under Advanced > Models before generating.')
         if job.renderer != sd_cpp.SD_CPP and job.sampler_name in sd_cpp.SAMPLERS and job.sampler_name not in flags.sampler_list:
             raise sd_cpp.BackendError(f'Select stable-diffusion.cpp to use the CPP-only sampler {job.sampler_name}.')
-        if job.renderer in (sd_cpp.NATIVE, sd_cpp.ADVANCED) and job.input_image_checkbox:
-            if job.current_tab == 'ip' and job.cn_tasks.get(flags.cn_control_map):
+        if job.renderer in (sd_cpp.NATIVE, sd_cpp.ADVANCED):
+            if job.input_image_checkbox and job.current_tab == 'ip' and job.cn_tasks.get(flags.cn_control_map):
                 raise sd_cpp.BackendError('Select stable-diffusion.cpp to use Control Map.')
-            if ((job.current_tab == 'uov' and job.uov_method.casefold() == flags.upscale_seedvr.casefold())
+            if ((job.input_image_checkbox and job.current_tab == 'uov'
+                 and job.uov_method.casefold() == flags.upscale_seedvr.casefold())
                     or (job.enhance_checkbox and job.enhance_uov_method.casefold() == flags.upscale_seedvr.casefold())):
                 raise sd_cpp.BackendError('Select stable-diffusion.cpp to use SeedVR2 Restore.')
         from modules.classic_session import classic
@@ -2970,13 +3015,15 @@ def worker(queue):
         # Variations, masks and native Klein references are prepared on the CPU.
         # The renderer checks the exact model key or frees the context before CLI
         # fallback. Release early for GPU preprocessing, upscaling and safety.
+        variation_only = sd_cpp.variation_only(job)
         cpu_input = job.input_image_checkbox and (
             (job.current_tab == 'inpaint' and not (
                 job.renderer == sd_cpp.SD_CPP and getattr(args_manager.args, 'sd_cpp_inpaint', None)))
             or (job.current_tab == 'uov' and 'vary' in str(job.uov_method).casefold())
-            or (job.current_tab == 'ip' and job.renderer in sd_cpp.FLUX_BACKENDS))
+            or (job.current_tab == 'ip' and job.renderer in sd_cpp.FLUX_BACKENDS)
+            or (job.current_tab == 'enhance' and variation_only))
         if (job.renderer not in (sd_cpp.SD_CPP, *sd_cpp.SPLIT_BACKENDS)
-                or (job.input_image_checkbox and not cpu_input) or job.enhance_checkbox
+                or (job.input_image_checkbox and not cpu_input) or (job.enhance_checkbox and not variation_only)
                 or job.black_out_nsfw or modules.config.default_black_out_nsfw):
             sd_cpp.session.release()
         if job.renderer != sd_cpp.ADVANCED:

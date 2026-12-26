@@ -181,6 +181,81 @@ class SharedDownloads(unittest.TestCase):
             legacy.write_bytes(b'xyz')
             self.assertIsNone(checks[0]()[1])
 
+    def test_renamed_nested_checkpoint_is_verified_by_size_and_digest(self):
+        self.config.paths_checkpoints = [self.shared.parent / 'local', self.shared]
+        family = next(iter(downloads.CHECKPOINTS))
+        original = downloads.CHECKPOINTS[family][0][1]
+        asset = replace(original, size=3, sha256=sha256(b'abc').hexdigest())
+        target = self.config.paths_checkpoints[0] / family / asset.filename
+        nested = self.shared / 'portrait' / 'nested' / ('renamed' + Path(asset.filename).suffix)
+        nested.parent.mkdir(parents=True)
+        for data in (b'wrong size', b'xyz', b'abc'):
+            nested.write_bytes(data)
+            with patch.object(downloads, '_digest', wraps=downloads._digest) as digest:
+                self.assertEqual(downloads.checkpoint_location(self.config, family, asset),
+                                 (target, nested if data == b'abc' else None))
+                self.assertEqual(digest.call_count, int(len(data) == 3))
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'abc')
+        with patch.object(split, 'weight_entries', side_effect=AssertionError('unexpected walk')):
+            self.assertEqual(downloads.checkpoint_location(self.config, family, asset), (target, target))
+
+    def test_seedvr_reuses_renamed_verified_model_and_vae(self):
+        assets = [replace(asset, size=3, sha256=sha256(data).hexdigest())
+                  for asset, data in zip(downloads.SEEDVR_FILES, (b'abc', b'def'))]
+        with patch.object(downloads, 'SEEDVR_FILES', assets):
+            for slot, data in enumerate((b'abc', b'def')):
+                root = self.config.path_vae if slot else self.config.paths_diffusion_models[0]
+                target = root / 'SeedVR2' / assets[slot].filename
+                nested = root / 'restoration' / 'renamed.safetensors'
+                nested.parent.mkdir(parents=True)
+                nested.write_bytes(data)
+                self.assertEqual(downloads.seedvr_location(self.config, slot), (target, nested))
+
+    def test_verified_fallback_directories_avoid_upscaler_and_reference_redownloads(self):
+        self.config.path_upscale_models = self.shared
+        self.config.path_clip_vision = self.shared
+        first = self.shared.parent / 'host'
+        second = self.shared.parent / 'legacy'
+        upscaler = replace(downloads.FOOOCUS_UPSCALER, size=3, sha256=sha256(b'abc').hexdigest())
+        vision = replace(downloads.SD_REFERENCE_FILES[0][2], size=3, sha256=sha256(b'abc').hexdigest())
+        refs = (('clip_vision', 'clip_vision_vit_h.safetensors', vision),)
+        alias = 'clip_vision_h.safetensors'
+        for root, data in ((first, b'xyz'), (second, b'abc')):
+            root.mkdir()
+            (root / upscaler.filename).write_bytes(data)
+            (root / alias).write_bytes(data)
+        env = {'FOOOCUS_CPP_LEGACY_ASSETS': os.pathsep.join(map(str, (first, second)))}
+        with patch.dict(os.environ, env), patch.object(downloads, 'SD_REFERENCE_FILES', refs), \
+                patch.object(downloads, 'FOOOCUS_UPSCALER', upscaler), patch.object(downloads, 'urlopen') as fetch:
+            self.assertEqual(downloads.installed_upscaler(self.shared), second / upscaler.filename)
+            self.assertEqual(downloads.reference_asset_location(self.config, *refs[0][:2]),
+                             (self.shared / refs[0][1], second / alias))
+            downloads.download_upscaler(self.config, Mock())
+            fetch.assert_not_called()
+            self.assertFalse(self.shared.exists())
+
+    def test_same_format_reference_alias_is_hash_checked(self):
+        from modules import sd_cpp_ip
+
+        asset = replace(downloads.SD_REFERENCE_FILES[0][2], size=3, sha256=sha256(b'abc').hexdigest())
+        refs = (('clip_vision', 'clip_vision_vit_h.safetensors', asset),)
+        self.config.path_clip_vision = self.shared
+        self.shared.mkdir()
+        alias = self.shared / 'clip_vision_h.safetensors'
+        with patch.object(downloads, 'SD_REFERENCE_FILES', refs), \
+                patch.dict(os.environ, {'FOOOCUS_CPP_LEGACY_ASSETS': ''}):
+            alias.write_bytes(b'xyz')
+            self.assertIsNone(downloads.reference_asset_location(
+                self.config, 'clip_vision', 'clip_vision_vit_h.safetensors')[1])
+            with self.assertRaises(sd_cpp.BackendError):
+                sd_cpp_ip._installed(self.shared, 'clip_vision_vit_h.safetensors', alias.name)
+            alias.write_bytes(b'abc')
+            self.assertEqual(downloads.reference_asset_location(
+                self.config, 'clip_vision', 'clip_vision_vit_h.safetensors')[1], alias)
+            self.assertEqual(sd_cpp_ip._installed(
+                self.shared, 'clip_vision_vit_h.safetensors', alias.name), alias.resolve())
+
     def test_disk_digest_cache_survives_restart_and_detects_replacement(self):
         self.shared.mkdir()
         path = self.shared / 'large.gguf'

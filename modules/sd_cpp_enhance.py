@@ -79,6 +79,8 @@ def stages(job, config, sam3_url):
     for region in result:
         region.check_local(config, sam3_url)
     if job.enhance_uov_method.casefold() != flags.disabled.casefold():
+        from modules.sd_cpp_finish import check_direct_assets
+        check_direct_assets(job.enhance_uov_method, config)
         before = job.enhance_uov_processing_order == flags.enhancement_uov_before
         result.insert(0 if before else len(result), job.enhance_uov_method)
     if not result:

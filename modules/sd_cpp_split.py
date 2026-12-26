@@ -75,10 +75,8 @@ def _compatible_path(path, slot, backend, matches=None):
     return inspect_header(path, _check_header, slot, backend)
 
 
-def _weight_candidates(root, slot, catalog, backends):
-    # On Windows, directory entries already include sizes. Avoid opening
-    # every unrelated weight twice for stat and symlink checks. Use a fresh
-    # Path.stat() below for real candidates, including file IDs on Windows.
+def weight_entries(root, suffixes):
+    """Walk a model root without recursing through links or Windows junctions."""
     pending = [root]
     while pending:
         try:
@@ -93,18 +91,24 @@ def _weight_candidates(root, slot, catalog, backends):
                                 continue
                             pending.append(entry.path)
                             continue
-                        if not entry.name.lower().endswith(('.gguf', '.safetensors', '.sft')):
-                            continue
-                        path = Path(entry.path)
-                        suffix = path.suffix.lower()
-                        if not suffix:
-                            continue
-                        if ((entry.stat().st_size, suffix) not in catalog.by_size and not entry.is_symlink()
-                                and not _matches_any(path, slot, backends)):
-                            continue
-                        yield path
+                        if entry.name.lower().endswith(suffixes):
+                            yield entry
                     except OSError:
                         continue
+        except OSError:
+            continue
+
+
+def _weight_candidates(root, slot, catalog, backends):
+    # Windows directory entries include sizes. Only inspect the file ID
+    # and contents of plausible matches, using a fresh Path.stat() in scan.
+    for entry in weight_entries(root, ('.gguf', '.safetensors', '.sft')):
+        path = Path(entry.path)
+        suffix = path.suffix.lower()
+        try:
+            if suffix and ((entry.stat().st_size, suffix) in catalog.by_size or entry.is_symlink()
+                           or _matches_any(path, slot, backends)):
+                yield path
         except OSError:
             continue
 

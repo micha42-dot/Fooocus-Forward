@@ -43,14 +43,21 @@ Fooocus Forward/
 |   `-- python.exe
 |-- test_cuda.py
 |-- Start-CPP.bat
+|-- Start-CUDA.bat
 `-- Start-CPP-Legacy.bat
 ```
 
 Put the absolute path to your existing models directory in `Modellordner.txt` next to
 `Start-CPP.bat`, or supply `Fooocus/models`. Run `Start-CPP.bat --check` to check CUDA.
 Open `Start-CPP.bat` and choose **Advanced → Models → Model Settings → Generation backend**.
-`Start-CPP-Legacy.bat` disables the experimental SDXL speed options. The portable launcher
-uses the existing Python installation and disables automatic model downloads.
+`Start-CUDA.bat` is a byte-identical compatibility alias for `Start-CPP.bat`.
+`Start-CPP-Legacy.bat` disables the experimental SDXL speed options and forwards
+command-line arguments. The portable launcher uses the existing Python
+installation and disables automatic model downloads.
+
+[CPP 1307 and automatic weight placement](docs/local-backends.md#optional-cpp-1307-and-automatic-weight-placement)
+are optional tests. The standard launcher still prefers 1265. Start with
+`Start-CPP.bat --cpp-1307 --check` after installing the separate runtime.
 
 See [local backends](docs/local-backends.md) for model downloads, supported LoRAs and image editing. To run a source checkout with installed dependencies and a local SD checkpoint,
 use `python launch.py --disable-model-download`.
@@ -124,7 +131,7 @@ inpaint model files. See [local backends](docs/local-backends.md) for the inpain
 
 ### External API models
 
-Choose **Other via API** as the base model, select a provider and model, and enter the corresponding key in the **API** tab. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.
+Manually choose **Other via API** as the base model. Forward switches to the Fooocus backend. Select a provider and model and enter the corresponding key in the **API** tab. Imported recipes require you to select the external model again before sending a request. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.
 
 The `.env` file is plain text and should be treated like a password file. Fooocus applies restrictive file permissions where supported, but the file must not be shared or included in release archives.
 

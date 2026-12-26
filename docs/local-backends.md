@@ -18,7 +18,15 @@ Forward verifies catalog weights on first use. This can take a while for large
 files. The image metadata writer reuses verified SHA-256 values while the file
 identity stays unchanged. New ControlNet and CLIP Vision downloads go into the
 configured model folders. The portable launcher can reuse verified copies of
-these assets from `Temp\Leer`.
+these assets from `Temp\Leer`. An explicit `Modellordner.txt` takes priority
+for new downloads. `LoRA-Ordner.txt` can override the LoRA location separately.
+Use **Check installed model files** after copying files into a shared library.
+For SD checkpoints, separate GGUF encoders and SeedVR2 assets, Forward also
+checks renamed files in subfolders by size and SHA-256 before downloading.
+
+Open `Fooocus/outputs/<date>/log.html` for the latest results. Large days are
+split into pages of up to 250 entries or about 1 MiB. Use **Older** and
+**Latest** to move between pages. Keep the `log-*.html` files beside the images.
 
 When you load a saved CPP text-to-image recipe with **After generation**,
 Forward restores the starting resolution before applying the saved upscale.
@@ -186,7 +194,7 @@ Compare and external API jobs do not use **After generation**.
   or in Enhance. The two optional files total about 3.96 GB.
 - **Krea Identity Edit.** Install the Identity Edit v1.1 LoRA and the Qwen3-VL
   vision projector if required. Select the LoRA and use Image Prompt. Supply the
-  subject image alone, or a scene followed by the subject image. Use CPP 1265.
+  subject image alone, or a scene followed by the subject image. Use CPP 1265 or 1307.
   The Style Reference LoRA uses the normal Krea Image Prompt workflow.
 
 ### CPP 1265 on Windows
@@ -221,6 +229,53 @@ for troubleshooting, set `FOOOCUS_CPP_REUSE=0`.
 The [upstream MIT license](https://github.com/leejet/stable-diffusion.cpp/blob/master-1265-7138cbe/LICENSE)
 and all bundled dependency notices are included in each runtime folder.
 Model weights and NVIDIA components have separate terms.
+
+### Optional CPP 1307 and automatic weight placement
+
+[Build 1307](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1307-0a45f1e)
+is a separate test runtime. Install the latest code sync next to the launchers.
+For the offline option, extract `Fooocus-Forward-CPP-1307-CUDA-Sync.zip` there
+instead. It includes the same application files plus `cuda-1307`. Keep your
+existing `cuda-1265` folder. For Vulkan use the corresponding VULKAN archive
+and `Start-Vulkan.bat`. The 1307 offline update does not include 1265.
+
+If you only have the small sync, use `.\Start-CPP.bat --install-cpp-1307`
+once to download the verified runtime. Skip this download if you extracted
+the 1307 offline ZIP. From PowerShell in the launcher folder, check the device
+and library before opening the UI.
+
+```powershell
+.\Start-CPP.bat --cpp-1307 --check
+.\Start-CPP.bat --cpp-1307
+```
+
+Close Forward between launches. To compare one change at a time, repeat
+the same two-image order with a fixed seed, prompt, model and LoRAs.
+Keep the first and second image timings separate. Use the normal CPP backend.
+Compare SDXL deliberately disables the default SDXL speed options.
+
+| Command | Runtime | Split-model weights |
+| --- | --- | --- |
+| `.\Start-CPP.bat` | 1265 when installed | CPU offload |
+| `.\Start-CPP.bat --auto-fit` | 1265 when installed | Automatic |
+| `.\Start-CPP.bat --cpp-1307` | 1307 | CPU offload |
+| `.\Start-CPP.bat --cpp-1307 --auto-fit` | 1307 | Automatic |
+
+`--auto-fit` or `FOOOCUS_CPP_PLACEMENT=auto` lets the engine choose where
+to keep FLUX, Z-Image and Krea weights. The default is `cpu`. GPU computation
+is available with both options. Krea Identity Edit and Z-Image Control use
+their own workflow loaders. Ordinary SDXL and SD 1.5 placement is unchanged.
+Check `Fooocus/outputs/vergleich.jsonl` for the runtime label, placement
+counters, sampling times and context reuse. On memory pressure, omit
+`--auto-fit` and clear the environment override. Use `--cpp-1265` to select
+the original version explicitly. No file replacement is needed to switch.
+
+For an independent LoRA experiment set `FOOOCUS_CPP_LORA_REUSE=1`. Only
+multiplier changes on an otherwise identical set of files can keep the helper
+alive. This is disabled by default. Check A → B → A → disabled against fresh
+runs with the same seed. Compare fine details and image hashes before relying
+on this option. Replacing, adding or removing an adapter always reloads the
+context.
 
 ### Krea 2 Turbo references
 
@@ -327,9 +382,10 @@ Choose **stable-diffusion.cpp** and Standard guidance with Speed or Quality.
 Use complete local .safetensors checkpoints — the engine reads no .ckpt
 pickles. The portable pair from `tools/sd_cpp` (`Konvertiere-ckpt.bat` +
 `convert_ckpt_standalone.py`) writes a separate .safetensors file for trusted checkpoints only. It refuses to overwrite an existing file. To use it, drop both files into
-`models/checkpoints` and drag the model onto the .bat. Input Image, Enhance
-and Compare remain SDXL-only. The SDXL speed experiments stay off during
-SD 1.5 jobs.
+`models/checkpoints` and drag the model onto the .bat. SD 1.5 supports
+variations, upscaling, masked edits and Enhance. Install the matching
+reference weights for Image Prompt. Compare and the SDXL speed options
+are reserved for SDXL.
 
 - For text to image select SD 1.5 under **Base Model** and leave **Refiner**
   empty. Start at 512 x 512. Use SD 1.5 LoRAs only. The portable starter's
@@ -338,8 +394,10 @@ SD 1.5 jobs.
   Leave UCache off. Use Karras, normal, sgm_uniform or exponential. At 30
   steps, **Refiner Switch At** 0.8 runs 24 base steps and 6 refiner steps.
   An earlier switch gives SD 1.5 more influence. Both stages need a step.
-  LoRAs and an external VAE apply only to SDXL. The switch closes the SDXL
-  process before loading the refiner. Repeated images reload both models.
+  The external VAE applies to SDXL. Forward routes matching LoRAs to the
+  respective stages. For adapters without metadata, place SD 1.5 LoRAs
+  under `loras/SD15/`. The worker groups SDXL base passes before switching
+  to SD 1.5, so a series can reuse one model context per stage.
 
 CPP finishes the SDXL portion at zero sigma and passes the RGB result to
 the SD 1.5 VAE at the same resolution. The second pass uses the remaining
@@ -403,10 +461,12 @@ installed Python environment and local models and write to `Fooocus/outputs`.
 
 | Package | Launcher | Runtime | Separate settings |
 | --- | --- | --- | --- |
-| CUDA 12 (default) | `Start-CPP.bat` or `Start-CUDA.bat` | `cuda-1265/` | `Test-Konfiguration-CUDA.txt` |
+| CUDA 12 (default) | `Start-CPP.bat`, `Start-CUDA.bat` (compatibility alias), `Start-CPP-Legacy.bat` | `cuda-1265/` | `Test-Konfiguration-CUDA.txt` |
 | Vulkan (optional) | `Start-Vulkan.bat` | `vulkan-1265/` | `Test-Konfiguration.txt` |
 
-Both starters open **stable-diffusion.cpp** directly. Under **Advanced → Models**,
+The launchers open **stable-diffusion.cpp** directly. `Start-CUDA.bat` is
+byte-identical to `Start-CPP.bat`; the Legacy starter opts out of speed
+experiments and forwards its command-line arguments. Under **Advanced → Models**,
 switch to **Fooocus** or **Compare SDXL (one pair)** as needed. Keep both
 runtime folders separate. The optional Vulkan build with `fooocus-cli.exe`
 supports the custom inpaint head and patch. The CUDA package uses upstream
@@ -421,7 +481,7 @@ stops startup. Check for `[CUDA] sd-cli: CUDA0` and the GPU name.
 
 For text-to-image jobs, including UCache and tiled VAE, Forward can keep one local CPP process and
 its model context alive between images. The helper uses the shared library
-from build `7138cbe` beside `sd-cli`. It receives prompts and returns RGB
+from the selected build beside `sd-cli`. It receives prompts and returns RGB
 pixels and previews through private pipes. No extra Python installation or
 network service is needed. If the library is missing or incompatible, Forward
 uses the CLI.
@@ -445,8 +505,10 @@ passes, standard masked edits, native FLUX.2 and FLUX.3 references and masked
 Z-Image references can also reuse the model. The helper receives fresh RGB
 pixels, optional grayscale masks and reference images for each request. It uses
 the same strength and schedule as the CLI. Fooocus head/patch edits, Krea
-references, Image Prompt scripts, Enhance and safety filtering keep their
-existing paths. GPU upscalers can require an earlier release.
+references, Image Prompt scripts and safety filtering keep their existing
+paths. Enhance can reuse the context when its only operation is a variation.
+Detectors and GPU upscalers can require an earlier release. Fast Upscale
+and SeedVR2 check required weights before generating the source image.
 
 In the benchmark log, `cpp_context_start` and `cpp_context_reuse` count completed
 helper renders with a new or existing context. `cpp_cli` counts completed CLI
@@ -571,12 +633,18 @@ folder or background disk activity become measurable and attributable.
 
 **Der Standard: `Start-CPP.bat` startet direkt mit SageAttention + Spectrum Light.** Der Starter setzt `FOOOCUS_CPP_SPEED=sage-spectrum`, aber nur, wenn die Variable noch nicht definiert ist — wer sie selbst setzt, gewinnt. Gemessen auf der RTX 4060: 25,45 s warm (0,717 s/Schritt) gegen ~22,9 s Classic und ~34,7 s für den unmodifizierten CPP-Pfad. Die Engine behält die volle CFG-Führung. DPM++ 2M SDE oder Euler mit mindestens 12 Steps, UCache und tiled VAE aus.
 
-**Die verbleibenden Starter** (gemessen auf der RTX 4060, warm, 1152×896, 30 Steps, 2 LoRAs; Classic-Referenz ≈ 22–23 s):
+**Die CUDA-Starter** (gemessen auf der RTX 4060, warm, 1152×896, 30 Steps, 2 LoRAs; Classic-Referenz ≈ 22–23 s):
 
 | Starter | Wirkung | Gemessen | Qualität |
 |---|---|---|---|
 | `Start-CPP.bat` | **Standard**: `sage-spectrum` als Default | 25,45 s warm (0,717 s/Schritt) | „ziemlich gut", modellabhängig |
+| `Start-CUDA.bat` | Kompatibilitätsalias, byte-identisch mit `Start-CPP.bat` | wie `Start-CPP.bat` | wie `Start-CPP.bat` |
 | `Start-CPP-Legacy.bat` | unmodifizierter Pfad, keine Speed-Experimente (`FOOOCUS_CPP_SPEED=none`) | ~34,7 s | gut (Engine-Referenz, Wiederherstellung) |
+
+`Start-Vulkan.bat` ist der separate optionale Vulkan-Einstieg; seine Messwerte
+sind nicht mit den CUDA-Werten vermischt. Unbekannte `FOOOCUS_CPP_SPEED`-Werte
+werden jetzt beim Start und vor der Generation abgelehnt, statt still den
+Regular Path zu benchmarken.
 
 **Wichtig: Die Qualität ist modellabhängig.** Beide Bausteine sind verlustbehaftete Näherungen (quantisierte Attention, vorhergesagte Schritte), und manche Modelle vertragen sie schlecht. Pro Modell einmal die Detail-Leiter laufen lassen (siehe „Diagnose fine-detail differences"): Sie rendert die Varianten seitenweise bei gleichem Seed — Standard (Referenz, ~34,7 s), Spectrum (28,66 s), Sage (29,4 s), Sage+Spectrum (25,45 s), INT8 (26,41 s), INT8+Spectrum — und zeigt sofort, welcher Baustein bei diesem Modell Qualität kostet. Fällt der Standard bei einem Modell durch, bleibt `Start-CPP-Legacy.bat`.
 
@@ -936,7 +1004,10 @@ python tools/sd_cpp/package_windows.py sd-master-7138cbe-bin-win-vulkan-x64.zip 
 For offline working-tree updates put the original archives and the Vulkan
 companion in `release/SDXL-Test` and run
 `python -m tools.build_sync --runtime cuda --runtime vulkan`. Omit the
-runtime options for a small code-only update.
+runtime options for a small code-only update. Add
+`--test-runtime cuda --test-runtime vulkan` for the optional 1307 updates
+when the original 1307 archives are present. All updates built together
+share the same application sync ID.
 
 ## Portable defaults and sampler selection
 
@@ -955,6 +1026,14 @@ build exposes 21 distinct sampling methods. The additional `ddim` entry follows
 Fooocus's Euler path for unmasked images only. Use native Fooocus for masked
 DDIM, UniPC or DPM++ 3M SDE. The comparison selector lists shared choices.
 The UI remembers each renderer's last selection during the session.
+
+`ddim_uniform` keeps Forward's established CPP schedule: it uses a floor stride
+from timestep 1, reverses the values and truncates them to the requested steps
+plus a final zero. For step counts that do not divide 1000, Classic's
+`ddim_scheduler` while-loop can emit one additional sigma and a different last
+nonzero timestep (for example 7 and 30 steps). This difference is covered by
+regression tests and is intentionally left unchanged during maintenance; aligning
+the two engines would change existing CPP images and needs a separate decision.
 
 On an 8 GB card, close other Fooocus processes before testing. The console
 reports free CUDA memory when available. Check the sd-cli device log separately
@@ -1084,6 +1163,15 @@ Nothing is downloaded. The vision input is 224 × 224. CPP uses its own
 IP-Adapter attention weighting, so a native weight may need adjustment.
 The DGL sampler uses the selected scheduler and a normalized training time
 of `1 - Stop At` to determine the last active noise level.
+
+For DGL workflows, Forward forwards only supported context options (`mmap`,
+convolution, linear type, tensor rules, CFG batching and logging). Prompt,
+sampler, attention and VAE settings remain embedded in the generated script;
+they are not duplicated as conflicting CLI options. Status messages are derived
+from the actual command, and requested options that are inactive for a workflow
+are labeled as such. Same-format reference aliases such as
+`clip_vision_h.safetensors` must pass the catalog SHA-256 check; legacy `.bin`
+adapters remain a separate compatibility path.
 
 Run `python tools/sd_cpp/check_ip_adapter.py path/to/sd-cli.exe` to validate
 the single and combined reference programs and run a miniature adapter

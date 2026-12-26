@@ -2,6 +2,7 @@
 
 import ast
 import json
+import math
 from importlib.util import find_spec
 import os
 from dataclasses import replace
@@ -154,6 +155,26 @@ class TestSDCpp(unittest.TestCase):
             replace(self.request, sampler='ddim', mask=np.ones((80, 64), np.uint8)).arguments()
         with self.assertRaisesRegex(sd_cpp.BackendError, 'Turbo'):
             replace(self.request, scheduler='turbo', steps=11).arguments()
+
+    def test_ddim_uniform_preserves_cpp_non_divisor_schedule(self):
+        betas = np.linspace(math.sqrt(.00085), math.sqrt(.012), 1000) ** 2
+        alphas = np.cumprod(1. - betas)
+        table = np.sqrt((1. - alphas) / alphas)
+        expected = {
+            4: [751, 501, 251, 1],
+            7: [995, 853, 711, 569, 427, 285, 143],
+            30: list(range(991, 0, -33))[:30],
+        }
+        for steps, indices in expected.items():
+            with self.subTest(steps=steps):
+                levels = sd_cpp.custom_sigmas('ddim_uniform', steps, 'euler')
+                self.assertEqual(len(levels), steps + 1)
+                self.assertEqual(levels[-1], 0.)
+                np.testing.assert_allclose(levels, table[indices].tolist() + [0.], rtol=1e-6)
+        # Classic's loop retains the final timestep 1 for 7 and 30 steps;
+        # Forward deliberately keeps its existing truncated CPP sequence.
+        self.assertEqual(expected[7][-1], 143)
+        self.assertEqual(expected[30][-1], 34)
 
     @requires_torch
     def test_custom_sdxl_schedules(self):
@@ -316,13 +337,17 @@ runpy.run_path('test_vulkan.py')
         self.assertIn('Vulkan0', result.stdout)
         self.assertFalse((self.root / 'Test-Konfiguration.txt').exists())
 
-    def test_cuda_mmap_only_for_portable_text_to_image(self):
+    def test_cuda_mmap_for_stock_text_and_image_paths(self):
         import os
         with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='1'):
             self.assertIn('--mmap', self.request.arguments())
             edit = replace(self.request, init_image=np.zeros((80, 64, 3), np.uint8))
-            self.assertNotIn('--mmap', edit.arguments())
+            self.assertIn('--mmap', edit.arguments())
+            self.assertNotIn('--mmap', replace(self.request, image_prompts=Mock()).arguments())
+            companion = replace(edit, mask=np.full((80, 64), 255, np.uint8), fooocus=Mock(mode='empty'))
+            self.assertNotIn('--mmap', companion.arguments())
             os.environ['FOOOCUS_CPP_DEVICE'] = 'vulkan'
+            self.assertNotIn('--mmap', edit.arguments())
             self.assertNotIn('--mmap', self.request.arguments())
             os.environ.update(FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_MMAP='0')
             self.assertNotIn('--mmap', self.request.arguments())
@@ -466,6 +491,13 @@ runpy.run_path('test_vulkan.py')
                 self.assertEqual(task.cpp_ucache, expected in (sd_cpp.COMPARE, sd_cpp.SD_CPP))
                 self.assertEqual(task.cpp_tiled_vae, expected in (sd_cpp.COMPARE, sd_cpp.SD_CPP))
                 self.assertEqual(task.composition, EMPTY_COMPOSITION)
+                for tab in ('desc', 'metadata', 'inpaint', 'ip', 'uov', 'enhance'):
+                    inputs.update(input_image_checkbox=True, current_tab=tab,
+                                  enhance_checkbox=True, enhance_uov_method=flags.disabled)
+                    exec(compile(controls, '<controls>', 'exec'), inputs)
+                    task = env['AsyncTask'](inputs['ctrls'][1:])
+                    self.assertEqual(task.input_image_checkbox, tab not in ('desc', 'metadata'))
+                    self.assertFalse(task.should_enhance)
 
     def test_previous_tab_supplies_missing_tiled_vae_before_gradio_validation(self):
         source = (Path(__file__).resolve().parents[1] / 'webui.py').read_bytes()
@@ -1579,6 +1611,74 @@ runpy.run_path('test_vulkan.py')
         self.assertEqual(env['handler'].call_count, 1)
         self.assertFalse(job.last_stop)
         self.assertTrue(job.interrupted)
+
+    def test_seedvr_enhance_is_cpp_only_even_on_generated_sources(self):
+        env, job, _ = self.worker_fixture()
+        job.current_tab, job.enhance_checkbox = 'uov', True
+        job.enhance_uov_method = flags.upscale_seedvr
+        for job.renderer in (sd_cpp.NATIVE, sd_cpp.ADVANCED):
+            for job.input_image_checkbox in (False, True):
+                with self.assertRaisesRegex(sd_cpp.BackendError, 'SeedVR2'):
+                    env['run_generation'](job)
+        env['handler'].assert_not_called()
+        env['pipeline'].release_models.assert_not_called()
+        job.renderer, job.enhance_checkbox = sd_cpp.NATIVE, False
+        job.input_image_checkbox, job.uov_method = False, flags.upscale_seedvr
+        env['run_generation'](job)
+        env['handler'].assert_called_once_with(job)
+
+    def test_enhance_direct_assets_are_checked_before_the_first_render(self):
+        from modules import sd_cpp_downloads as downloads
+        env, job, _ = self.worker_fixture()
+        job.renderer, job.enhance_checkbox = sd_cpp.SD_CPP, True
+        # The pixel module imports OpenCV, but no pixels should be processed here.
+        with (patch.dict(sys.modules, {} if find_spec('cv2') else {'cv2': SimpleNamespace()}),
+              patch.object(downloads, 'seedvr_location', return_value=(None, None)),
+              patch.object(downloads, 'installed_upscaler', return_value=None),
+              patch.object(sd_cpp, 'render') as render):
+            for method, error in ((flags.upscale_seedvr, 'SeedVR2'), (flags.upscale_fast, 'Fooocus Upscaler')):
+                job.enhance_uov_method = method.casefold()
+                with self.assertRaisesRegex(sd_cpp.BackendError, error):
+                    env['run_generation'](job)
+            render.assert_not_called()
+            env['pipeline'].release_models.assert_not_called()
+            env['prepare_prompt_tasks'].assert_not_called()
+
+    def test_variation_only_enhance_reuses_source_context_without_speed_changes(self):
+        from modules.sd_cpp_session import prepare
+        env, job, tasks = self.worker_fixture()
+        job.renderer, job.enhance_checkbox, job.black_out_nsfw = sd_cpp.SD_CPP, True, False
+        job.enhance_uov_method = flags.subtle_variation
+        job.overwrite_step, job.image_number = -1, 1
+        pixels = np.zeros((1024, 1024, 3), np.uint8)
+        env['prepare_prompt_tasks'].side_effect = lambda *a, **kw: ([dict(tasks[0])], [], True)
+        with (patch.dict(sys.modules, {} if find_spec('cv2') else {'cv2': SimpleNamespace()}),
+              patch.dict(os.environ, FOOOCUS_CPP_DEVICE='cuda', FOOOCUS_CPP_SPEED='sage-spectrum'),
+              patch.object(sd_cpp.session, 'release') as release,
+              patch.object(sd_cpp, 'render', return_value=pixels) as render):
+            env['run_generation'](job)
+            release.assert_not_called()
+            base, variation = [call.args[1] for call in render.call_args_list]
+            self.assertIsNone(base.init_image)
+            self.assertIsNotNone(variation.init_image)
+            for request in (base, variation):
+                self.assertTrue(request.can_reuse)
+                self.assertIsNone(request.speed_mode)
+            self.assertEqual(prepare(self.path, base, True, True)[0], prepare(self.path, variation, True, True)[0])
+            job.input_image_checkbox, job.current_tab, job.enhance_input_image = True, 'enhance', pixels
+            for safety in (False, True):
+                job.black_out_nsfw = safety
+                env['default_censor'].return_value = [pixels]
+                render.reset_mock()
+                release.reset_mock()
+                env['run_generation'](job)
+                self.assertEqual(render.call_count, 1)
+                self.assertEqual(render.call_args.args[1].can_reuse, not safety)
+                self.assertEqual(release.called, safety)
+        job.enhance_ctrls = [['face']]
+        self.assertFalse(sd_cpp.variation_only(job))
+        job.enhance_ctrls, job.enhance_uov_method = [], flags.upscale_2
+        self.assertFalse(sd_cpp.variation_only(job))
 
     def test_missing_base_model_stops_before_loading_or_rendering(self):
         env, job, _ = self.worker_fixture()

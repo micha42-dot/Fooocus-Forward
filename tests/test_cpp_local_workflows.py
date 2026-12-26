@@ -64,6 +64,10 @@ class LocalWorkflows(unittest.TestCase):
             tiled = (folder / 'workflow.dgl').read_text(encoding='utf-8')
             self.assertIn('scheduler = "simple"', tiled)
             self.assertIn('tiling = tiling()', tiled)
+            with patch.dict(os.environ, FOOOCUS_CPP_RUNTIME_TAG='0a45f1e'):
+                self.assertIn('workflow.dgl', req.arguments())
+                sd_cpp_workflows.write_identity(folder, req, True)
+                self.assertEqual((folder / 'workflow.dgl').read_text(encoding='utf-8'), text)
 
     def test_missing_restore_output_reports_a_backend_error(self):
         with patch.object(sd_cpp_workflows, '_run'):

@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 
 from modules.sd_cpp import BackendError, Cancelled, _run, session
+from modules.sd_cpp_helper import CPP_VERSION, WORKFLOW_COMMITS
 from modules.sd_cpp_sdxl import literal
 
 
@@ -27,8 +28,9 @@ def _program(directory, template, variables, preview=False, tiled=False):
 
 
 def write_identity(directory, req, preview):
-    if os.environ.get('FOOOCUS_CPP_RUNTIME_TAG') != '7138cbe':
-        raise BackendError('Krea Identity Edit requires CPP 1265. Upgrade with --install-cpp-1265.')
+    if os.environ.get('FOOOCUS_CPP_RUNTIME_TAG') not in WORKFLOW_COMMITS:
+        raise BackendError(f'Krea Identity Edit requires CPP {CPP_VERSION}. '
+                           f'Upgrade with --install-cpp-{CPP_VERSION}.')
     if len(req.references) not in (1, 2):
         raise BackendError('Krea Identity Edit accepts the subject image and an optional scene image before it.')
     prompt = req.prompt.strip()

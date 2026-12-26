@@ -1,5 +1,6 @@
 import os
 import multiprocessing
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,6 +92,87 @@ class TestExternalAPILog(unittest.TestCase):
             for owner in ('parent', 'child'):
                 for index in range(5):
                     self.assertEqual(text.count(f'id="{owner}-{index}_png"'), 1)
+
+    @staticmethod
+    def _append(root, index):
+        name = f'image-{index}.png'
+        private_logger.write_history('day', str(root / name), name, [], None)
+
+    def _older(self, page):
+        match = re.search(r'href="(log-[0-9a-f]{32}\.html)">Older</a>', page.read_text(encoding='utf-8'))
+        self.assertIsNotNone(match)
+        return page.with_name(match[1])
+
+    def test_history_rolls_over_and_preserves_every_link_across_appends(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(private_logger, '_HISTORY_MAX_ENTRIES', 2):
+            root = Path(directory)
+            latest = root / 'log.html'
+            for index in range(2):
+                self._append(root, index)
+            first = latest.read_bytes()
+            self.assertNotIn(b'>Older</a>', first)
+            for index in range(2, 6):
+                self._append(root, index)
+            middle = self._older(latest)
+            oldest = self._older(middle)
+            self.assertEqual(oldest.read_bytes(), first)
+            for page, indices in ((latest, [5, 4]), (middle, [3, 2]), (oldest, [1, 0])):
+                html = page.read_text(encoding='utf-8')
+                self.assertIn('href="log.html">Latest</a>', html)
+                self.assertEqual(re.findall(r'id="image-(\d+)_png"', html), list(map(str, indices)))
+                self.assertEqual(html.count('<!--fooocus-log-split-->'), 2)
+            self.assertEqual(len(list(root.glob('log*.html'))), 3)
+
+    def test_oversized_legacy_log_streams_to_archive_without_hard_links(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(private_logger.os, 'link', side_effect=OSError):
+            root = Path(directory)
+            latest = root / 'log.html'
+            original = b'<html><body>' + b'x' * (1024 * 1024) + b'</body></html>'
+            latest.write_bytes(original)
+            self._append(root, 1)
+            self._append(root, 2)
+            self.assertEqual(self._older(latest).read_bytes(), original)
+            self.assertLess(latest.stat().st_size, 16384)
+            self.assertEqual(list(root.glob('*.tmp')), [])
+
+    def test_legacy_split_history_and_unrecognized_documents_survive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest = root / 'log.html'
+            latest.write_bytes(b'<html><!--fooocus-log-split-->old entry<!--fooocus-log-split--></html>')
+            self._append(root, 1)
+            self.assertEqual(latest.read_bytes().count(b'old entry'), 1)
+            self.assertNotIn(b'>Older</a>', latest.read_bytes())
+            for original in (b'<HTML><body>legacy</body></HTML>',
+                             b'old<!--fooocus-log-split-->partial<!--fooocus-log-split-->end<!--fooocus-log-split-->'):
+                latest.write_bytes(original)
+                self._append(root, 2)
+                self.assertEqual(self._older(latest).read_bytes(), original)
+
+    def test_rollover_replace_failure_leaves_the_entire_previous_chain_intact(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(private_logger, '_HISTORY_MAX_ENTRIES', 1):
+            root = Path(directory)
+            latest = root / 'log.html'
+            self._append(root, 0)
+            self._append(root, 1)
+            before = {path.name: path.read_bytes() for path in root.glob('*.html')}
+            replace = os.replace
+
+            def fail_latest(source, target):
+                if Path(target) == latest:
+                    raise PermissionError('busy')
+                replace(source, target)
+
+            for hard_links in (True, False):
+                link = os.link if hard_links else None
+                with (patch.object(private_logger.os, 'replace', side_effect=fail_latest),
+                      patch.object(private_logger.os, 'link', side_effect=link or OSError),
+                      self.assertRaisesRegex(PermissionError, 'busy')):
+                    self._append(root, 2)
+                self.assertEqual({path.name: path.read_bytes() for path in root.glob('*.html')}, before)
+                self.assertEqual(list(root.glob('*.tmp')), [])
+            self._append(root, 2)
+            self.assertEqual(self._older(latest).read_bytes(), before['log.html'])
 
     def test_failed_history_replace_keeps_the_previous_log(self):
         with tempfile.TemporaryDirectory() as directory:

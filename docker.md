@@ -23,7 +23,7 @@ docker compose build --no-cache
 docker compose up
 ```
 
-Docker may otherwise reuse the old `pip install` layer. In particular, adding or changing a pin such as `Jinja2==3.1.3` in `requirements_versions.txt` alone does not replace packages in an already cached image.
+Docker may otherwise reuse the old `pip install` layer. In particular, adding or changing a constraint such as `starlette<1.0.0` in `requirements_versions.txt` alone does not replace packages in an already cached image.
 
 ### Running with Docker
 

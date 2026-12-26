@@ -60,13 +60,49 @@ class ConvertCkptTest(unittest.TestCase):
             self.assertEqual(ckpt.main(['x', str(src)]), 1)
             self.assertEqual(dest.read_bytes(), b'keep')
 
+    def test_legacy_zip_retries_without_mmap(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from zipfile import ZipFile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'legacy.ckpt'
+            with ZipFile(source, 'w') as archive:
+                archive.writestr('data.pkl', b'fixture')
+            calls = []
+
+            def load(path, map_location=None, weights_only=False, mmap=None, **kwargs):
+                record = dict(map_location=map_location, weights_only=weights_only, **kwargs)
+                if mmap is not None:
+                    record['mmap'] = mmap
+                calls.append(record)
+                if mmap:
+                    raise RuntimeError('mmap is unavailable for this legacy archive')
+                return {'weight': FakeTensor()}
+
+            def save_file(tensors, target):
+                Path(target).write_bytes(b'converted')
+
+            fake_torch = SimpleNamespace(load=load)
+            fake_safetensors = SimpleNamespace(save_file=save_file)
+            with patch.dict(sys.modules, {'torch': fake_torch, 'safetensors.torch': fake_safetensors}):
+                self.assertEqual(ckpt.main(['x', str(source)]), 0)
+            self.assertTrue(calls[0].get('mmap'))
+            self.assertNotIn('mmap', calls[1])
+            self.assertEqual(source.with_suffix('.safetensors').read_bytes(), b'converted')
+
     def test_main_rejects_unsupported_names_before_torch_imports(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             (folder / 'modell.bin').write_bytes(b'x')
+            (folder / 'modell.safetensors').write_bytes(b'already converted')
+            (folder / 'modell.xyz').write_bytes(b'x')
             self.assertEqual(ckpt.main(['x', str(folder / 'modell.safetensors')]), 0)
             self.assertEqual(ckpt.main(['x', str(folder / 'modell.xyz')]), 2)
             self.assertEqual(ckpt.main(['x', str(folder / 'fehlt.ckpt')]), 1)
+            self.assertEqual(ckpt.main(['x', str(folder / 'fehlt.safetensors')]), 1)
+            self.assertEqual(ckpt.main(['x', str(folder / 'fehlt.xyz')]), 2)
             # A real pickle suffix reaches the torch import; without torch it
             # reports the missing dependency instead of crashing.
             self.assertEqual(ckpt.main(['x', str(folder / 'modell.bin')]), 1)

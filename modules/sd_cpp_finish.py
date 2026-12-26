@@ -100,6 +100,17 @@ def check_diffusion_size(height, width):
         raise sd_cpp.BackendError('Use Tiled Detail 2x for a large second pass, or choose a smaller starting size.')
 
 
+def check_direct_assets(method, config):
+    """Both Enhance and After generation need these files before the first render."""
+    from modules import sd_cpp_downloads as downloads
+    if method.casefold() == flags.upscale_fast.casefold() and not downloads.installed_upscaler(
+            config.path_upscale_models):
+        raise sd_cpp.BackendError('Install the Fooocus Upscaler under Advanced > Model Downloads.')
+    if method.casefold() == flags.upscale_seedvr.casefold() and any(
+            not downloads.seedvr_location(config, slot)[1] for slot in range(len(downloads.SEEDVR_FILES))):
+        raise sd_cpp.BackendError('Install both SeedVR2 files under Advanced > Model Downloads.')
+
+
 def resolve(job, config):
     """Validate weights before starting the expensive first pass."""
     options = getattr(job, 'cpp_finish', None)
@@ -111,12 +122,7 @@ def resolve(job, config):
             raise sd_cpp.BackendError('Check the High-Res step count.')
         return HighRes(method, strength, int(steps) or HIGH_RES_STEPS)
     if method in DIRECT:
-        from modules import sd_cpp_downloads as downloads
-        if method == flags.upscale_fast and not downloads.installed_upscaler(config.path_upscale_models):
-            raise sd_cpp.BackendError('Install the Fooocus Upscaler under Advanced > Model Downloads.')
-        if method == flags.upscale_seedvr and any(
-                not downloads.seedvr_location(config, slot)[1] for slot in range(len(downloads.SEEDVR_FILES))):
-            raise sd_cpp.BackendError('Install both SeedVR2 files under Advanced > Model Downloads.')
+        check_direct_assets(method, config)
         return Finish(method, '', 0., 0, keep)
     if method not in DIFFUSION or not target or target.startswith(sd_cpp_split.HEADING):
         raise sd_cpp.BackendError('Choose a local second model under Models > After generation.')

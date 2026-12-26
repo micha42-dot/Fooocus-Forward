@@ -18,15 +18,22 @@ class Reference:
 
 
 def _installed(folder, *names):
-    from modules.sd_cpp_downloads import SD_REFERENCE_FILES, installed_asset
+    from modules.sd_cpp_downloads import (REFERENCE_ALIASES, SD_REFERENCE_FILES,
+                                          installed_alternative, installed_asset)
     catalog = {name: asset for _, name, asset in SD_REFERENCE_FILES}
     for name in names:
         path = Path(folder) / name
-        if name in catalog:
-            path = installed_asset(path, catalog[name])
-            if path is not None:
-                return path.resolve()
+        catalog_name = REFERENCE_ALIASES.get(name, name)
+        asset = catalog.get(catalog_name)
+        if asset is not None:
+            installed = (installed_asset(path, asset) if name == catalog_name
+                         else installed_alternative(path, asset))
+            if installed is not None:
+                return installed.resolve()
         elif path.is_file() and path.stat().st_size:
+            # Face adapters and legacy .bin files predate the shared catalog.
+            # Keep their established local-file behavior; same-format aliases
+            # listed in REFERENCE_ALIASES never take this unverified branch.
             return path.resolve()
     raise BackendError(f'Missing local Image Prompt file in {folder}: {" or ".join(names)}')
 

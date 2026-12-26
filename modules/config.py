@@ -875,7 +875,9 @@ def get_model_filenames(folder_paths, extensions=None, name_filter=None):
 
 def update_files():
     global model_filenames, lora_filenames, vae_filenames, wildcard_filenames, available_presets
+    from modules.model_families import prune_checkpoint_cache
     model_filenames = get_model_filenames(paths_checkpoints)
+    prune_checkpoint_cache(model_filenames, paths_checkpoints)
     lora_filenames = get_model_filenames(paths_loras)
     vae_filenames = get_model_filenames(path_vae)
     wildcard_filenames = get_files_from_folder(path_wildcards, ['.txt'])

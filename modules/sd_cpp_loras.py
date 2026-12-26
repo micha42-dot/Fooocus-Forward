@@ -69,6 +69,8 @@ def route(selected, resolved, sd1, refiner, warn):
         path, weight = adapter
         try:
             kind = inspect_lora(path, file_signature(path))
+        except BackendError:
+            raise
         except Exception as exc:
             raise BackendError(f'Cannot inspect LoRA header: {name}') from exc
         if kind is None:

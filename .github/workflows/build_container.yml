@@ -1,14 +1,67 @@
-name: Docker image build
+name: Forward checks and container build
 
 on:
+  pull_request:
   push:
     branches:
       - main
     tags:
       - v*
 
+permissions:
+  contents: read
+
 jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      GRADIO_ANALYTICS_ENABLED: 'False'
+      HF_HUB_OFFLINE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install CPU test dependencies from the application requirements
+        shell: bash
+        run: |
+          grep -Ei '^(numpy|pillow|filelock|safetensors|packaging|pyyaml|psutil|httpx|fastapi|starlette|jinja2|gradio)[=<>]' requirements_versions.txt > cpu-requirements.txt
+          python -m pip install -r cpu-requirements.txt "huggingface-hub<1"
+          python -m pip check
+      - name: Test model discovery, settings, generation, packaging and local HTTP
+        run: >-
+          python -B -m unittest -b
+          tests.test_module_graph tests.test_model_families tests.test_config_persistence
+          tests.test_shared_downloads tests.test_cpp_local_workflows tests.test_cpp_loras
+          tests.test_cpp_models tests.test_cpp_flux tests.test_cpp_zimage tests.test_cpp_speed
+          tests.test_sd_cpp_session tests.test_sd_cpp tests.test_worker_queue
+          tests.test_settings_choices tests.test_metadata_import tests.test_external_api_log
+          tests.test_web_bootstrap tests.test_docker_config tests.test_composition
+          tests.test_portable_start tests.test_release_assets
+      - name: Check the local sync payload
+        run: python -B -m tools.build_sync
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --no-package-lock playwright@1.56.1
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/test_composition_ui.cjs
+
   build-and-push-image:
+    if: github.event_name == 'push'
+    needs: [check, browser]
     runs-on: ubuntu-latest
 
     permissions:

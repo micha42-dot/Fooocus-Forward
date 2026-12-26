@@ -206,6 +206,26 @@ class TestSession(unittest.TestCase):
         self.draw(req)
         self.assertIsNotNone(second.poll())
 
+    def test_experimental_lora_reuse_changes_only_weights_and_never_ignores_file_changes(self):
+        adapter = self.cli.with_name('adapter.safetensors')
+        adapter.touch()
+        with patch.dict(os.environ, FOOOCUS_CPP_LORA_REUSE='1'):
+            first = None
+            for weight in (.7, .3, .7):
+                req = replace(self.req, loras=((adapter, weight),))
+                _, job = runtime.prepare(self.library, req, False, False)
+                self.assertEqual(job['image']['loras'], [(str(adapter.resolve()), weight)])
+                self.draw(req)
+                if first is None:
+                    first = self.session.process
+                self.assertIs(self.session.process, first)
+            adapter.write_bytes(b'changed')
+            self.draw(req)
+            self.assertIsNotNone(first.poll())
+            second = self.session.process
+            self.draw(self.req)
+            self.assertIsNotNone(second.poll())
+
     def test_variations_share_runtime_but_use_each_rgb_source_and_seed(self):
         with patch.object(sd_cpp, '_run', side_effect=AssertionError('unexpected fallback')):
             for seed in (42, 43):

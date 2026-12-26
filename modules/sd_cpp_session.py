@@ -77,7 +77,9 @@ def prepare(library, req, preview, mmap):
                       'hires.denoising_strength': float(req.hires.strength)})
     if req.llm:
         context['diffusion_model_path'] = context.pop('model_path')
-        context.update(llm_path=llm[0], params_backend='*=cpu')
+        context['llm_path'] = llm[0]
+        if not req.auto_fit:
+            context['params_backend'] = '*=cpu'
         image.pop('clip_skip')
         image.pop('negative_prompt')
     if req.init_image is not None:
@@ -129,10 +131,16 @@ def prepare(library, req, preview, mmap):
         image['sample.scheduler'] = req.cpp_scheduler
     else:
         image['sample.sigmas'] = levels
-    key = (identity(library), checkpoint, vae, loras, mmap, context.get('attn_type'),
+    # Experimental only: allow multiplier changes on an otherwise identical
+    # adapter set. Preserve file identities, order, model and placement in the key.
+    # An adapter added, removed or replaced always forces a new context.
+    adapter_key = loras
+    if os.environ.get('FOOOCUS_CPP_LORA_REUSE') == '1' and req.test_speed is None:
+        adapter_key = tuple(stamp for stamp, _ in loras)
+    key = (identity(library), checkpoint, vae, adapter_key, mmap, context.get('attn_type'),
            context.get('conv_direct_mode'), context.get('linear_type'), context.get('tensor_type_rules'),
            context.get('batched_cfg'), req.detail, req.test_speed is not None,
-           req.split_backend, llm)
+           req.split_backend, llm, context.get('params_backend'))
     job = dict(context=context, image=image, preview=req.preview_interval if preview else 0,
                masked=req.mask is not None)
     if req.references:

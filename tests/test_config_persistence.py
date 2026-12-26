@@ -61,6 +61,24 @@ class TestConfigPersistence(unittest.TestCase):
 
             self.assertEqual(config_path.read_text(encoding='utf-8'), original)
 
+    def test_portable_config_is_atomic_and_ignores_invalid_overrides(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / 'config.txt'
+            original = json.dumps({'default_sampler': 'heun', 'default_scheduler': 'invalid'})
+            path.write_text(original, encoding='utf-8-sig')
+            defaults = {'default_sampler': 'euler', 'default_scheduler': 'normal'}
+            with patch.object(config_persistence.os, 'replace', side_effect=OSError('busy')):
+                with self.assertRaises(config_persistence.ConfigPersistenceError):
+                    config_persistence.write_portable_config(path, defaults)
+            self.assertEqual(path.read_text(encoding='utf-8-sig'), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            config_persistence.write_portable_config(path, defaults)
+            self.assertEqual(json.loads(path.read_text()), dict(defaults, default_sampler='heun'))
+            with patch.object(config_persistence.os, 'replace') as replace:
+                config_persistence.write_portable_config(path, defaults)
+                replace.assert_not_called()
+
     def test_malformed_config_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / 'config.txt'

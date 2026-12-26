@@ -1,6 +1,8 @@
 import os
+import re
 import shutil
 import tempfile
+import uuid
 from contextlib import contextmanager
 import args_manager
 import modules.config
@@ -14,6 +16,13 @@ from filelock import FileLock
 from modules.flags import OutputFormat
 from modules.meta_parser import MetadataParser, get_exif
 from modules.util import generate_temp_filename
+
+
+_HISTORY_MAX_ENTRIES = 250
+_HISTORY_MAX_BYTES = 1024 * 1024
+_HISTORY_SPLIT = b'<!--fooocus-log-split-->'
+_OLDER_LINK = re.compile(rb'<a href="(log-[0-9a-f]{32}\.html)">Older</a>')
+
 
 @contextmanager
 def _new_image_file(folder, extension):
@@ -92,6 +101,59 @@ def _record_saved_image(date, path, name, metadata, task):
     return path
 
 
+def _history_tail(path, entry_size):
+    """Read only the live page. None means preserve it intact as an older page."""
+    try:
+        with open(path, 'rb') as previous:
+            size = os.fstat(previous.fileno()).st_size
+            if size and size + entry_size > _HISTORY_MAX_BYTES:
+                return None
+            page = previous.read(size)
+    except FileNotFoundError:
+        return b'', None
+    if page.count(b'class="image-container"') + page.count(b"class='image-container'") >= _HISTORY_MAX_ENTRIES:
+        return None
+    parts = page.split(_HISTORY_SPLIT, 2)
+    if len(parts) == 3 and _HISTORY_SPLIT not in parts[2]:
+        older = _OLDER_LINK.search(parts[0])
+        return parts[1], older[1] if older else None
+    # Keep old entry fragments inline. Never nest or truncate an unrecognized
+    # HTML document or partially written split log.
+    if len(parts) != 1 or b'<html' in page[:1024].lower():
+        return None
+    return page, None
+
+
+def _replace_page(path, mode_source, chunks):
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix='.log-',
+                                         suffix='.tmp', delete=False) as output:
+            temp_name = output.name
+            output.writelines(chunks)
+        if os.path.isfile(mode_source):
+            shutil.copymode(mode_source, temp_name)
+        os.replace(temp_name, path)
+    finally:
+        if temp_name is not None and os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def _archive_page(path):
+    # The live file is always replaced, never modified in place. A hard link
+    # snapshots even a very large legacy day without copying it. Other volumes
+    # (e.g. exFAT) use a bounded, atomic copy. Neither path scans the directory.
+    archive = os.path.join(os.path.dirname(path), f'log-{uuid.uuid4().hex}.html')
+    try:
+        os.link(path, archive)
+    except FileExistsError:
+        raise
+    except OSError:
+        with open(path, 'rb') as previous:
+            _replace_page(archive, path, iter(lambda: previous.read(1024 * 1024), b''))
+    return archive
+
+
 def write_history(date_string, local_temp_filename, only_name, metadata, task):
     html_name = os.path.join(os.path.dirname(local_temp_filename), 'log.html')
 
@@ -136,8 +198,7 @@ def write_history(date_string, local_temp_filename, only_name, metadata, task):
         </script>"""
     )
 
-    begin_part = f"<!DOCTYPE html><html><head><title>Fooocus Log {date_string}</title>{css_styles}</head><body>{js}<p>Fooocus Log {date_string} (private)</p>\n<p>Metadata is embedded if enabled in the config or developer debug mode. You can find the information for each image in line Metadata Scheme.</p><!--fooocus-log-split-->\n\n"
-    end_part = f'\n<!--fooocus-log-split--></body></html>'
+    begin_part = f"<!DOCTYPE html><html><head><title>Fooocus Log {date_string}</title>{css_styles}</head><body>{js}<p>Fooocus Log {date_string} (private)</p>\n<p>Metadata is embedded if enabled in the config or developer debug mode. You can find the information for each image in line Metadata Scheme.</p>\n"
 
     div_name = only_name.replace('.', '_')
     item = f"<div id=\"{div_name}\" class=\"image-container\"><hr><table><tr>\n"
@@ -160,26 +221,24 @@ def write_history(date_string, local_temp_filename, only_name, metadata, task):
     item += "</td>"
     item += "</tr></table></div>\n\n"
 
+    header, entry = begin_part.encode('utf-8'), item.encode('utf-8')
     with FileLock(html_name + '.lock', timeout=5):
-        middle_part = ''
-        if os.path.exists(html_name):
-            with open(html_name, encoding='utf-8') as previous:
-                parts = previous.read().split('<!--fooocus-log-split-->')
-                middle_part = parts[1] if len(parts) == 3 else parts[0]
-        temp_name = None
+        tail = _history_tail(html_name, len(entry))
+        archive = _archive_page(html_name) if tail is None else None
         try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(html_name),
-                                             prefix='.log-', suffix='.tmp', delete=False) as output:
-                temp_name = output.name
-                output.writelines((begin_part, item, middle_part, end_part))
-            if os.path.exists(html_name):
-                shutil.copymode(html_name, temp_name)
-            elif os.path.isfile(local_temp_filename):
-                shutil.copymode(local_temp_filename, temp_name)
-            os.replace(temp_name, html_name)
-        finally:
-            if temp_name is not None and os.path.exists(temp_name):
-                os.unlink(temp_name)
+            middle, older = tail if tail is not None else (b'', os.path.basename(archive).encode('ascii'))
+            navigation = b'<nav aria-label="History"><a href="log.html">Latest</a>'
+            if older:
+                navigation += b' | <a href="' + older + b'">Older</a>'
+            source = html_name if os.path.isfile(html_name) else local_temp_filename
+            _replace_page(html_name, source, (header, navigation, b'</nav>\n', _HISTORY_SPLIT, entry,
+                                              middle, _HISTORY_SPLIT, b'</body></html>'))
+        except Exception:
+            # Publication failed. The original log is still current, so the
+            # private snapshot from this attempt has no incoming links.
+            if archive is not None:
+                os.unlink(archive)
+            raise
     print(f'Image generated with private log at: {html_name}')
 
     return local_temp_filename

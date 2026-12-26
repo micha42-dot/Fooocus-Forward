@@ -10,30 +10,32 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
 if __package__:
-    from .install_runtime import ASSETS, runtime_members
+    from .install_runtime import ASSETS, VERSION, launcher_for_backend, release, runtime_folder, runtime_members
 else:
-    from install_runtime import ASSETS, runtime_members
+    from install_runtime import ASSETS, VERSION, launcher_for_backend, release, runtime_folder, runtime_members
 
 INPAINT_SHA256 = '41603205e7bd1e53f393ca72045b0cd5d86dce72bdce986a9bc919c4f14184eb'
+LAUNCHER_ALIASES = {'Start-CUDA.bat': 'Start-CPP.bat'}
 
 
 def launchers(backend='cuda'):
-    if backend not in ASSETS:
-        raise ValueError('Unknown CPP backend.')
     bat = (HERE / 'Start-CPP.bat').read_text(encoding='ascii')
-    bat = bat.replace('BACKEND=cuda', 'BACKEND=' + backend).replace('\n', '\r\n').encode('ascii')
+    bat = launcher_for_backend(bat, backend).replace('\n', '\r\n').encode('ascii')
     files = {f'test_{backend}.py': (HERE / 'portable_start.py').read_bytes()}
     if backend == 'cuda':
-        files['Start-CPP.bat'] = files['Start-CUDA.bat'] = bat
+        files['Start-CPP.bat'] = bat
+        for alias, source in LAUNCHER_ALIASES.items():
+            files[alias] = files[source]
         files['Start-CPP-Legacy.bat'] = (HERE / 'Start-CPP-Legacy.bat').read_text('ascii').replace('\n', '\r\n').encode('ascii')
     else:
         files['Start-Vulkan.bat'] = bat
     return files
 
 
-def add_runtime(result, folder, source, backend, inpaint=None):
+def add_runtime(result, folder, source, backend, inpaint=None, version=VERSION):
     """Use the same pinned upstream archive for release, local sync and standalone packages."""
-    prefix = f'{folder}{backend}-1265/'
+    _, assets = release(version)
+    prefix = f'{folder}{runtime_folder(backend, version)}/'
     if inpaint:
         if backend != 'vulkan':
             raise ValueError('This inpaint companion is only packaged for Vulkan.')
@@ -46,7 +48,7 @@ def add_runtime(result, folder, source, backend, inpaint=None):
         digest = hashlib.sha256()
         for chunk in iter(lambda: raw.read(1024 * 1024), b''):
             digest.update(chunk)
-        if digest.hexdigest() != ASSETS[backend][2]:
+        if digest.hexdigest() != assets[backend][2]:
             raise ValueError(f'Unexpected SHA-256 for the {backend} archive.')
         raw.seek(0)
         with ZipFile(raw) as upstream:

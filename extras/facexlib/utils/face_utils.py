@@ -213,10 +213,9 @@ if __name__ == '__main__':
 
     from extras.facexlib.detection import init_detection_model
     from extras.facexlib.utils.face_restoration_helper import get_largest_face
-    from extras.facexlib.visualization import visualize_detection
 
     img_path = '/home/wxt/datasets/ffhq/ffhq_wild/00009.png'
-    img_name = os.splitext(os.path.basename(img_path))[0]
+    img_name = os.path.splitext(os.path.basename(img_path))[0]
 
     # initialize model
     det_net = init_detection_model('retinaface_resnet50', half=False)
@@ -224,6 +223,7 @@ if __name__ == '__main__':
     h, w = img_ori.shape[0:2]
     # if larger than 800, scale it
     scale = max(h / 800, w / 800)
+    img = img_ori
     if scale > 1:
         img = cv2.resize(img_ori, (int(w / scale), int(h / scale)), interpolation=cv2.INTER_LINEAR)
 
@@ -232,7 +232,11 @@ if __name__ == '__main__':
     if scale > 1:
         bboxes *= scale  # the score is incorrect
     bboxes = get_largest_face(bboxes, h, w)[0]
-    visualize_detection(img_ori, [bboxes], f'tmp/{img_name}_det.png')
+    # Keep this vendored demo self-contained; the optional visualization module
+    # is not shipped with Forward.
+    x1, y1, x2, y2 = (int(value) for value in bboxes[:4])
+    cv2.rectangle(img_ori, (x1, y1), (x2, y2), (0, 255, 0), 2)
+    cv2.imwrite(f'tmp/{img_name}_det.png', img_ori)
 
     landmarks = np.array([[bboxes[i], bboxes[i + 1]] for i in range(5, 15, 2)])
 

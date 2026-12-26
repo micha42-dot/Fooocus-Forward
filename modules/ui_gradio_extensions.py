@@ -1,6 +1,7 @@
 # based on https://github.com/AUTOMATIC1111/stable-diffusion-webui/blob/v1.6.0/modules/ui_gradio_extensions.py
 
 import os
+import inspect
 import gradio as gr
 import args_manager
 
@@ -61,7 +62,14 @@ def reload_javascript():
     js = javascript_html()
     css = css_html()
 
+    # Portable installations reuse the host environment without running pip.
+    # Starlette 1.x removed support for Gradio 3's (name, context) form.
+    first = next(iter(inspect.signature(GradioTemplateResponseOriginal).parameters), None)
+
     def template_response(*args, **kwargs):
+        if (first == 'request' and len(args) >= 2 and isinstance(args[0], str)
+                and isinstance(args[1], dict) and 'request' in args[1]):
+            args = (args[1]['request'], *args)
         res = GradioTemplateResponseOriginal(*args, **kwargs)
         res.body = res.body.replace(b'</head>', f'{js}</head>'.encode("utf8"))
         res.body = res.body.replace(b'</body>', f'{css}</body>'.encode("utf8"))

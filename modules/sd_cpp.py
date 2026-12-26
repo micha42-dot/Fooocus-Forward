@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image
 from modules.flags import MAX_SAMPLING_STEPS
 from modules.sd_cpp_session import library_for, session
+from modules.sd_cpp_helper import CPP_VERSION, WORKFLOW_COMMITS
 
 
 NATIVE = 'Fooocus'
@@ -76,6 +77,24 @@ SPEED_LABELS = {
     'int8-spectrum': 'INT8 + Spectrum Light',
     'sage-spectrum': 'SageAttention + Spectrum Light',
 }
+SPEED_MODES = frozenset(('cfg60', *SPEED_LABELS))
+
+
+def validate_speed_environment():
+    """Reject typos instead of silently benchmarking the regular path."""
+    if os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda':
+        return
+    mode = os.environ.get('FOOOCUS_CPP_SPEED')
+    if mode and mode != 'none' and mode not in SPEED_MODES:
+        raise BackendError('Invalid FOOOCUS_CPP_SPEED=' + mode + '. Expected none, cfg60, sage, int8, '
+                           'spectrum, int8-spectrum or sage-spectrum.')
+
+
+def variation_only(job):
+    """Only these Enhance stages prepare pixels without a detector or an upscaler."""
+    from modules.flags import strong_variation, subtle_variation
+    return (job.enhance_checkbox and not job.enhance_ctrls
+            and job.enhance_uov_method.casefold() in (strong_variation.casefold(), subtle_variation.casefold()))
 
 
 def compare_diagnostics():
@@ -86,6 +105,11 @@ def compare_diagnostics():
 
 def custom_sigmas(scheduler, steps, sampler):
     """Fooocus SDXL schedules missing from the CLI's named schedulers."""
+    # The native Karras/exponential ramp divides by (schedule_steps - 1).
+    # Explicit SD 1.5 refiner sigmas bypass this function and can be one step.
+    if steps == 1 and scheduler in ('karras', 'exponential'):
+        raise BackendError('Karras and exponential need at least 2 schedule steps in CPP. '
+                           'Increase Steps or choose the normal scheduler.')
     if SCHEDULERS[scheduler] is not None:
         return None
     count = steps + int(sampler == 'dpm_2')
@@ -99,6 +123,10 @@ def custom_sigmas(scheduler, steps, sampler):
     if scheduler == 'turbo':
         values = sigmas[999::-100]
     elif scheduler == 'ddim_uniform':
+        # Preserve Forward's established CPP schedule: floor stride, reverse,
+        # then truncate to the requested steps. Classic's while-loop can emit
+        # one extra sigma for non-divisors; aligning them is a separate product
+        # decision because it changes existing CPP images.
         values = sigmas[1::1000 // count][::-1]
     else:
         # ModelSamplingDiscreteDistilled with 50 timesteps and SGM uniform.
@@ -287,6 +315,57 @@ def resolve_loras(loras, folders):
     return tuple(resolved)
 
 
+# DGL scripts own model, prompt, sampler and VAE arguments. The pinned CLI
+# applies these context options to DGL through SDContextParams.configure_dgl.
+# Keep an explicit allowlist so a future script-owned option cannot accidentally
+# be forwarded as a second, conflicting command-line setting.
+_DGL_CONTEXT_OPTIONS = {
+    '--mmap': 0,
+    '--conv-direct': 1,
+    '--linear-type': 1,
+    '--batched-cfg': 1,
+    '--tensor-type-rules': 1,
+    '--verbose': 0,
+    '--log-level': 1,
+}
+_DGL_OPTION_ARITY = {
+    **_DGL_CONTEXT_OPTIONS,
+    '--hires': 0,
+    '--hires-upscaler': 1,
+    '--hires-width': 1,
+    '--hires-height': 1,
+    '--hires-steps': 1,
+    '--hires-denoising-strength': 1,
+    '--cache-mode': 1,
+    '--cache-option': 1,
+    '--vae': 1,
+    '--vae-tiling': 0,
+    '--vae-tile-size': 1,
+    '--vae-tile-overlap': 1,
+    '--init-img': 1,
+    '--strength': 1,
+    '--mask': 1,
+    '--extra-sample-args': 1,
+    '--attn-type': 1,
+}
+
+
+def _dgl_command(script, extra):
+    command = ['-M', 'dgl', '--script', script]
+    index = 0
+    while index < len(extra):
+        flag = extra[index]
+        if flag not in _DGL_OPTION_ARITY:
+            raise BackendError(f'Internal error: unsupported DGL option {flag}.')
+        end = index + _DGL_OPTION_ARITY[flag] + 1
+        if end > len(extra):
+            raise BackendError(f'Internal error: incomplete DGL option {flag}.')
+        if flag in _DGL_CONTEXT_OPTIONS:
+            command.extend(extra[index:end])
+        index = end
+    return command
+
+
 @dataclass(frozen=True)
 class RenderRequest:
     checkpoint: Path
@@ -323,6 +402,17 @@ class RenderRequest:
     references: tuple[np.ndarray, ...] = field(default=(), repr=False, compare=False)
     box_attention: str | None = None
     hires: 'HighRes | None' = None
+    enhance: bool = False
+
+    @property
+    def auto_fit(self):
+        """Split models default to CPU weight offload. DGL scripts set placement themselves."""
+        if not self.split_backend:
+            return False
+        mode = os.environ.get('FOOOCUS_CPP_PLACEMENT', 'cpu')
+        if mode not in ('cpu', 'auto'):
+            raise BackendError('Invalid FOOOCUS_CPP_PLACEMENT. Expected cpu or auto.')
+        return mode == 'auto' and not self.image_prompts and not self.krea_identity
 
     @property
     def krea_identity(self):
@@ -355,7 +445,7 @@ class RenderRequest:
     @property
     def plain_text(self):
         return (self.init_image is None and self.mask is None and not self.fooocus and not self.image_prompts
-                and not self.ucache and not self.vae_tiling and not self.hires)
+                and not self.ucache and not self.vae_tiling and not self.hires and not self.enhance)
 
     @property
     def can_reuse(self):
@@ -377,7 +467,9 @@ class RenderRequest:
         # the default. 'vae-off' only switches the VAE decode convolutions: the
         # CUDA auto probe enables implicit GEMM unconditionally, and the direct
         # VAE path allocates a 3.7 GiB decode workspace on an 8 GiB card.
-        mode = None if self.llm else os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
+        if self.llm or os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda':
+            return None
+        mode = os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
         return mode if mode in ('on', 'off', 'vae-off') else None
 
     @property
@@ -426,6 +518,7 @@ class RenderRequest:
     @property
     def speed_mode(self):
         # The portable experiments are limited to ordinary CUDA text jobs.
+        validate_speed_environment()
         if (os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda' or not self.reuse or self.trace_cfg
                 or self.llm or self.sd1 or not self.plain_text
                 or self.batch_cfg or os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1'):
@@ -546,6 +639,7 @@ class RenderRequest:
         return self.prompt + ''.join(tags)
 
     def arguments(self):
+        validate_speed_environment()
         if self.sampler not in SAMPLERS:
             raise BackendError(f'Sampler {self.sampler} is unavailable in sd-cli. Select Fooocus to use it.')
         if self.split_backend != FLUX_KLEIN and self.scheduler not in SCHEDULERS:
@@ -583,6 +677,7 @@ class RenderRequest:
                 raise BackendError(f'Use the {self.split_backend} recipe, the matching text encoder and VAE.')
             if self.width % 16 or self.height % 16:
                 raise BackendError(f'{self.split_backend} requires width and height divisible by 16.')
+        auto_fit = self.auto_fit
         extra = []
         if self.hires:
             if (self.init_image is not None or self.mask is not None or self.fooocus or self.image_prompts
@@ -590,6 +685,8 @@ class RenderRequest:
                 raise BackendError('High-Res requires text to image without a refiner, composition or UCache.')
             if self.sigmas(self.steps) is not None:
                 raise BackendError('High-Res needs a native CPP scheduler. Try Karras.')
+            if self.hires.steps == 1 and self.scheduler in ('karras', 'exponential'):
+                raise BackendError('High-Res needs at least 2 steps with Karras or exponential in CPP.')
             w, h = self.output_size
             extra.extend(['--hires', '--hires-upscaler', 'Latent', '--hires-width', str(w), '--hires-height', str(h),
                           '--hires-steps', str(self.hires.steps), '--hires-denoising-strength', str(self.hires.strength)])
@@ -597,8 +694,9 @@ class RenderRequest:
             extra.extend(['--log-level', 'debug'])
         elif self.trace_cfg or self.batch_cfg:
             extra.append('--verbose')
-        # Portable CUDA only. Leave editing, Image Prompt and standalone CLIs unchanged.
-        if os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None and not self.image_prompts:
+        # The stock CUDA CLI and DLL use the same context options for text and
+        # image jobs. Keep the companion and Image Prompt scripts independent.
+        if os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and not self.fooocus and not self.image_prompts:
             if os.environ.get('FOOOCUS_CPP_MMAP') == '1':
                 extra.append('--mmap')
             if conv_mode := ('off' if self.conv_off else self.conv_direct):
@@ -660,23 +758,24 @@ class RenderRequest:
                 raise BackendError('Use SDXL text to image without UCache for a joint SDXL refiner.')
             if not 1 <= self.xl_switch < self.steps:
                 raise BackendError('Choose a refiner switch that leaves at least one step for each SDXL model.')
-            return ['-M', 'dgl', '--script', 'refiner.dgl'] + (['--mmap'] if '--mmap' in extra else [])
+            return _dgl_command('refiner.dgl', extra)
         if self.image_prompts:
             if self.init_image is not None and not (
                     self.mask is not None and getattr(self.image_prompts, 'masked', False)
                     and not self.fooocus and not self.ucache):
                 raise BackendError('Mixing Image Prompt with image edits is not supported by sd-cli.')
-            return ['-M', 'dgl', '--script', 'ip.dgl']
+            return _dgl_command('ip.dgl', extra)
         if self.krea_identity:
-            if os.environ.get('FOOOCUS_CPP_RUNTIME_TAG') != '7138cbe':
-                raise BackendError('Krea Identity Edit requires CPP 1265. Upgrade with --install-cpp-1265.')
+            if os.environ.get('FOOOCUS_CPP_RUNTIME_TAG') not in WORKFLOW_COMMITS:
+                raise BackendError(f'Krea Identity Edit requires CPP {CPP_VERSION}. '
+                                   f'Upgrade with --install-cpp-{CPP_VERSION}.')
             if len(self.references) not in (1, 2):
                 raise BackendError('Use one subject reference or two references with the subject last.')
-            return ['-M', 'dgl', '--script', 'workflow.dgl']
+            return _dgl_command('workflow.dgl', extra)
         if self.loras:
             self.cli_prompt()  # Validate the generated tags before a comparison starts.
         if self.batch_cfg:
-            return ['-M', 'dgl', '--script', 'cfg.dgl', *extra]
+            return _dgl_command('cfg.dgl', extra)
         if self.sampler == 'tcd':
             extra.extend(['--eta', '0.3'])
         if sigmas is None:
@@ -684,8 +783,9 @@ class RenderRequest:
         else:
             extra.extend(['--sigmas', ','.join(format(sigma, '.9g') for sigma in sigmas)])
         if self.llm:
-            model_args = ['--diffusion-model', str(self.checkpoint.resolve()), '--llm', str(self.llm.resolve()),
-                          '--offload-to-cpu']
+            model_args = ['--diffusion-model', str(self.checkpoint.resolve()), '--llm', str(self.llm.resolve())]
+            if not auto_fit:
+                model_args.append('--offload-to-cpu')
             if self.vision:
                 model_args.extend(['--llm_vision', str(self.vision.resolve())])
             for index in range(len(self.references)):
@@ -952,39 +1052,74 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
         print(f'[CPP files] model={request.checkpoint.name}, encoder={request.llm.name}, '
               f'vae={request.vae.name}, size={request.width}x{request.height}, '
               f'LoRAs={len(request.loras)}' + (f' ({lora_names})' if lora_names else ''), flush=True)
+        auto_fit = request.auto_fit
+        placement = 'automatic weight placement' if auto_fit else 'CPU weight offload'
+        if record_counter:
+            record_counter('cpp_placement_auto' if auto_fit else 'cpp_placement_cpu')
         print(f'[CPP] {request.split_backend}, Euler/{request.cpp_scheduler}, {request.steps} steps, '
-              f'CFG 1, CPU weight offload, {len(request.references)} reference(s).', flush=True)
+              f'CFG 1, {placement}, {len(request.references)} reference(s).', flush=True)
     if request.cfg_cutoff:
         print(f'[CPP speed] CFG {request.cfg:g} for steps 1-{request.cfg_cutoff}, '
               f'positive only for {request.cfg_cutoff + 1}-{request.steps}.', flush=True)
-    if attention := request.diffusion_attention:
+    def option(name):
+        try:
+            index = command.index(name)
+            return command[index + 1] if index + 1 < len(command) else None
+        except ValueError:
+            return None
+
+    attention = request.diffusion_attention
+    # Generated SDXL DGL loaders embed attention themselves; other paths use
+    # the CLI context option. Never claim an attention mode that neither has.
+    if attention and (option('--attn-type') or any(script in command for script in
+                                                   ('refiner.dgl', 'ip.dgl', 'cfg.dgl'))):
         print(f'[CPP speed] {attention} attention requested for diffusion. Full CFG retained.', flush=True)
-    if request.conv_direct:
-        if request.conv_direct == 'vae-off':
-            print('[CPP conv] VAE convolution forced to the im2col path. '
-                  'Diffusion keeps the automatic selection.', flush=True)
-        else:
-            print(f'[CPP conv] Diffusion convolution forced to {request.conv_direct}. '
-                  'Compare with the automatic selection.', flush=True)
-    if request.unbatch_cfg:
+    elif attention:
+        print(f'[CPP speed] {attention} attention is inactive for this workflow.', flush=True)
+    conv = option('--conv-direct')
+    if record_counter:
+        if '--mmap' in command:
+            record_counter('cpp_mmap_requested')
+        if conv:
+            record_counter('cpp_conv_vae_off' if conv == 'auto,vae=off' else
+                           'cpp_conv_diffusion_' + conv.rsplit('=', 1)[-1])
+    if conv == 'auto,vae=off':
+        print('[CPP conv] VAE convolution forced to the im2col path. '
+              'Diffusion keeps the automatic selection.', flush=True)
+    elif conv:
+        print(f'[CPP conv] Diffusion convolution forced to {conv.rsplit("=", 1)[-1]}. '
+              'Compare with the automatic selection.', flush=True)
+    elif request.conv_direct:
+        print('[CPP conv] Convolution override is inactive for this workflow.', flush=True)
+    if option('--batched-cfg') == 'off':
         print('[CPP speed] Separate CFG branches: engine batching disabled. '
               'Compare with the batched default.', flush=True)
-    if request.linear_i8 and not request.unet_quant:
+    elif request.unbatch_cfg:
+        print('[CPP speed] Separate CFG branches are inactive for this workflow.', flush=True)
+    linear = option('--linear-type')
+    if linear and not request.unet_quant:
         # sd_ggml_requantize_i8_block() only maps quantized weight types; F16 stays a no-op.
         print('[CPP speed] INT8 linear layers need quantized weights. Set FOOOCUS_CPP_QUANT '
               '(q8_0 recommended) or this stays inactive.', flush=True)
-    elif request.linear_i8:
+    elif linear:
         print(f'[CPP speed] INT8 linear layers active on {request.unet_quant} diffusion weights. '
               'Image details may change.', flush=True)
-    if request.unet_quant:
-        print(f'[CPP quant] UNet weights convert to {request.unet_quant} at load. '
+    elif request.linear_i8:
+        print('[CPP speed] INT8 linear layers are inactive for this workflow.', flush=True)
+    quant = option('--tensor-type-rules')
+    if quant:
+        print(f'[CPP quant] UNet weights convert to {request.unet_quant or "requested type"} at load. '
               'CLIP and VAE stay unchanged. Image details may change.', flush=True)
         if request.loras:
             print('[CPP quant] LoRAs cannot merge into quantized weights: the engine applies '
                   'them per step (forward mode). This measured about 67 percent slower per '
                   'step than F16 with merged LoRAs.', flush=True)
-    if request.spectrum_enabled:
+    elif request.unet_quant:
+        print('[CPP quant] UNet quantization is inactive for this workflow.', flush=True)
+    if option('--cache-mode') == 'spectrum':
         print(f'[CPP speed] {request.speed_label} requested. Image details may change.', flush=True)
+    elif request.spectrum_enabled:
+        print('[CPP speed] Spectrum is inactive for this workflow.', flush=True)
     elif not request.llm and not request.box_attention and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
         if request.trace_cfg:
             # Compare keeps the standard path so both engines run the same recipe.
@@ -1019,9 +1154,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
         elif os.environ.get('FOOOCUS_CPP_KV') == '1':
             print('[CPP KV] Inactive for these settings.', flush=True)
         if library and request.can_reuse:
-            mmap = '--mmap' in command or (request.init_image is not None
-                                          and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
-                                          and os.environ.get('FOOOCUS_CPP_MMAP') == '1')
+            mmap = '--mmap' in command
             image = session.render(library, request, mmap, cancelled, progress, timeout,
                                    on_start, warn, preview, record_stage, record_counter)
             if image is not None:

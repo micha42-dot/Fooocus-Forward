@@ -216,7 +216,7 @@ class TestMetadataImport(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / 'webui.py'
         tree = ast.parse(source.read_bytes())
         callbacks = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
-            'api_provider_changed', 'update_model_controls', 'base_model_changed')]
+            'api_provider_changed', 'update_model_controls', 'base_model_changed', 'is_sd1_base')]
         from modules import sd_cpp_split
         scope = dict(sd_cpp_split=sd_cpp_split, gr=meta_parser.gr, modules=meta_parser.modules, external_api=external_api,
                      model_families=model_families, render_api_key_status=Mock(),
@@ -318,9 +318,26 @@ class TestMetadataImport(unittest.TestCase):
                 values = meta_parser.load_parameter_button_click(dict(image_number=size), False, '')
                 self.assertEqual(values[1], 1)
 
+    def test_sd15_import_uses_resolution_choices_and_keeps_custom_sizes(self):
+        with patch.object(model_families, 'detect_model_family', return_value=model_families.FAMILY_SD1):
+            data = dict(base_model=self.names[0], resolution='(512, 768)')
+            controls = meta_parser.load_parameter_button_click(data, False, '')
+            self.assertEqual(controls[8]['value'], config.add_ratio('512*768'))
+            self.assertIn(config.add_ratio('768*512'), [v for _, v in controls[8]['choices']])
+            self.assertEqual(controls[9:11], [-1, -1])
+            for size in [(1024, 1024), (520, 800)]:
+                custom = meta_parser.load_parameter_button_click(dict(data, resolution=size), False, '')
+                self.assertEqual(custom[9:11], list(size))
+        with patch.object(model_families, 'detect_model_family') as detect:
+            data = dict(base_model='unknown.safetensors', resolution='(512, 768)')
+            meta_parser.load_parameter_button_click(data, False, '')
+            detect.assert_not_called()
+
     def test_a1111_steps_and_explicit_profiles(self):
         for steps, explicit, expected, override in (
-            (60, '', 'Quality', -1), (10, '', 'Quality 10 (AYS)', -1), (4, '', 'Speed', 4),
+            (60, '', 'Quality', -1), (10, '', 'Speed', 10), (8, '', 'Speed', 8), (4, '', 'Speed', 4),
+            (10, ', Performance: Quality 10 (AYS)', 'Quality 10 (AYS)', -1),
+            (8, ', Performance: Extreme Speed', 'Extreme Speed', -1),
             (4, ', Performance: Hyper-SD', 'Hyper-SD', -1), (27, '', 'Speed', 27),
             (60, ', Performance: Speed', 'Speed', 60),
         ):

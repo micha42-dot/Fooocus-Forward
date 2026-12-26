@@ -6,17 +6,20 @@ from contextlib import ExitStack
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
 if __package__:
-    from .sd_cpp.install_runtime import ASSETS, COMMIT, TAG, archive_name
-    from .sd_cpp.package_windows import add_runtime
+    from .sd_cpp.install_runtime import (ASSETS, COMMIT, TAG, VERSION, archive_name,
+                                         launcher_for_backend, runtime_folder)
+    from .sd_cpp.package_windows import LAUNCHER_ALIASES, add_runtime
 else:
-    from sd_cpp.install_runtime import ASSETS, COMMIT, TAG, archive_name
-    from sd_cpp.package_windows import add_runtime
+    from sd_cpp.install_runtime import (ASSETS, COMMIT, TAG, VERSION, archive_name,
+                                        launcher_for_backend, runtime_folder)
+    from sd_cpp.package_windows import LAUNCHER_ALIASES, add_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIMES = ROOT / 'release/SDXL-Test'
@@ -27,14 +30,17 @@ LAUNCHERS = ('Start-CPP.bat', 'Start-CPP-Legacy.bat')
 
 
 def git(*args):
-    return subprocess.check_output(['git', *args], cwd=ROOT)
+    # On Windows, restoring os.environ can unset empty GIT_CONFIG_VALUE_*
+    # entries in the CRT even though they remain in Python's environment.
+    return subprocess.check_output(['git', *args], cwd=ROOT, env=dict(os.environ))
 
 
 def installation_notes(product, version):
     text = rf"""{product} {version} - Windows x64, CUDA 12
 
-Close Fooocus and extract to a separate directory. Keep both Start-CPP files,
-test_cuda.py, cuda-1265 and Fooocus together. Reuse an existing compatible Fooocus
+Close Fooocus and extract to a separate directory. Keep Start-CPP.bat,
+Start-CUDA.bat (compatibility alias), Start-CPP-Legacy.bat, test_cuda.py,
+cuda-1265 and Fooocus together. Reuse an existing compatible Fooocus
 python_embeded directory here or one directory above the launchers.
 The package reuses your Python installation and model library. The CUDA build
 requires a compatible NVIDIA driver. If Windows reports missing MSVCP140.dll
@@ -53,6 +59,13 @@ Fooocus\outputs. Refresh the browser after updating.
 
 For Vulkan, extract the separately packaged add-on into this directory and
 start Start-Vulkan.bat.
+
+For local updates, extract the sync ZIP beside the existing launchers. Keep
+the existing Python environment, models and runtime folders. When testing
+the optional 1307 runtime, use Start-CPP.bat --cpp-1307 --check followed by
+Start-CPP.bat --cpp-1307. With just the small sync you can first run
+Start-CPP.bat --install-cpp-1307 to install it separately. The regular
+launcher still prefers 1265. See Fooocus/docs/local-backends.md.
 """
     return text.replace('\n', '\r\n').encode('ascii')
 
@@ -62,7 +75,7 @@ def add_cuda(windows, folder, archive):
 
 
 def vulkan_addon(source, folder, archive):
-    starter = source.read('tools/sd_cpp/Start-CPP.bat').replace(b'BACKEND=cuda', b'BACKEND=vulkan')
+    starter = launcher_for_backend(source.read('tools/sd_cpp/Start-CPP.bat'), 'vulkan')
     starter = starter.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
     buffer = io.BytesIO()
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED, compresslevel=7) as package:
@@ -85,10 +98,17 @@ def validate_runtime(source):
             'Use the release builder from the matching checkout or run python -m tools.build_sync '
             'for a local working-tree update.')
     try:
-        pins = {node.targets[0].id: ast.literal_eval(node.value)
-                for node in ast.parse(source.read(installer)).body
-                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in ('COMMIT', 'ASSETS')}
+        pins = {}
+        for node in ast.parse(source.read(installer)).body:
+            if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in ('COMMIT', 'ASSETS')):
+                continue
+            try:
+                # Shared constants may be assigned from the helper. Only literal
+                # assignments are evidence; archived Python is never executed.
+                pins[node.targets[0].id] = ast.literal_eval(node.value)
+            except (TypeError, ValueError):
+                continue
         # Check the directory suffix and runtime probes, ignoring comments and unrelated changes.
         def literals(path):
             return {node.value for node in ast.walk(ast.parse(source.read(path))) if isinstance(node, ast.Constant)}
@@ -105,13 +125,16 @@ def validate_runtime(source):
 
 def validate_payload(source):
     excluded = {'.git', '.github', '.agents', '.codex', '.venv', '__pycache__', 'tmp', 'outputs', 'cache', 'release'}
-    excluded_names = {'config.txt', 'config_modification_tutorial.txt', 'auth.json', 'ui-config.json'}
+    excluded_names = {'config.txt', 'config_modification_tutorial.txt', 'auth.json', 'ui-config.json',
+                      'MERKLISTE.md'}
     for entry in source.infolist():
         path = PurePosixPath(entry.filename)
         if path.is_absolute() or '..' in path.parts or excluded.intersection(path.parts):
             raise ValueError(f'Unexpected release path: {path}')
         if path.name.startswith('.env') or path.name in excluded_names:
             raise ValueError(f'Local configuration in source revision: {path}')
+        if path.suffix.lower() in {'.gguf', '.sft', '.part', '.safetensors', '.ckpt'}:
+            raise ValueError(f'Unexpected model or partial download in release: {path}')
         if path.suffix == '.py':
             compile(source.read(entry), str(path), 'exec')
     if source.testzip() is not None:
@@ -145,7 +168,8 @@ def main():
     notes = args.notes.read_bytes()
     revision = git('rev-parse', '--verify', f'{args.ref}^{{commit}}').decode().strip()
     source_bytes = git('archive', '--format=zip', revision, '--', '.', ':(exclude).github',
-                       ':(exclude)AGENTS.md', ':(exclude)FOOOCUS Advanced Bat-Files.zip')
+                       ':(exclude)AGENTS.md', ':(exclude)MERKLISTE.md',
+                       ':(exclude)FOOOCUS Advanced Bat-Files.zip')
 
     with ZipFile(io.BytesIO(source_bytes)) as source:
         validate_runtime(source)
@@ -163,6 +187,8 @@ def main():
         build_info = (json.dumps(info, indent=2) + '\n').encode('utf-8')
         extras = {name: source.read('tools/sd_cpp/' + name).replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
                   for name in LAUNCHERS}
+        for alias, source_name in LAUNCHER_ALIASES.items():
+            extras[alias] = extras[source_name]
         extras['test_cuda.py'] = source.read('tools/sd_cpp/portable_start.py')
         for tool in ('Konvertiere-ckpt.bat', 'Konvertiere-fal-LoRA.bat',
                      'convert_ckpt_standalone.py', 'convert_fal_lora_standalone.py'):
@@ -175,7 +201,8 @@ def main():
         extras['Modellinstallation.txt'] = source.read('docs/model-installation.txt')
         vulkan_bytes = vulkan_addon(source, folder, args.vulkan) if args.vulkan else None
         app_files = [name for name in source.namelist() if not name.startswith(('models/', 'tests/', 'tools/', '.'))
-                     and not name.endswith('/') and name not in ('Dockerfile', 'docker-compose.yml', 'entrypoint.sh')]
+                     and not name.endswith('/') and name not in ('Dockerfile', 'docker-compose.yml', 'entrypoint.sh',
+                                                                 'MERKLISTE.md')]
         extras.update({'INSTALL.txt': installation_notes(product, version),
                        'RELEASE-NOTES.md': notes, 'BUILD-INFO.json': build_info})
         windows_buffer = io.BytesIO()

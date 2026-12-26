@@ -3,9 +3,11 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
+from modules import sd_cpp
 from modules.sd_cpp import BackendError, RenderRequest
 from modules.sd_cpp_helper import measure_schedule
 from modules.sd_cpp_session import prepare
@@ -28,6 +30,79 @@ class TestSpeed(unittest.TestCase):
         with self.assertRaises(BackendError):
             replace(self.req, steps=61).arguments()
 
+    def test_one_step_guard_only_rejects_native_ramps_without_an_interval(self):
+        from modules.sd_cpp_finish import HighRes
+        import numpy as np
+        for scheduler in ('karras', 'exponential'):
+            req = replace(self.req, steps=1, scheduler=scheduler)
+            with self.assertRaisesRegex(BackendError, 'at least 2'):
+                req.arguments()
+            with self.assertRaisesRegex(BackendError, 'at least 2'):
+                prepare(self.file, req, True, False)
+            with self.assertRaisesRegex(BackendError, 'High-Res'):
+                replace(req, steps=30, hires=HighRes('High-Res (Latent 2x)', steps=1)).arguments()
+            # A one-step refiner fragment has explicit sigmas. A weak edit
+            # draws its final step from a longer native schedule.
+            self.assertIn('--sigmas', replace(req, split_sigmas=(.3, 0.)).arguments())
+            edit = replace(req, init_image=np.zeros((896, 1152, 3), np.uint8), strength=.5)
+            args = edit.arguments()
+            self.assertEqual(args[args.index('--steps') + 1], '2')
+        self.assertIn('discrete', replace(self.req, steps=1, scheduler='normal').arguments())
+
+    def test_split_placement_is_explicit_and_dgl_keeps_its_own_loaders(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        req = replace(self.req, llm=self.file, vae=self.file, split_backend=sd_cpp.Z_IMAGE,
+                      sampler='euler', scheduler='normal', cfg=1., negative='', steps=8)
+        os.environ.pop('FOOOCUS_CPP_PLACEMENT', None)
+        self.assertFalse(req.auto_fit)
+        self.assertIn('--offload-to-cpu', req.arguments())
+        default_key, _ = prepare(self.file, req, True, True)
+        for mode, label in (('auto', 'automatic weight placement'), ('cpu', 'CPU weight offload')):
+            counter = Mock()
+            with (patch.dict(os.environ, FOOOCUS_CPP_PLACEMENT=mode),
+                  patch.object(sd_cpp, 'library_for', return_value=self.file),
+                  patch.object(sd_cpp.session, 'render', return_value='result'),
+                  patch('builtins.print') as output):
+                self.assertEqual('--offload-to-cpu' in req.arguments(), mode == 'cpu')
+                self.assertEqual(req.auto_fit, mode == 'auto')
+                key, job = prepare(self.file, req, True, True)
+                self.assertEqual(job['context'].get('params_backend'), '*=cpu' if mode == 'cpu' else None)
+                self.assertEqual(key == default_key, mode == 'cpu')
+                self.assertFalse(self.req.auto_fit)
+                self.assertFalse(replace(req, image_prompts=SimpleNamespace(split_backend=sd_cpp.Z_IMAGE)).auto_fit)
+                sd_cpp.render(sys.executable, req, lambda: False, None, record_counter=counter)
+                self.assertIn(label, str(output.call_args_list))
+                counter.assert_any_call('cpp_placement_' + mode)
+        with patch.dict(os.environ, FOOOCUS_CPP_PLACEMENT='gpu'):
+            with self.assertRaisesRegex(BackendError, 'FOOOCUS_CPP_PLACEMENT'):
+                req.arguments()
+            self.assertNotIn('--offload-to-cpu', self.req.arguments())
+
+    def test_cuda_edit_context_options_match_the_fallback_and_log(self):
+        import numpy as np
+        edit = replace(self.req, init_image=np.zeros((896, 1152, 3), np.uint8))
+        with (patch.dict(os.environ, FOOOCUS_CPP_CONV_DIRECT='vae-off', FOOOCUS_CPP_MMAP='1'),
+              patch.object(sd_cpp, 'library_for', return_value=self.file),
+              patch.object(sd_cpp.session, 'render', return_value=None) as session,
+              patch.object(sd_cpp.session, 'release'),
+              patch.object(sd_cpp, '_run', side_effect=BackendError('captured')) as cli,
+              patch('builtins.print') as output):
+            with self.assertRaisesRegex(BackendError, 'captured'):
+                counters = []
+                sd_cpp.render(sys.executable, edit, lambda: False, None, record_counter=counters.append)
+            self.assertEqual(counters, ['cpp_mmap_requested', 'cpp_conv_vae_off', 'cpp_cli_fallback'])
+            context = prepare(self.file, edit, False, session.call_args.args[2])[1]['context']
+            command = cli.call_args.args[0]
+            self.assertTrue(context['enable_mmap'])
+            self.assertIn('--mmap', command)
+            self.assertEqual(context['conv_direct_mode'], command[command.index('--conv-direct') + 1])
+            self.assertIn('VAE convolution forced', str(output.call_args_list))
+            self.assertNotIn('Convolution override is inactive', str(output.call_args_list))
+            with patch.dict(os.environ, FOOOCUS_CPP_DEVICE='vulkan'):
+                self.assertNotIn('--conv-direct', edit.arguments())
+                self.assertNotIn('conv_direct_mode', prepare(self.file, edit, False, False)[1]['context'])
+
     def test_schedule_matches_cli_and_keeps_noise_seed_steps_and_preview(self):
         expected = 'brownian_tree_rng=cuda,guidance_schedule=4x18+1x12'
         args = self.req.arguments()
@@ -45,8 +120,7 @@ class TestSpeed(unittest.TestCase):
 
     def test_default_and_other_backends_unchanged(self):
         for env in ({'FOOOCUS_CPP_SPEED': ''}, {'FOOOCUS_CPP_DEVICE': 'vulkan'},
-                    {'FOOOCUS_CPP_DEVICE': 'cpu'}, {'FOOOCUS_CPP_SPEED': 'other'},
-                    {'FOOOCUS_CPP_CONV_OFF': '1'}):
+                    {'FOOOCUS_CPP_DEVICE': 'cpu'}, {'FOOOCUS_CPP_CONV_OFF': '1'}):
             with patch.dict(os.environ, env):
                 self.assertIsNone(self.req.speed_mode)
                 self.assertEqual(self.req.sample_args(), 'brownian_tree_rng=cuda')
@@ -54,6 +128,16 @@ class TestSpeed(unittest.TestCase):
             self.assertTrue(self.req.batch_cfg)
             self.assertIsNone(self.req.speed_mode)
             self.assertEqual(self.req.sample_args(), '')
+
+    def test_invalid_speed_environment_is_rejected(self):
+        with patch.dict(os.environ, {'FOOOCUS_CPP_DEVICE': 'cuda', 'FOOOCUS_CPP_SPEED': 'sage-specrtum'}):
+            with self.assertRaisesRegex(BackendError, 'FOOOCUS_CPP_SPEED'):
+                self.req.arguments()
+            with self.assertRaisesRegex(BackendError, 'FOOOCUS_CPP_SPEED'):
+                self.req.speed_mode
+        # The variable is CUDA-only; other backends retain their normal path.
+        with patch.dict(os.environ, {'FOOOCUS_CPP_DEVICE': 'vulkan', 'FOOOCUS_CPP_SPEED': 'other'}):
+            self.assertIsNone(self.req.speed_mode)
 
     def test_exclusions(self):
         for opt in (dict(steps=19), dict(cfg=1.), dict(sampler='euler_cfg_pp'),
@@ -283,6 +367,79 @@ class TestSpeed(unittest.TestCase):
             self.assertFalse(self.req.unbatch_cfg)
             self.assertNotIn('--batched-cfg', self.req.arguments())
 
+    def test_render_logs_follow_the_actual_dgl_command(self):
+        env = {
+            'FOOOCUS_CPP_DEVICE': 'cuda', 'FOOOCUS_CPP_SPEED': '',
+            'FOOOCUS_CPP_MMAP': '1', 'FOOOCUS_CPP_CONV_DIRECT': 'on',
+            'FOOOCUS_CPP_LINEAR': 'i8', 'FOOOCUS_CPP_QUANT': 'q8_0',
+            'FOOOCUS_CPP_UNBATCH': '1', 'FOOOCUS_CPP_CONV_OFF': '0',
+            'FOOOCUS_CPP_BATCH_CFG': '0',
+        }
+        request = RenderRequest(self.file, 'positive', 'negative', 64, 64, 42, 30, 4,
+                                'euler', 'karras', 2, reuse=False,
+                                xl_refiner=self.file, xl_switch=15)
+        commands = []
+
+        def stop(command, *args):
+            commands.append(command)
+            raise BackendError('stop after command capture')
+
+        with (patch.dict(os.environ, env), patch.object(sd_cpp.session, 'release'),
+              patch.object(sd_cpp, '_run', side_effect=stop), patch('builtins.print') as output):
+            with self.assertRaisesRegex(BackendError, 'stop after'):
+                sd_cpp.render(sys.executable, request, lambda: False, None)
+        self.assertTrue(commands)
+        for flag in ('--mmap', '--conv-direct', '--linear-type', '--batched-cfg', '--tensor-type-rules'):
+            self.assertIn(flag, commands[0])
+        messages = str(output.call_args_list)
+        self.assertIn('Diffusion convolution forced', messages)
+        self.assertIn('Separate CFG branches', messages)
+        self.assertIn('INT8 linear layers active', messages)
+        self.assertIn('UNet weights convert', messages)
+
+        class Prompts:
+            masked = False
+
+            def write(self, *args):
+                raise BackendError('stop after inactive logging')
+
+        inactive = replace(request, xl_refiner=None, image_prompts=Prompts())
+        with (patch.dict(os.environ, env), patch.object(sd_cpp.session, 'release'),
+              patch('builtins.print') as output):
+            with self.assertRaisesRegex(BackendError, 'stop after inactive'):
+                sd_cpp.render(sys.executable, inactive, lambda: False, None)
+        messages = str(output.call_args_list)
+        self.assertIn('Convolution override is inactive', messages)
+        self.assertNotIn('Diffusion convolution forced', messages)
+
+    def test_dgl_forwards_context_options_but_not_script_owned_options(self):
+        env = {
+            'FOOOCUS_CPP_DEVICE': 'cuda', 'FOOOCUS_CPP_SPEED': 'sage-spectrum',
+            'FOOOCUS_CPP_MMAP': '1', 'FOOOCUS_CPP_CONV_DIRECT': 'on',
+            'FOOOCUS_CPP_LINEAR': 'i8', 'FOOOCUS_CPP_QUANT': 'q8_0',
+            'FOOOCUS_CPP_UNBATCH': '1', 'FOOOCUS_CPP_CONV_OFF': '0',
+            'FOOOCUS_CPP_BATCH_CFG': '0',
+        }
+        with patch.dict(os.environ, env):
+            refiner = replace(self.req, xl_refiner=self.file, xl_switch=15)
+            args = refiner.arguments()
+            self.assertIn('refiner.dgl', args)
+            for flag in ('--mmap', '--conv-direct', '--linear-type', '--batched-cfg', '--tensor-type-rules'):
+                self.assertIn(flag, args)
+            # Attention, noise and the schedule are embedded in refiner.dgl.
+            self.assertNotIn('--attn-type', args)
+            self.assertNotIn('--extra-sample-args', args)
+            self.assertNotIn('--cache-mode', args)
+
+            prompt = replace(self.req, image_prompts=object(), vae_tiling=True)
+            args = prompt.arguments()
+            self.assertIn('ip.dgl', args)
+            for flag in ('--linear-type', '--batched-cfg', '--tensor-type-rules'):
+                self.assertIn(flag, args)
+            self.assertNotIn('--vae-tiling', args)
+            self.assertNotIn('--extra-sample-args', args)
+            self.assertNotIn('--attn-type', args)
+
     def test_speed_default_lives_in_start_cpp_and_legacy_opts_out(self):
         files = launchers()
         standard = files['Start-CPP.bat']
@@ -291,5 +448,5 @@ class TestSpeed(unittest.TestCase):
         legacy = files['Start-CPP-Legacy.bat']
         self.assertIn(b'setlocal', legacy)
         self.assertIn(b'FOOOCUS_CPP_SPEED=none', legacy)
-        self.assertIn(b'call "%~dp0Start-CPP.bat"', legacy)
+        self.assertIn(b'call "%~dp0Start-CPP.bat" %*', legacy)
         self.assertNotIn(b'\n', legacy.replace(b'\r\n', b''))

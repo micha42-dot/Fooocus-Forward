@@ -22,7 +22,7 @@ class CppModels(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.cli = self.root / 'sd-cli.exe'
         self.base = self.root / 'base.safetensors'
         self.sd1 = self.root / 'refiner.safetensors'

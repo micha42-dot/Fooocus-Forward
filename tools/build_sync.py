@@ -22,6 +22,7 @@ def payload():
     patterns = ['modules/*.py', 'tools/*.py', 'tools/sd_cpp/*', 'docs/*.md', 'docs/*.html',
                 'docs/model-installation.txt', 'css/*.css', 'javascript/*.js',
                 'extras/expansion.py', 'extras/inpaint_mask.py', 'requirements_versions.txt',
+                'extras/facexlib/utils/face_utils.py', 'experiments_expansion.py', 'docker.md',
                 'webui.py', 'launch.py', 'build_launcher.py', 'ldm_patched/unipc/uni_pc.py',
                 'readme.md', 'fooocus_version.py']
     paths = set(build_release.git('ls-files', '--', *patterns).decode().splitlines())

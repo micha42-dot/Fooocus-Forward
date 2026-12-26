@@ -23,6 +23,17 @@ class WebBootstrap(unittest.TestCase):
                 launch_util.run_pip('install -r requirements_versions.txt', required=True)
             self.assertIsNone(launch_util.run_pip('install optional'))
 
+    def test_asset_links_are_relative_urls(self):
+        path = ROOT / 'modules/ui_gradio_extensions.py'
+        node = next(n for n in ast.parse(path.read_bytes()).body
+                    if isinstance(n, ast.FunctionDef) and n.name == 'webpath')
+        namespace = dict(os=os, script_path=str(ROOT))
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), namespace)
+        for asset in ('javascript/composition.js', 'javascript/credits.js', 'css/style.css'):
+            link = namespace['webpath'](asset)
+            self.assertTrue(link.startswith(f'file={asset}?'), link)
+            self.assertEqual(link, namespace['webpath'](str(ROOT / asset)))
+
     def test_template_accepts_old_and_request_first_signatures(self):
         path = ROOT / 'modules/ui_gradio_extensions.py'
         node = next(n for n in ast.parse(path.read_bytes()).body

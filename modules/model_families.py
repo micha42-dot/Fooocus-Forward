@@ -105,7 +105,10 @@ def prune_checkpoint_cache(names, folders):
     """Prune the previous catalog without walking or opening model files again."""
     if not isinstance(folders, (tuple, list)):
         folders = [folders]
-    roots = [os.path.realpath(folder) for folder in folders]
+    # Direct callers can supply an 8.3 Windows path or a linked root, while
+    # the model picker resolves the same directory to its canonical name.
+    roots = {os.path.normcase(resolve(folder)) for folder in folders
+             for resolve in (os.path.abspath, os.path.realpath)}
     live = {os.path.normcase(os.path.normpath(os.path.join(root, name)))
             for root in roots for name in names}
     with _family_lock:

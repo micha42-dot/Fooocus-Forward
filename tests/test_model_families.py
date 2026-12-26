@@ -86,6 +86,16 @@ class TestModelFamilies(unittest.TestCase):
             model_families.detect_checkpoint_family(paths[-1])
             self.assertEqual(reader.call_count, 513)
 
+    def test_pruning_preserves_both_spellings_of_a_model_root(self):
+        alias = os.path.abspath('short')
+        real = os.path.abspath('long')
+        paths = {os.path.normcase(os.path.join(folder, 'base.safetensors'))
+                 for folder in (alias, real)}
+        cache = dict.fromkeys(paths | {'obsolete'})
+        with patch.object(model_families, '_family_cache', cache), patch.object(os.path, 'realpath', return_value=real):
+            model_families.prune_checkpoint_cache(['base.safetensors'], [alias])
+        self.assertEqual(set(cache), paths)
+
     def test_torch_checkpoint_is_detected_on_meta_device(self):
         try:
             import torch

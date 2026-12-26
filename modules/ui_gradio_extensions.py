@@ -15,12 +15,10 @@ script_path = os.path.dirname(modules_path)
 
 
 def webpath(fn):
-    if fn.startswith(script_path):
-        web_path = os.path.relpath(fn, script_path).replace('\\', '/')
-    else:
-        web_path = os.path.abspath(fn)
-
-    return f'file={web_path}?{os.path.getmtime(fn)}'
+    # Serve bundled assets relative to the app, including on Windows.
+    path = os.path.join(script_path, fn)
+    web_path = os.path.relpath(path, script_path).replace(os.sep, '/')
+    return f'file={web_path}?{os.path.getmtime(path)}'
 
 
 def javascript_html():
@@ -33,7 +31,7 @@ def javascript_html():
     viewer_js_path = webpath('javascript/viewer.js')
     image_viewer_js_path = webpath('javascript/imageviewer.js')
     composition_js_path = webpath('javascript/composition.js')
-    samples_path = webpath(os.path.abspath('./sdxl_styles/samples/fooocus_v2.jpg'))
+    samples_path = webpath('sdxl_styles/samples/fooocus_v2.jpg')
     head = f'<script type="text/javascript">{localization_js(args_manager.args.language)}</script>\n'
     head += f'<script type="text/javascript" src="{script_js_path}"></script>\n'
     head += f'<script type="text/javascript" src="{credits_js_path}"></script>\n'

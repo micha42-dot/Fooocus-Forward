@@ -456,8 +456,13 @@ class RenderRequest:
                 and not self.image_prompts and not self.batch_cfg and not self.conv_off)
 
     @property
+    def cuda_sd(self):
+        # The portable launcher only validates and labels SD experiments on CUDA.
+        return not self.llm and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda'
+
+    @property
     def conv_off(self):
-        return (not self.llm and os.environ.get('FOOOCUS_CPP_DEVICE') == 'cuda' and self.init_image is None
+        return (self.cuda_sd and self.init_image is None
                 and not self.image_prompts and os.environ.get('FOOOCUS_CPP_CONV_OFF') == '1' and not self.batch_cfg)
 
     @property
@@ -467,7 +472,7 @@ class RenderRequest:
         # the default. 'vae-off' only switches the VAE decode convolutions: the
         # CUDA auto probe enables implicit GEMM unconditionally, and the direct
         # VAE path allocates a 3.7 GiB decode workspace on an 8 GiB card.
-        if self.llm or os.environ.get('FOOOCUS_CPP_DEVICE') != 'cuda':
+        if not self.cuda_sd:
             return None
         mode = os.environ.get('FOOOCUS_CPP_CONV_DIRECT')
         return mode if mode in ('on', 'off', 'vae-off') else None
@@ -477,22 +482,22 @@ class RenderRequest:
         # The engine batches compatible CFG branches by default. On the RTX 4060 with
         # SDXL shapes the batched UNet path measured slower than two separate calls,
         # so opting out is a pure speed lever without a quality trade-off.
-        return not self.llm and os.environ.get('FOOOCUS_CPP_UNBATCH') == '1'
+        return self.cuda_sd and os.environ.get('FOOOCUS_CPP_UNBATCH') == '1'
 
     @property
     def linear_i8(self):
         # Optional runtime INT8 quantization of the diffusion linear layers: weights and
         # activations rotate through a Hadamard matrix before the INT32-accumulated GEMM.
         # Orthogonal to the attention and spectrum experiments; image details may change.
-        return 'i8' if not self.llm and os.environ.get('FOOOCUS_CPP_LINEAR') == 'i8' else None
+        return 'i8' if self.cuda_sd and os.environ.get('FOOOCUS_CPP_LINEAR') == 'i8' else None
 
     @property
     def unet_quant(self):
         # Optional load-time UNet-only weight quantization. The tensor rule leaves CLIP,
         # VAE and small precision-sensitive tensors untouched; conversion repeats on
         # every cold context. Quality changes, so this stays strictly opt-in.
-        type = None if self.llm else os.environ.get('FOOOCUS_CPP_QUANT')
-        return type if type in ('q8_0', 'q6_K', 'q5_K', 'q4_K') else None
+        quant = os.environ.get('FOOOCUS_CPP_QUANT') if self.cuda_sd else None
+        return quant if quant in ('q8_0', 'q6_K', 'q5_K', 'q4_K') else None
 
     def unet_quant_rules(self):
         return f'^model\\.diffusion_model\\.={self.unet_quant}' if self.unet_quant else None
@@ -1120,7 +1125,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
         print(f'[CPP speed] {request.speed_label} requested. Image details may change.', flush=True)
     elif request.spectrum_enabled:
         print('[CPP speed] Spectrum is inactive for this workflow.', flush=True)
-    elif not request.llm and not request.box_attention and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
+    elif request.cuda_sd and not request.box_attention and os.environ.get('FOOOCUS_CPP_SPEED') and not request.speed_mode:
         if request.trace_cfg:
             # Compare keeps the standard path so both engines run the same recipe.
             # The detail starter renders the speed variants side by side instead.
@@ -1151,7 +1156,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                     raise BackendError('Missing cuda/forward-kv.dll. Install the KV package or use Start-CPP.bat.')
             else:
                 warn('CPP KV requires the local runtime. Using regular sd-cli.')
-        elif os.environ.get('FOOOCUS_CPP_KV') == '1':
+        elif request.cuda_sd and os.environ.get('FOOOCUS_CPP_KV') == '1':
             print('[CPP KV] Inactive for these settings.', flush=True)
         if library and request.can_reuse:
             mmap = '--mmap' in command
@@ -1180,7 +1185,7 @@ def render(cli, request, cancelled, progress, timeout=1800, on_start=None, warn=
                 from modules.sd_cpp_sdxl import batch_program
                 (directory / 'cfg.dgl').write_text(batch_program(request, preview is not None), encoding='utf-8')
             else:
-                if os.environ.get('FOOOCUS_CPP_BATCH_CFG') == '1' and request.init_image is None:
+                if request.cuda_sd and os.environ.get('FOOOCUS_CPP_BATCH_CFG') == '1' and request.init_image is None:
                     print('[sd-cli] CFG test inactive. Use DPM++ 2M SDE GPU or Euler with Karras, CFG > 1, '
                           'a negative prompt, default VAE, UCache and tiling off.', flush=True)
                 (directory / 'prompt.txt').write_text(request.cli_prompt(), encoding='utf-8')

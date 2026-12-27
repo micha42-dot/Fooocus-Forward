@@ -44,6 +44,7 @@ jobs:
           tests.test_settings_choices tests.test_metadata_import tests.test_external_api_log
           tests.test_web_bootstrap tests.test_docker_config tests.test_composition
           tests.test_portable_start tests.test_release_assets
+          tests.test_preview_fallback tests.test_temp_directory tests.test_enhance_worker
       - name: Check the local sync payload
         run: python -B -m tools.build_sync
 

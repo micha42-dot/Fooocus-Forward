@@ -178,6 +178,30 @@ class TestReleaseAssets(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'matching checkout'):
                 check({path: data for path, data in (files | changes).items() if data is not None})
 
+    def test_release_sync_must_match_the_selected_commit_and_payload(self):
+        from tools import build_release, build_sync
+
+        manifest = b'{"version":"1.0", "base_commit":"abc"}'
+        files = {'BUILD-INFO.json': manifest, 'Start-CPP.bat': b'original'}
+        with tempfile.TemporaryDirectory() as temporary, patch.object(build_sync, 'payload', return_value=files), \
+                patch.object(build_release, 'git', side_effect=lambda *args: b'abc' if args[0] == 'rev-parse' else b''):
+            path = Path(temporary) / 'sync.zip'
+            def write(entries):
+                with ZipFile(path, 'w') as archive:
+                    for name, content in entries.items():
+                        archive.writestr(name, content)
+
+            write(files)
+            self.assertEqual(build_release.checked_sync(path, 'abc', '1.0'), path.read_bytes())
+            with self.assertRaises(ValueError):
+                build_release.checked_sync(path, 'other', '1.0')
+            with self.assertRaises(ValueError):
+                build_release.checked_sync(path, 'abc', '1.1')
+            for mismatch in ({'Start-CPP.bat': b'mixed'}, {'private.txt': b'unexpected'}):
+                write(files | mismatch)
+                with self.assertRaises(ValueError):
+                    build_release.checked_sync(path, 'abc', '1.0')
+
     def test_conflict_preserves_existing_release_and_allows_retry(self):
         assets = {'source.zip': b'source', 'windows.zip': b'windows', 'RELEASE-NOTES.md': b'notes',
                   'BUILD-INFO.json': b'new info'}

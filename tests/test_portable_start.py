@@ -255,6 +255,123 @@ assert ('autofit' in label) == {('--auto-fit' in extra)!r}
                         else:
                             self.assertIn('CPP 1307 C API check failed', run.stderr)
 
+    def _runtime(self, backend, version):
+        folder = self.root / f'{backend}-{version}'
+        folder.mkdir()
+        for name in ('sd-cli.exe', 'stable-diffusion.dll', 'stable-diffusion.cpp.txt', f'ggml-{backend}.dll'):
+            (folder / name).touch()
+        return folder
+
+    def _probe_runtime(self, backend, *args, companion_version='fooocus-inpaint-1, commit 999f489',
+                       isolated_cuda=False, legacy_cuda=False):
+        script = self.script().split('def probe(')[0] + f"""
+import os
+sys.argv = {['test_cuda.py', backend, *args]!r}
+root = Path.cwd().resolve()
+if {isolated_cuda or legacy_cuda!r}:
+    # CI sandboxes may reject hard links. Simulate one partial link on
+    # unsupported filesystems to check cleanup before the first probe.
+    def test_link(src, dst):
+        if {legacy_cuda!r} and src.name != 'cudart64_12.dll':
+            raise OSError('unsupported hard links')
+        assert src.parent == root / ('cuda' if {legacy_cuda!r} else 'cuda-1265')
+        dst.touch()
+    os.link = test_link
+def probe(command, **kwargs):
+    exe = Path(command[-2])
+    assert kwargs['cwd'] == exe.parent, command
+    tag = {{'1265': '7138cbe', '1307': '0a45f1e'}}[exe.parent.name.split('-')[-1]]
+    if {isolated_cuda!r}:
+        folders = list(map(Path, os.environ['PATH'].split(os.pathsep)))
+        assert root / 'cuda-1265' not in folders
+        assert {{p.name for p in folders[0].iterdir()}} == {{'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll'}}
+    if {legacy_cuda!r}:
+        folders = list(map(Path, os.environ['PATH'].split(os.pathsep)))
+        assert folders[-1] == root / 'cuda'
+        assert folders[0] == lib
+        assert not list(root.glob('.cpp-cuda-*'))
+    if command[-1] == '--check':
+        output = 'CPP C API: ' + tag
+    elif command[-1] == '--version':
+        output = {companion_version!r} if exe.name == 'fooocus-cli.exe' else 'commit ' + tag
+    else:
+        assert command[-1] == '--list-devices'
+        output = 'CUDA0 fake\\nVulkan0 fake'
+    return subprocess.CompletedProcess(command, 0, output, '')
+subprocess.run = probe
+subprocess.call = lambda cmd: print('checked', cmd[-2:]) or 0
+runpy.run_path('test_cuda.py')
+if '--sd-cpp-inpaint' in sys.argv:
+    print('companion argument', sys.argv[sys.argv.index('--sd-cpp-inpaint') + 1])
+"""
+        env = dict(os.environ, FOOOCUS_CPP_RUNTIME='', FOOOCUS_CPP_GRAPHS='', FOOOCUS_CPP_SPEED='none')
+        return subprocess.run([sys.executable, '-B', '-c', script], cwd=self.root, env=env,
+                              capture_output=True, text=True)
+
+    def test_automatic_selection_checks_1307_and_explicit_selection_never_switches(self):
+        for backend in ('cuda', 'vulkan'):
+            self._runtime(backend, '1307')
+            result = self._probe_runtime(backend)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('C API 0a45f1e OK', result.stdout)
+            self.assertIn(backend + '-1307', result.stdout)
+            result = self._probe_runtime(backend, '--cpp-1265')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(backend + '-1265', result.stderr)
+        result = self._probe_runtime('check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("['vulkan', '--check']", result.stdout)
+        self.assertIn("['cuda', '--check']", result.stdout)
+        broken = self._runtime('vulkan', '1265')
+        (broken / 'stable-diffusion.dll').unlink()
+        result = self._probe_runtime('vulkan', '--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Incomplete vulkan-1265. Using vulkan-1307', result.stdout)
+        self.assertIn('C API 0a45f1e OK', result.stdout)
+        result = self._probe_runtime('vulkan', '--cpp-1265')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Incomplete CPP 1265', result.stderr)
+
+    def test_existing_cuda_libraries_are_isolated_from_other_ggml_builds(self):
+        previous = self._runtime('cuda', '1265')
+        self._runtime('cuda', '1307')
+        for dll in self.lib.glob('*.dll'):
+            dll.rename(previous / dll.name)
+        result = self._probe_runtime('cuda', '--cpp-1307', '--check', isolated_cuda=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(previous), result.stdout)
+        self.assertIn('C API 0a45f1e OK', result.stdout)
+        self.assertFalse(list(self.root.glob('.cpp-cuda-*')))
+
+    def test_legacy_cuda_is_still_usable_without_hard_links(self):
+        self._runtime('cuda', '1265')
+        for dll in self.lib.glob('*.dll'):
+            dll.rename(self.root / 'cuda' / dll.name)
+        result = self._probe_runtime('cuda', '--check', legacy_cuda=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('last on PATH', result.stdout)
+        self.assertFalse(list(self.root.glob('.cpp-cuda-*')))
+        self.assertNotIn('Exception ignored in atexit', result.stderr)
+
+    def test_vulkan_companion_uses_its_own_folder_and_is_optional(self):
+        current = self._runtime('vulkan', '1265') / 'fooocus-cli.exe'
+        alternate = self._runtime('vulkan', '1307') / 'fooocus-cli.exe'
+        alternate.touch()
+        result = self._probe_runtime('vulkan', '--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(alternate), result.stdout)
+        self.assertIn('C API 7138cbe OK', result.stdout)
+        self.assertIn('fooocus-inpaint-1, commit 999f489', result.stdout)
+        self.assertIn('fooocus-cli: Vulkan0', result.stdout)
+        result = self._probe_runtime('vulkan')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('companion argument ' + str(alternate), result.stdout)
+        current.touch()
+        result = self._probe_runtime('vulkan', '--check', companion_version='custom')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(current), result.stdout)
+        self.assertIn('Warning: unrecognized optional Inpaint companion', result.stdout)
+
     def test_1265_rejects_an_incomplete_installation(self):
         folder = self.root / 'cuda-1265'
         folder.mkdir()

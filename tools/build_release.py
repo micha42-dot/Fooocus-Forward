@@ -42,6 +42,8 @@ Close Fooocus and extract to a separate directory. Keep Start-CPP.bat,
 Start-CUDA.bat (compatibility alias), Start-CPP-Legacy.bat, test_cuda.py,
 cuda-1265 and Fooocus together. Reuse an existing compatible Fooocus
 python_embeded directory here or one directory above the launchers.
+For a fresh installation, extract the Python archive beside Start-CPP.bat.
+https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z
 The package reuses your Python installation and model library. The CUDA build
 requires a compatible NVIDIA driver. If Windows reports missing MSVCP140.dll
 or VCRUNTIME140.dll, install the Microsoft Visual C++ x64 Redistributable:
@@ -52,7 +54,9 @@ folder, or use Fooocus\models. Install a local SDXL or SD 1.5 checkpoint in
 checkpoints. For FLUX.2 Klein, FLUX.3 Image Klein, Z-Image Turbo and Krea 2 Turbo,
 use Advanced > Model Downloads or follow Modellinstallation.txt.
 
-Start-CPP.bat --check tests CUDA discovery and the CPP 1265 C API. Start-CPP.bat opens the UI.
+Start-CPP.bat --check verifies CUDA and the selected versioned CPP runtime.
+It also reports the separate Fooocus Inpaint companion if installed.
+Start-CPP.bat opens the UI.
 Start-CPP-Legacy.bat disables experimental SDXL speed options. Select the
 model under Advanced > Models > Base Model. Outputs are saved under
 Fooocus\outputs. Refresh the browser after updating.
@@ -65,7 +69,9 @@ the existing Python environment, models and runtime folders. When testing
 the optional 1307 runtime, use Start-CPP.bat --cpp-1307 --check followed by
 Start-CPP.bat --cpp-1307. With just the small sync you can first run
 Start-CPP.bat --install-cpp-1307 to install it separately. The regular
-launcher still prefers 1265. See Fooocus/docs/local-backends.md.
+launcher prefers a complete 1265 folder, then a complete 1307 folder.
+Use --cpp-1265 or --cpp-1307 to require that exact version.
+See Fooocus/docs/local-backends.md.
 """
     return text.replace('\n', '\r\n').encode('ascii')
 
@@ -141,6 +147,25 @@ def validate_payload(source):
         raise ValueError('Invalid Git source archive.')
 
 
+def checked_sync(path, revision, version):
+    """Only attach a complete code update from the selected clean checkout."""
+    if git('rev-parse', 'HEAD').decode().strip() != revision or git('status', '--porcelain').strip():
+        raise ValueError('Build the sync from the clean release commit.')
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(ROOT))
+    from tools import build_sync
+    expected = build_sync.payload()
+    data = path.read_bytes()
+    with ZipFile(io.BytesIO(data)) as archive:
+        manifest = json.loads(archive.read('BUILD-INFO.json'))
+        if (manifest.get('version') != version or manifest.get('base_commit') != revision
+                or len(archive.namelist()) != len(expected) or set(archive.namelist()) != expected.keys()
+                or any(archive.read(name) != content for name, content in expected.items())):
+            raise ValueError('Sync must match the release revision and local payload.')
+    return data
+
+
 def write_assets(output, assets):
     output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as rollback:
@@ -158,6 +183,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ref', default='HEAD', help='Committed Git revision to package.')
     parser.add_argument('--notes', type=Path, required=True, help='Release notes Markdown file.')
+    parser.add_argument('--sync', type=Path, help='Include the verified code-only update for this revision.')
     parser.add_argument('--cuda', type=Path, default=CUDA_ARCHIVE, help='Official CPP 1265 Windows CUDA 12 archive.')
     parser.add_argument('--vulkan', nargs='?', const=VULKAN_ARCHIVE, type=Path,
                         help='Include the CPP 1265 Vulkan add-on, optionally specifying its upstream ZIP.')
@@ -179,6 +205,8 @@ def main():
                     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                     and node.targets[0].id in ('product_name', 'version')}
         product, version = metadata['product_name'], metadata['version']
+        readme = source.read('readme.md')
+        sync = checked_sync(args.sync, revision, version) if args.sync else None
         stem = f'{product} {version}'.replace(' ', '-')
         folder = f'{product} {version}/'
         info = {'product': product, 'version': version, 'commit': revision, 'cpp': COMMIT, 'cuda_package_sha256': ASSETS['cuda'][2]}
@@ -227,9 +255,11 @@ def main():
     assets = {f'{stem}-Source.zip': source_bytes, f'{stem}-Windows-CUDA12-x64.zip': windows_bytes}
     if vulkan_bytes:
         assets[f'{stem}-Windows-Vulkan-Optional-x64.zip'] = vulkan_bytes
+    if sync is not None:
+        assets['Fooocus-Forward-Komplett-Sync.zip'] = sync
+    assets.update({'BUILD-INFO.json': build_info, 'RELEASE-NOTES.md': notes, 'README.md': readme})
     checksums = [f'{hashlib.sha256(content).hexdigest()}  {name}' for name, content in sorted(assets.items())]
-    assets.update({'BUILD-INFO.json': build_info, 'RELEASE-NOTES.md': notes,
-                   'SHA256SUMS.txt': ('\n'.join(checksums) + '\n').encode('ascii')})
+    assets['SHA256SUMS.txt'] = ('\n'.join(checksums) + '\n').encode('ascii')
     write_assets(output, assets)
     print(f'Packaged Git revision {revision}')
 

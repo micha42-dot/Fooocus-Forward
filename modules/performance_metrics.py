@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sys
 import threading
 import time
@@ -258,10 +259,51 @@ def current_metrics():
     return getattr(_state, 'metrics', None)
 
 
-def track_renderer(process):
+def _inpaint_runtime(executable):
+    """Identify the separate Fooocus binary without storing private paths or prompts."""
+    from pathlib import Path
+    from modules.model_signature import calculate_sha256, inspect_header
+
+    path = Path(executable)
+    folder = path.parent.name.lower()
+    if not re.fullmatch(r'(?:cuda|vulkan|cpu)(?:-[0-9]+)?', folder):
+        folder = 'custom'
+    try:
+        # The same companion can ship in several versioned runtime folders.
+        # Cache the digest only while this executable's file signature matches.
+        digest = inspect_header(path, calculate_sha256)
+    except OSError:
+        digest = 'unavailable'
+    return folder, digest
+
+
+def track_renderer(process, *, inpaint=False):
     metrics = current_metrics()
     if metrics is not None and metrics.memory is not None:
         metrics.memory.child = process
+    if inpaint:
+        folder, digest = _inpaint_runtime(process.args[0])
+        print(f'[CPP inpaint] Separate Fooocus companion, folder={folder}, SHA-256={digest}', flush=True)
+    if metrics is None:
+        return
+    record = metrics.record
+    config = record['configuration']
+    if inpaint:
+        metrics.counter('cpp_inpaint_companion_calls')
+        config.setdefault('cpp_launcher_label', record['label'])
+        config['cpp_inpaint_companion_folder'] = folder
+        config['cpp_inpaint_companion_sha256'] = digest
+    else:
+        metrics.counter('cpp_main_calls')
+    if 'cpp_inpaint_companion_sha256' in config:
+        # Mixed jobs can start with either engine, including a main pass
+        # followed by Enhance or a companion pass followed by refinement.
+        companion = 'fooocus-inpaint-' + config['cpp_inpaint_companion_sha256'][:12]
+        if record['counters'].get('cpp_main_calls'):
+            record['label'] = f"{config['cpp_launcher_label']}+{companion}"
+        else:
+            device = config['cpp_inpaint_companion_folder'].split('-')[0]
+            record['label'] = f'{device}-{companion}'
 
 
 def record_stage(name: str, seconds: float):

@@ -1,31 +1,46 @@
-## Fooocus Forward
+# Fooocus Forward
 
-Fooocus Forward continues the stable-diffusion.cpp branch of Fooocus Advanced 0.9.4 Experimental, based on mashb1t's Fooocus 1-Up Edition. It pairs the classic Fooocus workflow with an experimental [local CPP backend for SDXL, SD 1.5, FLUX.2 Klein 4B, FLUX.3 Image Klein, Z-Image Turbo and Krea 2 Turbo](docs/local-backends.md). The Windows CPP launcher uses CUDA 12 by default. Vulkan is available separately.
+Generate and edit images locally with Fooocus and [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). Choose **SDXL, SD 1.5, FLUX.2 Klein 4B, FLUX.3 Image Klein, Z-Image Turbo or Krea 2 Turbo** under **Base Model**. The Windows package uses NVIDIA CUDA 12 by default. A separate Vulkan add-on supports compatible AMD, Intel and NVIDIA GPUs.
 
-### Features inherited from Fooocus Advanced
+[Release notes](docs/release-0.9.11.md) · [Installation](#windows-installation) · [Model folders](#local-model-and-lora-folders) · [Editing and backend guide](docs/local-backends.md) · [Credits and licenses](docs/credits.html)
 
-- **Compose with Boxes** lets you draw boxes on the canvas and write a prompt in each one to guide where subjects appear in an image with either the native or CPP backend.
-- **Tiled SDXL Detail Upscale 2.0** for high-resolution diffusion-based detail reconstruction with balanced tile planning, seam-aware blending, low-frequency color anchoring, stable regional seeds, and automatic batching.
-- **Quality 10 (AYS)** for fast, model-free SDXL generation using a tuned 10-step Align Your Steps schedule with DPM++ 2M SDE.
-- **Optional SAM 3 integration** for more accurate object detection, masks, and Enhance workflows.
-- **Individual-object Enhance** gives each detected SAM/SAM 3 object its own crop and detail pass, improving the working resolution of small faces and hands.
-- **Modern APG, CFG++, and PAG guidance** for reducing oversaturation and improving sample quality. CFG++ includes sampler-correct renoising for the Euler and DPM++ 2M families, while PAG adds structure and detail without requiring another model.
-- **DeepCache feature reuse** for faster SDXL diffusion with configurable `conservative`, `balanced`, and `aggressive` quality/performance profiles.
-- **Optional deterministic ToMeSD acceleration** with configurable token-merging profiles for reducing UNet attention work.
-- **Smarter VRAM management** with adaptive policies for low-, medium-, and high-VRAM systems.
-- **VAE latent and CLIP condition caches** to avoid repeated encoding and reduce generation times.
-- **Automatic attention backend selection** with runtime benchmarking of PyTorch SDPA and xFormers.
-- **Optional `torch.compile` profiles** optimized for frequently used image resolutions.
-- **Performance logging and comparison tools** for generation time, peak VRAM usage, and output consistency.
-- **Improved model handling** with portable paths, nested-folder detection, reuse of existing checkpoints, and an option to disable all automatic model downloads.
-- **Optional external image models via fal.ai or Replicate**, including Krea 2, FLUX.1 Krea, FLUX.2 Klein, Nano Banana Pro, Nano Banana 2, MiniMax Image-01, and Dreamina 3.1. API results can be sent directly through a local low-denoise SDXL refinement pass.
+## Download 0.9.11 Experimental
+
+| What you need | Download | Where to extract |
+| --- | --- | --- |
+| New Windows x64 installation | [Windows CUDA 12](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-0.9.11-Experimental-Windows-CUDA12-x64.zip) | A new folder. Includes the shared application and CPP 1265. |
+| Update an existing portable Forward installation | [Small update ZIP](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-Komplett-Sync.zip) | Close Forward, extract beside `Start-CPP.bat`, allow replacement and refresh the browser after restarting. |
+| Add Vulkan | [Optional Vulkan package](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-0.9.11-Experimental-Windows-Vulkan-Optional-x64.zip) | Merge with the main package from the same release. |
+| Python for a fresh installation | [python_embeded.7z](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) | Beside the launchers or one folder above. Reuse an existing compatible environment if available. |
+
+The small update keeps your installed runtimes, Python, models and outputs. A new installation also needs model weights. [All release files and SHA-256 checksums](https://github.com/micha42-dot/Fooocus-Forward/releases/tag/v0.9.11-experimental)
+
+### What's new
+
+- The Windows launchers prefer a complete **CPP 1265** installation and recognize **1307** when it is the only complete versioned runtime. An explicit `--cpp-1265` or `--cpp-1307` always selects the requested version or reports what is missing.
+- `--check` reports the optional Fooocus Inpaint companion separately. Performance records distinguish its runs from the selected main runtime.
+- Vulkan and CPU jobs ignore CUDA-only overrides for quantization, INT8 linear layers and CFG batching.
+- The built-in Fooocus engine can show a lightweight RGB preview when the optional preview weights are missing.
+
+### Choose an engine
+
+Open **Advanced → Models**. Select a base model, then expand **Model Settings** to choose a generation backend where available.
+
+| Backend | When to use it |
+| --- | --- |
+| **stable-diffusion.cpp** | Run the six local model families above. Selecting FLUX, Z-Image or Krea switches to CPP automatically. |
+| **Fooocus** | Use the built-in PyTorch workflow and its classic controls for compatible SD checkpoints. |
+| **Fooocus Advanced 0.9.4** | Install the optional engine under **Advanced → Fooocus Advanced Legacy**. Its backend option appears after verification. |
+| **Compare SDXL (one pair)** | Render the same SDXL recipe in both built-in engines. This comparison disables the normal CPP speed options. |
+
+For a CUDA speed test, use **stable-diffusion.cpp** and generate two images. Look for `Reusing model context` on image two. Keep the model, prompt, seed, LoRAs and resolution fixed between runs. See the [runtime comparison guide](docs/local-backends.md#optional-cpp-1307-and-automatic-weight-placement).
 
 ### Windows installation
 
 **The Windows package requires a compatible Python environment, even when using stable-diffusion.cpp.**
 The Forward ZIP does not include Python. The interface runs on Python and the CUDA launcher reuses the CUDA libraries bundled with PyTorch.
 
-1. [Download the Windows CUDA 12 ZIP](https://github.com/micha42-dot/Fooocus-Forward/releases/latest) and extract it into a new folder.
+1. Download the [Windows CUDA 12 ZIP](#download-0911-experimental) and extract it into a new folder. Use the Windows package for the launchers. GitHub’s automatic source archives are for developers.
 2. Choose one of the following options.
    - **Already using Fooocus Advanced?** Reuse your existing `python_embeded` folder. If you extract Forward into a new subfolder next to `python_embeded`, the launcher finds it one level up. No second download or copy is needed.
    - **New installation?** [Download python_embeded.7z from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) (1.57 GB). Extract the archive into the folder containing `Start-CPP.bat`. You only need the Python archive from Advanced.
@@ -56,11 +71,13 @@ command-line arguments. The portable launcher uses the existing Python
 installation and disables automatic model downloads.
 
 [CPP 1307 and automatic weight placement](docs/local-backends.md#optional-cpp-1307-and-automatic-weight-placement)
-are optional tests. The standard launcher still prefers 1265. Start with
-`Start-CPP.bat --cpp-1307 --check` after installing the separate runtime.
+are optional tests. If the 1307 folder is missing, run
+`.\Start-CPP.bat --install-cpp-1307` once in PowerShell. Use
+`.\Start-CPP.bat --cpp-1307 --check` to verify it and `.\Start-CPP.bat --cpp-1307`
+to try it. Run `.\Start-CPP.bat --cpp-1265` to use the original installed runtime.
+The installation command leaves existing folders in place.
 
-See [local backends](docs/local-backends.md) for model downloads, supported LoRAs and image editing. To run a source checkout with installed dependencies and a local SD checkpoint,
-use `python launch.py --disable-model-download`.
+See [local backends](docs/local-backends.md) for model downloads, supported LoRAs and image editing. For a source checkout, install the project dependencies and prepare a local SD checkpoint and Fooocus V2 expansion files before running `python launch.py --disable-model-download`.
 
 ### Local model and LoRA folders
 
@@ -79,11 +96,11 @@ absolute path in `Modellordner.txt` next to the Windows launcher.
 
 The paths in the table are relative to your model root. Put text encoder files in
 `text_encoders/` and VAE files in `vae/`. These folders are shared by all families.
-Keep LoRAs in the folder for their matching model family. Existing models in the
+FLUX.2 and Z-Image can share Qwen3 4B. FLUX.3 and Krea share Qwen3-VL 4B. These two encoders have similar sizes but different architectures. Keep LoRAs in the folder for their matching model family. Existing models in the
 top-level `checkpoints/` or `diffusion_models/` folder are still detected, as are
 existing SDXL and SD 1.5 LoRAs in `loras/`.
 
-Use **Model Downloads** in the **Advanced** tab to download supported weights
+Use **Model Downloads** in the **Advanced** tab to check for installed files and download supported weights
 into the configured folders. The SDXL section offers SDXL 1.0, RealVisXL V5.0
 FP16 and Realism Engine SDXL v3.0 VAE. The SD 1.5 section offers Stable Diffusion
 1.5 and Realistic Vision V5.1 VAE (FP16). Each is a single checkpoint with an
@@ -131,13 +148,40 @@ inpaint model files. See [local backends](docs/local-backends.md) for the inpain
 
 ### External API models
 
-Manually choose **Other via API** as the base model. Forward switches to the Fooocus backend. Select a provider and model and enter the corresponding key in the **API** tab. Imported recipes require you to select the external model again before sending a request. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.
+Manually choose **Other via API** as the base model. Forward switches to the Fooocus backend. Select a provider and enter its key in the **API** tab. Choose **External API Model** under **Models → Model Settings**. Imported recipes require you to select the external model again before sending a request. A key can be used for only the current request or stored locally with **Save key**. Saved keys are written to `Fooocus/.env`, which is excluded from Git, and can be removed again with **Delete saved key**. The password field is cleared after saving and stored keys are never sent back to the browser. System environment variables `FAL_KEY` and `REPLICATE_API_TOKEN` remain supported and take precedence over the local `.env` file.
 
 The `.env` file is plain text and should be treated like a password file. Fooocus applies restrictive file permissions where supported, but the file must not be shared or included in release archives.
 
 To refine an API-generated image locally, select a **full SDXL checkpoint** in the Refiner menu and adjust **Local SDXL Refine Strength**. Fooocus encodes the returned image with the local VAE and performs a low-denoise SDXL image pass; SDXL Refiner-only and SD 1.5 checkpoints are not supported for this API post-processing path.
 
----
+### Features inherited from Fooocus Advanced
+
+Some tools below use the built-in PyTorch engine. See the [backend guide](docs/local-backends.md) for CPP support by model and workflow.
+
+- **Compose with Boxes** lets you draw boxes on the canvas and write a prompt in each one to guide where subjects appear in an image with either the native or CPP backend.
+- **Tiled SDXL Detail Upscale 2.0** for high-resolution diffusion-based detail reconstruction with balanced tile planning, seam-aware blending, low-frequency color anchoring, stable regional seeds, and automatic batching.
+- **Quality 10 (AYS)** for fast, model-free SDXL generation using a tuned 10-step Align Your Steps schedule with DPM++ 2M SDE.
+- **Optional SAM 3 integration** for more accurate object detection, masks, and Enhance workflows.
+- **Individual-object Enhance** gives each detected SAM/SAM 3 object its own crop and detail pass, improving the working resolution of small faces and hands.
+- **Modern APG, CFG++, and PAG guidance** for reducing oversaturation and improving sample quality. CFG++ includes sampler-correct renoising for the Euler and DPM++ 2M families, while PAG adds structure and detail without requiring another model.
+- **DeepCache feature reuse** for faster SDXL diffusion with configurable `conservative`, `balanced`, and `aggressive` quality/performance profiles.
+- **Optional deterministic ToMeSD acceleration** with configurable token-merging profiles for reducing UNet attention work.
+- **Smarter VRAM management** with adaptive policies for low-, medium-, and high-VRAM systems.
+- **VAE latent and CLIP condition caches** to avoid repeated encoding and reduce generation times.
+- **Automatic attention backend selection** with runtime benchmarking of PyTorch SDPA and xFormers.
+- **Optional `torch.compile` profiles** optimized for frequently used image resolutions.
+- **Performance logging and comparison tools** for generation time, peak VRAM usage, and output consistency.
+- **Improved model handling** with portable paths, nested-folder detection, reuse of existing checkpoints, and an option to disable all automatic model downloads.
+- **Optional external image models via fal.ai or Replicate**, including Krea 2, FLUX.1 Krea, FLUX.2 Klein, Nano Banana Pro, Nano Banana 2, MiniMax Image-01, and Dreamina 3.1. API results can be sent directly through a local low-denoise SDXL refinement pass.
+
+## Project history
+
+Fooocus Forward grew out of [Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced) 0.9.4 Experimental. It builds on [mashb1t’s 1-Up Edition](https://github.com/mashb1t/Fooocus) and [the original Fooocus](https://github.com/lllyasviel/Fooocus). See the [credits](docs/credits.html) for third-party tools and licenses.
+
+<details>
+<summary>Historical Fooocus documentation and feature examples</summary>
+
+This archive describes earlier projects. For current setup, supported models and Windows launchers, use the [Forward installation guide](#windows-installation).
 
 # Fooocus - mashb1t's 1-Up Edition
 
@@ -443,23 +487,7 @@ Speed A1111 scheme
 
 # Fooocus
 
-[>>> Click Here to Install Fooocus <<<](#download)
-
-Fooocus is an image generating software (based on [Gradio](https://www.gradio.app/) <a href='https://github.com/gradio-app/gradio'><img src='https://img.shields.io/github/stars/gradio-app/gradio'></a>).
-
-Fooocus presents a rethinking of image generator designs. The software is offline, open source, and free, while at the same time, similar to many online image generators like Midjourney, the manual tweaking is not needed, and users only need to focus on the prompts and images. Fooocus has also simplified the installation: between pressing "download" and generating the first image, the number of needed mouse clicks is strictly limited to less than 3. Minimal GPU memory requirement is 4GB (Nvidia).
-
-**Recently many fake websites exist on Google when you search “fooocus”. Do not trust those – here is the only official source of Fooocus.**
-
-# Project Status: Limited Long-Term Support (LTS) with Bug Fixes Only
-
-The Fooocus project, built entirely on the **Stable Diffusion XL** architecture, is now in a state of limited long-term support (LTS) with bug fixes only. As the existing functionalities are considered as nearly free of programmartic issues (Thanks to [mashb1t](https://github.com/mashb1t)'s huge efforts), future updates will focus exclusively on addressing any bugs that may arise. 
-
-**There are no current plans to migrate to or incorporate newer model architectures.** However, this may change during time with the development of open-source community. For example, if the community converge to one single dominant method for image generation (which may really happen in half or one years given the current status), Fooocus may also migrate to that exact method.
-
-For those interested in utilizing newer models such as **Flux**, we recommend exploring alternative platforms such as [WebUI Forge](https://github.com/lllyasviel/stable-diffusion-webui-forge) (also from us), [ComfyUI/SwarmUI](https://github.com/comfyanonymous/ComfyUI). Additionally, several [excellent forks of Fooocus](https://github.com/lllyasviel/Fooocus?tab=readme-ov-file#forks) are available for experimentation.
-
-Again, recently many fake websites exist on Google when you search “fooocus”. Do **NOT** get Fooocus from those websites – this page is the only official source of Fooocus. We never have any website like such as “fooocus.com”, “fooocus.net”, “fooocus.co”, “fooocus.ai”, “fooocus.org”, “fooocus.pro”, “fooocus.one”. Those websites are ALL FAKE. **They have ABSOLUTLY no relationship to us. Fooocus is a 100% non-commercial offline open-source software.**
+For current releases, see [Fooocus Forward downloads](#download-0911-experimental).
 
 # Features
 
@@ -498,83 +526,7 @@ Also, [click here to browse the advanced features.](https://github.com/lllyasvie
 
 ### Windows
 
-You can directly download Fooocus with:
-
-**[>>> Click here to download <<<](https://github.com/mashb1t/Fooocus/releases/download/v2.6.0/Fooocus_win64_2-6-0.7z)**
-
-After you download the file, please uncompress it and then run the "run.bat".
-
-![image](https://github.com/lllyasviel/Fooocus/assets/19834515/c49269c4-c274-4893-b368-047c401cc58c)
-
-The first time you launch the software, it will automatically download models:
-
-1. It will download [default models](#models) to the folder "Fooocus\models\checkpoints" given different presets. You can download them in advance if you do not want automatic download.
-2. Note that if you use inpaint, at the first time you inpaint an image, it will download [Fooocus's own inpaint control model from here](https://huggingface.co/lllyasviel/fooocus_inpaint/resolve/main/inpaint_v26.fooocus.patch) as the file "Fooocus\models\inpaint\inpaint_v26.fooocus.patch" (the size of this file is 1.28GB).
-
-Fooocus always checks its local `Fooocus\models\checkpoints` folder in addition to custom checkpoint paths. Existing checkpoints are also recognized inside subfolders, so moving an installation does not trigger a duplicate download.
-
-To disable all automatic model downloads, use `run_no_download.bat` in the Windows standalone package, add `--disable-model-download` to the launch command, or set `"disable_model_download": true` in `config.txt`. Existing files remain usable, while missing checkpoints and optional feature models produce a clear error instead of accessing the network. Fooocus will use the requested checkpoint, a compatible previous default, or another installed checkpoint. The older `--disable-preset-download` option only disables preset downloads and still allows required support files to be downloaded.
-
-After Fooocus 2.1.60, you will also have `run_anime.bat` and `run_realistic.bat`. They are different model presets (and require different models, but they will be automatically downloaded). [Check here for more details](https://github.com/lllyasviel/Fooocus/discussions/679).
-
-After Fooocus 2.3.0 you can also switch presets directly in the browser. Keep in mind to add these arguments if you want to change the default behavior:
-* Use `--disable-preset-selection` to disable preset selection in the browser.
-* Use `--always-download-new-model` to download missing models on preset switch. Default is fallback to `previous_default_models` defined in the corresponding preset, also see terminal output.
-
-![image](https://github.com/lllyasviel/Fooocus/assets/19834515/d386f817-4bd7-490c-ad89-c1e228c23447)
-
-If you already have these files, you can copy them to the above locations to speed up installation.
-
-Note that if you see **"MetadataIncompleteBuffer" or "PytorchStreamReader"**, then your model files are corrupted. Please download models again.
-
-Below is a test on a relatively low-end laptop with **16GB System RAM** and **6GB VRAM** (Nvidia 3060 laptop). The speed on this machine is about 1.35 seconds per iteration. Pretty impressive – nowadays laptops with 3060 are usually at very acceptable price.
-
-![image](https://github.com/lllyasviel/Fooocus/assets/19834515/938737a5-b105-4f19-b051-81356cb7c495)
-
-Besides, recently many other software report that Nvidia driver above 532 is sometimes 10x slower than Nvidia driver 531. If your generation time is very long, consider download [Nvidia Driver 531 Laptop](https://www.nvidia.com/download/driverResults.aspx/199991/en-us/) or [Nvidia Driver 531 Desktop](https://www.nvidia.com/download/driverResults.aspx/199990/en-us/).
-
-Note that the minimal requirement is **4GB Nvidia GPU memory (4GB VRAM)** and **8GB system memory (8GB RAM)**. This requires using Microsoft’s Virtual Swap technique, which is automatically enabled by your Windows installation in most cases, so you often do not need to do anything about it. However, if you are not sure, or if you manually turned it off (would anyone really do that?), or **if you see any "RuntimeError: CPUAllocator"**, you can enable it here:
-
-<details>
-<summary>Click here to see the image instructions. </summary>
-
-![image](https://github.com/lllyasviel/Fooocus/assets/19834515/2a06b130-fe9b-4504-94f1-2763be4476e9)
-
-**And make sure that you have at least 40GB free space on each drive if you still see "RuntimeError: CPUAllocator" !**
-
-</details>
-
-Please open an issue if you use similar devices but still cannot achieve acceptable performances.
-
-Note that the [minimal requirement](#minimal-requirement) for different platforms is different.
-
-See also the common problems and troubleshoots [here](troubleshoot.md).
-
-### Switching from Fooocus to this fork
-
-1. open a terminal in your Fooocus folder (the one with your config.txt)
-2. execute `git status`. You should see the following:
-    ```
-    On branch main
-    Your branch is up to date with 'origin/main'.
-    
-    nothing to commit, working tree clean
-    ```
-    If not, execute `git reset --hard origin/main` and check `git status` again.
-3. execute
-    ```
-    git remote set-url origin https://github.com/mashb1t/Fooocus.git
-    git reset --hard origin/main
-    git pull
-    ```
-6. activate your venv (not necessary when installed from 7z) and update your python packages depending on your environment (7z, venv, conda, etc.)
-
-   Example for Windows (7z): `..\python_embeded\python.exe -m pip install -r "requirements_versions.txt"`
-8. start Fooocus either by opening the run.bat or corresponding entrypoint (same as before)
-
-OR
-
-Windows: download the [7z file](#download), extract it and run `run.bat`. You may want to copy over already downloaded checkpoints / LoRAs / etc.
+See [Windows installation](#windows-installation) above. Keep other Fooocus installations separate. Share the existing model folder through `Modellordner.txt`.
 
 ### Colab
 
@@ -956,3 +908,5 @@ Or `run_realistic.bat` as
 For practical translation, you may create your own file like `Fooocus/language/jp.json` or `Fooocus/language/cn.json` and then use flag `--language jp` or `--language cn`. Apparently, these files do not exist now. **We need your help to create these files!**
 
 Note that if no `--language` is given and at the same time `Fooocus/language/default.json` exists, Fooocus will always load `Fooocus/language/default.json` for translation. By default, the file `Fooocus/language/default.json` does not exist.
+
+</details>

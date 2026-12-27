@@ -197,29 +197,38 @@ Compare and external API jobs do not use **After generation**.
   subject image alone, or a scene followed by the subject image. Use CPP 1265 or 1307.
   The Style Reference LoRA uses the normal Krea Image Prompt workflow.
 
+**Z-Image Turbo ControlNet limitation.** The Lite ControlNet offered in Model Downloads can apply guidance at the wrong layers with CPP 1265 and 1307. Ordinary Z-Image text generation is unaffected. See [the upstream correction](https://github.com/leejet/stable-diffusion.cpp/pull/2752).
+
 ### CPP 1265 on Windows
 
 [CPP 1265](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1265-7138cbe)
 is the default for CUDA 12 and optional Vulkan. The runtime folders are
-`cuda-1265` and `vulkan-1265`. Keep them separate. The launcher prefers these
-folders automatically. A device check also loads the isolated C API helper
-and checks its commit and exported functions without opening a checkpoint.
+`cuda-1265` and `vulkan-1265`. Keep them separate. The launcher prefers a complete 1265 folder, then a complete 1307 folder.
+An explicit version switch never silently substitutes another version. A
+device check loads the isolated C API helper, checks its commit and exported
+functions, and reports the optional Fooocus Inpaint companion separately.
+These checks do not open a checkpoint or generate an image.
+
+The companion has its own version and may live in a different runtime folder.
+Performance records identify its use separately. Compare the same editing
+engine when evaluating two versions. On a fresh installation without the
+optional classic preview decoders, Fooocus uses the model's RGB projection
+where available. The final image still uses its usual VAE.
 
 ```powershell
 .\Start-CPP.bat --check
 .\Start-CPP.bat
 ```
 
-For an existing installation, close Forward and extract the matching
-`Fooocus-Forward-CPP-1265-CUDA-Sync.zip` or `Fooocus-Forward-CPP-1265-VULKAN-Sync.zip`
-beside the launchers. Each offline update includes the application changes and
-one runtime. If you have only the small code sync, run
+For an existing portable installation, close Forward and extract
+`Fooocus-Forward-Komplett-Sync.zip` beside the launchers. This small update
+keeps your installed runtime folders. If 1265 is missing, run
 `.\Start-CPP.bat --install-cpp-1265` once. Vulkan users can substitute
 `Start-Vulkan.bat`. The installer verifies the release size and SHA-256.
 An existing 1265 test installation works without reinstalling.
 Ordinary startup does not download anything.
 
-Older `cuda` and `vulkan` folders remain usable if 1265 is absent. To select
+Older `cuda` and `vulkan` folders remain usable when no versioned folder is present. To select
 an older installation explicitly, set `FOOOCUS_CPP_RUNTIME=cuda` or
 `FOOOCUS_CPP_RUNTIME=vulkan` in the launch environment. The
 `--cpp-1265` switch still explicitly selects the new folder.
@@ -234,14 +243,11 @@ Model weights and NVIDIA components have separate terms.
 
 [Build 1307](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1307-0a45f1e)
 is a separate test runtime. Install the latest code sync next to the launchers.
-For the offline option, extract `Fooocus-Forward-CPP-1307-CUDA-Sync.zip` there
-instead. It includes the same application files plus `cuda-1307`. Keep your
-existing `cuda-1265` folder. For Vulkan use the corresponding VULKAN archive
-and `Start-Vulkan.bat`. The 1307 offline update does not include 1265.
+Keep your existing `cuda-1265` folder. For Vulkan use `Start-Vulkan.bat`
+with the same options and keep your `vulkan-1265` folder.
 
-If you only have the small sync, use `.\Start-CPP.bat --install-cpp-1307`
-once to download the verified runtime. Skip this download if you extracted
-the 1307 offline ZIP. From PowerShell in the launcher folder, check the device
+If 1307 is missing, use `.\Start-CPP.bat --install-cpp-1307`
+once to download the verified runtime. Skip this download if the folder is already present. From PowerShell in the launcher folder, check the device
 and library before opening the UI.
 
 ```powershell

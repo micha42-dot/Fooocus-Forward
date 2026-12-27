@@ -306,6 +306,28 @@ class TestSpeed(unittest.TestCase):
         with patch.dict(os.environ, FOOOCUS_CPP_SPECTRUM='turbo'):
             self.assertEqual(self.req.spectrum_options(), dict(warmup=10, window=2, flex=0., stop=.666667))
 
+    def test_cuda_experiments_cannot_leak_into_vulkan_or_cpu(self):
+        from types import SimpleNamespace
+        import numpy as np
+        mask = np.full((896, 1152), 255, np.uint8)
+        companion = replace(self.req, init_image=np.zeros((896, 1152, 3), np.uint8),
+                            mask=mask, fooocus=SimpleNamespace(mode='detail'))
+        experiments = dict(FOOOCUS_CPP_LINEAR='i8', FOOOCUS_CPP_QUANT='q8_0', FOOOCUS_CPP_UNBATCH='1',
+                           FOOOCUS_CPP_CONV_DIRECT='vae-off', FOOOCUS_CPP_SPEED='sage-spectrum')
+        for device in ('vulkan', 'cpu'):
+            with self.subTest(device=device), patch.dict(os.environ, FOOOCUS_CPP_DEVICE=device):
+                key, plain = prepare(self.file, self.req, False, False)
+                with patch.dict(os.environ, experiments):
+                    self.assertEqual(prepare(self.file, self.req, False, False), (key, plain))
+                    for req in (self.req, companion, replace(self.req, xl_refiner=self.file, xl_switch=10)):
+                        args = req.arguments()
+                        self.assertFalse(set(args) & {'--linear-type', '--tensor-type-rules', '--batched-cfg',
+                                                      '--conv-direct', '--attn-type', '--cache-mode'})
+        with patch.dict(os.environ, experiments):
+            args = self.req.arguments()
+            self.assertTrue({'--linear-type', '--tensor-type-rules', '--batched-cfg',
+                             '--conv-direct', '--attn-type', '--cache-mode'} <= set(args))
+
     def test_linear_i8_is_orthogonal_and_gets_its_own_context(self):
         base, job = prepare(self.file, self.req, True, True)
         self.assertNotIn('linear_type', job['context'])

@@ -1774,8 +1774,12 @@ def worker(queue):
             progress(0)
             hide = job.disable_preview or job.black_out_nsfw or modules.config.default_black_out_nsfw
             renderer = args_manager.args.sd_cpp_inpaint if current.fooocus else cli
+
+            def track(child):
+                performance_metrics.track_renderer(child, inpaint=bool(current.fooocus))
+
             return sd_cpp.render(renderer, current, cancelled, progress, preview=None if hide else progress,
-                                 on_start=performance_metrics.track_renderer, warn=job.warn,
+                                 on_start=track, warn=job.warn,
                                  record_stage=performance_metrics.record_stage,
                                  record_counter=performance_metrics.record_counter)
 

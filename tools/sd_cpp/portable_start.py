@@ -61,9 +61,30 @@ if not (app / 'launch.py').is_file():
     raise SystemExit('Fooocus/launch.py fehlt. Das CPP-Paket neben run.bat entpacken.')
 if (options.version or options.install) and mode not in ('cuda', 'vulkan'):
     parser.error('Select CUDA or Vulkan for a versioned CPP runtime.')
+
+
+def runtime_files(device):
+    return ('sd-cli.exe', 'stable-diffusion.dll', f'ggml-{device}.dll', 'stable-diffusion.cpp.txt')
+
+
+def automatic_runtime(device):
+    """Prefer the stable pin. A code-only update can also encounter just the other build."""
+    if device == 'cpu':
+        return None
+    folders = [test / f'{device}-{v}' for v in versions]
+    present = [folder for folder in folders if folder.is_dir()]
+    for folder in present:
+        if all((folder / name).is_file() for name in runtime_files(device)):
+            if folder != present[0]:
+                print(f'[CPP runtime] Incomplete {present[0].name}. Using {folder.name}.')
+            return folder.name
+    # Keep the existing actionable error for an incomplete installation.
+    return present[0].name if present else None
+
+
 if mode == 'check':
     installed = [device for device in devices if (test / device / 'sd-cli.exe').is_file()
-                 or (device != 'cpu' and (test / (device + CPP_SUFFIX) / 'sd-cli.exe').is_file())]
+                 or automatic_runtime(device)]
     if not installed:
         raise SystemExit('Kein CPP-Paket gefunden. Standard ist CUDA.')
     codes = [subprocess.call([sys.executable, '-B', '-s', str(Path(__file__).resolve()), device, '--check'])
@@ -84,8 +105,8 @@ graphs = mode == 'cuda' and os.environ.get('FOOOCUS_CPP_GRAPHS') == '1'
 runtime = f'{mode}-{options.version}' if options.version else (
     os.environ.get('FOOOCUS_CPP_RUNTIME') if mode in ('cuda', 'vulkan') else None)
 # A versioned directory keeps the old CLI, its plug-ins and any custom build intact.
-if not runtime and not graphs and mode in ('cuda', 'vulkan') and (test / (mode + CPP_SUFFIX)).is_dir():
-    runtime = mode + CPP_SUFFIX
+if not runtime and not graphs:
+    runtime = automatic_runtime(mode)
 if runtime:
     import re
     if not re.fullmatch(mode + r'[\w\-]*', runtime):
@@ -99,7 +120,7 @@ selected = next((v for v in versions if runtime == f'{mode}-{v}'), None)
 if selected:
     CPP_VERSION, CPP_COMMIT = selected, versions[selected]
     os.environ['FOOOCUS_CPP_RUNTIME_TAG'] = CPP_COMMIT
-    for filename in ('stable-diffusion.dll', f'ggml-{mode}.dll', 'stable-diffusion.cpp.txt'):
+    for filename in runtime_files(mode):
         if not (cli.parent / filename).is_file():
             raise SystemExit(f'Incomplete CPP {CPP_VERSION} runtime: missing {cli.parent / filename}. Re-extract the package.')
     print(f'[CPP runtime] {CPP_VERSION} ({CPP_COMMIT}) in {runtime}.', flush=True)
@@ -108,6 +129,14 @@ else:
 if mode in ('cuda', 'vulkan') and not runtime and not graphs:
     print(f'[CPP runtime] Using existing {mode} folder. To upgrade, run '
           f'{"Start-CPP" if mode == "cuda" else "Start-Vulkan"}.bat --install-cpp-1265.')
+# A separate executable implements the optional Fooocus inpaint patch. Keep
+# it in its own directory, next to its matching ggml libraries.
+edit_folders = [cli.parent]
+if selected:
+    edit_folders.extend(test / f'{mode}-{v}' for v in versions if v != selected)
+edit_folders.append(test / mode)
+edit_cli = next((p / 'fooocus-cli.exe' for p in edit_folders if (p / 'fooocus-cli.exe').is_file()), None)
+
 os.chdir(app)
 sys.path.insert(0, str(app))
 os.environ['GRADIO_ANALYTICS_ENABLED'] = 'False'
@@ -138,18 +167,43 @@ def prepare_cuda(cli):
         os.environ['PATH'] = str(torch_lib) + os.pathsep + os.environ.get('PATH', '')
     hint = ('Bei fehlenden oder inkompatiblen CUDA-12-DLLs: cudart-sd-bin-win-cu12-x64.zip '
             f'aus dem sd.cpp-Release master-{CPP_VERSION}-{CPP_COMMIT} direkt in den Ordner {cli.parent.name} entpacken.')
-    # A previous portable install may keep NVIDIA's three CUDA DLLs next to the old CLI.
-    previous = test / 'cuda'
-    if selected and all((previous / name).is_file() for name in runtime):
-        os.environ['PATH'] += os.pathsep + str(previous)
-    for folder in (cli.parent, torch_lib, previous) if selected else (cli.parent, torch_lib):
+    for folder in (cli.parent, torch_lib):
         if all((folder / name).is_file() for name in runtime):
             print('[CUDA] Laufzeit gefunden:', folder, flush=True)
-            break
-    else:
-        import shutil
-        if not all(shutil.which(name) for name in runtime):
-            raise SystemExit(hint)
+            return hint
+    if selected:
+        # Never put another runtime's ggml libraries on PATH. Expose only
+        # NVIDIA's three DLLs via process-lifetime hard links on the same drive.
+        import atexit
+        import tempfile
+        previous = [test / f'cuda-{v}' for v in versions if v != selected] + [test / 'cuda']
+        for folder in previous:
+            if not all((folder / name).is_file() for name in runtime):
+                continue
+            links = None
+            try:
+                links = tempfile.TemporaryDirectory(prefix='.cpp-cuda-', dir=test, ignore_cleanup_errors=True)
+                for name in runtime:
+                    os.link(folder / name, Path(links.name) / name)
+            except OSError as error:
+                if links is not None:
+                    links.cleanup()
+                if folder != test / 'cuda':
+                    print(f'[CUDA] Cannot isolate CUDA libraries from {folder}: {error}')
+                    continue
+                # Preserve the old portable layout on filesystems without
+                # hard links. Never expose a different versioned build.
+                print(f'[CUDA] Warning: hard links unavailable. Using legacy {folder} last on PATH.')
+                os.environ['PATH'] = os.environ.get('PATH', '') + os.pathsep + str(folder)
+            else:
+                # The CPP helper registers its exit handler later and stops first.
+                atexit.register(links.cleanup)
+                os.environ['PATH'] = links.name + os.pathsep + os.environ.get('PATH', '')
+            print('[CUDA] Laufzeit gefunden:', folder, flush=True)
+            return hint
+    import shutil
+    if not all(shutil.which(name) for name in runtime):
+        raise SystemExit(hint)
     return hint
 
 
@@ -164,7 +218,25 @@ def check_device(cli, mode, hint):
     if devices.returncode or not matches:
         print((devices.stderr + devices.stdout)[-1200:])
         raise SystemExit(f'sd-cli erkennt kein {expected} (Exit 0x{devices.returncode & 0xFFFFFFFF:08X}). {hint}')
-    print(f'[{mode.upper()}] sd-cli:', matches[0], flush=True)
+    print(f'[{mode.upper()}] {cli.stem}:', matches[0], flush=True)
+
+
+def check_companion(path):
+    if not path:
+        print('[CPP] Optional Fooocus Inpaint companion not installed.')
+        return
+    print(f'[CPP] Fooocus Inpaint companion: {path}')
+    try:
+        version = subprocess.run([str(path), '--version'], cwd=path.parent, capture_output=True,
+                                 timeout=30, encoding='utf-8', errors='replace')
+        reported = (version.stdout + version.stderr).strip()
+        if version.returncode or 'fooocus-inpaint-1' not in reported or '999f489' not in reported:
+            print(f'[CPP] Warning: unrecognized optional Inpaint companion ({reported[:180]}).')
+            return
+        print(f'[CPP] Inpaint version: {reported[:180]}')
+        check_device(path, mode, 'Check the Inpaint companion and its local libraries.')
+    except (OSError, subprocess.TimeoutExpired, SystemExit) as exc:
+        print(f'[CPP] Warning: optional Inpaint companion check failed: {exc}')
 
 
 if mode == 'cuda' or options.check or selected == TEST_VERSION:
@@ -200,6 +272,7 @@ if options.check or selected == TEST_VERSION:
             raise SystemExit(f'CPP {CPP_VERSION} C API check failed. Check the DLLs and helper. ' + result.stderr[-500:])
         print(f'[CPP] C API {CPP_COMMIT} OK.')
     if options.check:
+        check_companion(edit_cli)
         raise SystemExit(0)
 
 use_mmap = mode == 'cuda' and not options.no_mmap
@@ -477,12 +550,7 @@ print('IP-Adapter:', data['path_controlnet'])
 sys.argv = [str(app / 'launch.py'), '--sd-cpp', str(cli), '--disable-model-download',
             '--disable-analytics', '--performance-log', 'vergleich.jsonl', '--performance-run-label', label,
             '--temp-path', str(test / 'Temp')]
-edit_cli = cli.with_name('fooocus-cli.exe')
-if not edit_cli.is_file() and selected == TEST_VERSION:
-    edit_cli = test / (mode + CPP_SUFFIX) / 'fooocus-cli.exe'
-if not edit_cli.is_file():
-    edit_cli = test / mode / 'fooocus-cli.exe'
-if edit_cli.is_file():
+if edit_cli:
     sys.argv.extend(['--sd-cpp-inpaint', str(edit_cli)])
     print('Fooocus Inpaint (CPP):', data['path_inpaint'])
 import torch

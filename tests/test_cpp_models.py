@@ -432,6 +432,46 @@ class CppModels(unittest.TestCase):
                     self.assertIs(env['yield_result'].call_args.args[1], source)
                 env['save_and_log'].assert_not_called()
 
+    def test_companion_measurements_identify_the_executable_even_in_mixed_jobs(self):
+        import hashlib
+        from modules import performance_metrics as metrics
+        job, env = self.worker()
+        env['performance_metrics'] = metrics
+        companion = self.root / 'vulkan-1265' / 'fooocus-cli.exe'
+        companion.parent.mkdir()
+        companion.write_bytes(b'companion')
+        env['args_manager'].args.sd_cpp_inpaint = companion
+        digest = hashlib.sha256(companion.read_bytes()).hexdigest()
+        label = 'vulkan-vulkan-1307'
+        companion_label = 'fooocus-inpaint-' + digest[:12]
+        edit = replace(self.req, fooocus=SimpleNamespace(mode='detail'))
+
+        def render(cli, req, *args, on_start, **kwargs):
+            on_start(SimpleNamespace(args=[str(cli), '--private-argument']))
+            return np.zeros((64, 64, 3), np.uint8)
+
+        for requests, expected in (((self.req,), label), ((edit, edit), 'vulkan-' + companion_label),
+                                   ((self.req, edit), label + '+' + companion_label),
+                                   ((edit, self.req), label + '+' + companion_label)):
+            generation = object.__new__(metrics.GenerationMetrics)
+            generation.memory = None
+            record = generation.record = dict(label=label, counters={}, configuration={})
+            with (patch.object(metrics, 'current_metrics', return_value=generation),
+                  patch.object(sd_cpp, 'render', side_effect=render), patch('builtins.print') as output):
+                for req in requests:
+                    env['render_cpp_pass'](job, self.cli, req, None, 0, 100, 'test')
+            self.assertEqual(record['label'], expected)
+            if edit in requests:
+                self.assertEqual(record['configuration']['cpp_inpaint_companion_folder'], 'vulkan-1265')
+                self.assertEqual(record['configuration']['cpp_inpaint_companion_sha256'], digest)
+                self.assertEqual(record['configuration']['cpp_launcher_label'], label)
+                self.assertEqual(record['counters']['cpp_inpaint_companion_calls'], requests.count(edit))
+                self.assertIn(digest, str(output.call_args_list))
+                self.assertNotIn(str(self.root), str(output.call_args_list))
+                self.assertNotIn('--private-argument', str(record))
+            else:
+                self.assertNotIn('cpp_inpaint_companion_sha256', record['configuration'])
+
     def test_seedvr_after_generation_receives_the_source_without_second_checkpoint(self):
         import modules
         from modules import flags, sd_cpp_downloads, sd_cpp_workflows

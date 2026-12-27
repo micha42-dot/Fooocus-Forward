@@ -260,7 +260,25 @@ def get_previewer(model):
     if vae_approx_filename in VAE_approx_models:
         VAE_approx_model = VAE_approx_models[vae_approx_filename]
     else:
-        sd = torch.load(vae_approx_filename, map_location='cpu', weights_only=True)
+        try:
+            sd = torch.load(vae_approx_filename, map_location='cpu', weights_only=True)
+        except FileNotFoundError:
+            # Portable installs can omit both preview networks. Project only
+            # the first sample, as in ldm_patched.utils.latent_visualization.
+            factors = getattr(model.model.latent_format, 'latent_rgb_factors', None)
+            missing = os.path.basename(vae_approx_filename)
+            if factors is None:
+                print(f'[Fooocus] Warning: {missing} missing and no RGB projection available. Preview disabled.')
+                return None
+            print(f'[Fooocus] {missing} missing. Using a projected latent preview.')
+            projection = np.asarray(factors, dtype=np.float32)
+
+            def projected_preview(x0, step, total_steps):
+                latent = x0[0].detach().cpu().float().numpy()
+                rgb = np.moveaxis(latent, 0, -1) @ projection
+                return ((rgb + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+
+            return projected_preview
         VAE_approx_model = VAEApprox()
         VAE_approx_model.load_state_dict(sd)
         del sd

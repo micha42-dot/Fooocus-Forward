@@ -1,7 +1,8 @@
-"""gr.Image() component."""
+"""Fooocus image inputs, previews and output galleries."""
 
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
 from typing import Any, Literal
@@ -472,6 +473,45 @@ class Image(
         ):  # If an externally hosted image, don't convert to absolute path
             return input_data
         return str(utils.abspath(input_data))
+
+
+class Gallery(gradio.Gallery):
+    """Output galleries can serve saved images through the existing outputs allowlist."""
+
+    def make_temp_copy_if_needed(self, file_path):
+        from modules import config
+
+        path = Path(file_path).absolute()
+        target = path.resolve(strict=True)
+        formats = {'.png', '.jpeg', '.jpg', '.webp'}
+        if path.suffix.lower() not in formats or target.suffix.lower() not in formats or not target.is_file():
+            raise ValueError('Expected a local gallery image.')
+
+        # Temporary originals may be removed immediately after the final UI
+        # update (--disable-image-log). Gradio must keep its own copy of those.
+        session = Path(config.temp_path).absolute()
+        if path.is_relative_to(session) and target.is_relative_to(session.resolve()):
+            return super().make_temp_copy_if_needed(file_path)
+
+        outputs = Path(os.path.abspath(config.path_outputs))
+        if not (path.is_relative_to(outputs) and target.is_relative_to(outputs.resolve())):
+            raise ValueError('Gallery image is outside the configured output and session folders.')
+
+        # Gradio 3 inserts the name directly into /file={name}. Preserve the
+        # configured path for linked output roots. Never mark originals as temp.
+        return str(path).replace('%', '%25').replace('#', '%23').replace('?', '%3F')
+
+    def postprocess(self, y):
+        # A later batch update can still contain an earlier, now deleted file.
+        results = []
+        for item in y or ():
+            try:
+                results.extend(super().postprocess([item]))
+            except FileNotFoundError:
+                image = item[0] if isinstance(item, (tuple, list)) else item
+                if not isinstance(image, (str, Path)) or Path(image).exists():
+                    raise
+        return results
 
 
 all_components = []

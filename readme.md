@@ -2,25 +2,25 @@
 
 Generate and edit images locally with Fooocus and [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). Choose **SDXL, SD 1.5, FLUX.2 Klein 4B, FLUX.3 Image Klein, Z-Image Turbo or Krea 2 Turbo** under **Base Model**. The Windows package uses NVIDIA CUDA 12 by default. A separate Vulkan add-on supports compatible AMD, Intel and NVIDIA GPUs.
 
-[Release notes](docs/release-0.9.11.md) · [Installation](#windows-installation) · [Model folders](#local-model-and-lora-folders) · [Editing and backend guide](docs/local-backends.md) · [Credits and licenses](docs/credits.html)
+[Release notes](docs/release-0.9.12.md) · [Installation](#windows-installation) · [Model folders](#local-model-and-lora-folders) · [Editing and backend guide](docs/local-backends.md) · [Credits and licenses](docs/credits.html)
 
-## Download 0.9.11 Experimental
+## Download 0.9.12 Experimental
 
 | What you need | Download | Where to extract |
 | --- | --- | --- |
-| New Windows x64 installation | [Windows CUDA 12](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-0.9.11-Experimental-Windows-CUDA12-x64.zip) | A new folder. Includes the shared application and CPP 1265. |
-| Update an existing portable Forward installation | [Small update ZIP](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-Komplett-Sync.zip) | Close Forward, extract beside `Start-CPP.bat`, allow replacement and refresh the browser after restarting. |
-| Add Vulkan | [Optional Vulkan package](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.11-experimental/Fooocus-Forward-0.9.11-Experimental-Windows-Vulkan-Optional-x64.zip) | Merge with the main package from the same release. |
+| New Windows x64 installation | [Windows CUDA 12](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.12-experimental/Fooocus-Forward-0.9.12-Experimental-Windows-CUDA12-x64.zip) | A new folder. Includes the shared application and CPP 1265. |
+| Update an existing portable Forward installation | [Small update ZIP](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.12-experimental/Fooocus-Forward-Komplett-Sync.zip) | Close Forward, extract beside `Start-CPP.bat`, allow replacement and refresh the browser after restarting. |
+| Add Vulkan | [Optional Vulkan package](https://github.com/micha42-dot/Fooocus-Forward/releases/download/v0.9.12-experimental/Fooocus-Forward-0.9.12-Experimental-Windows-Vulkan-Optional-x64.zip) | Merge with the main package from the same release. |
 | Python for a fresh installation | [python_embeded.7z](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) | Beside the launchers or one folder above. Reuse an existing compatible environment if available. |
 
-The small update keeps your installed runtimes, Python, models and outputs. A new installation also needs model weights. [All release files and SHA-256 checksums](https://github.com/micha42-dot/Fooocus-Forward/releases/tag/v0.9.11-experimental)
+The small update keeps your installed runtimes, Python, models and outputs. A new installation also needs model weights. [All release files and SHA-256 checksums](https://github.com/micha42-dot/Fooocus-Forward/releases/tag/v0.9.12-experimental)
 
 ### What's new
 
-- The Windows launchers prefer a complete **CPP 1265** installation and recognize **1307** when it is the only complete versioned runtime. An explicit `--cpp-1265` or `--cpp-1307` always selects the requested version or reports what is missing.
-- `--check` reports the optional Fooocus Inpaint companion separately. Performance records distinguish its runs from the selected main runtime.
-- Vulkan and CPU jobs ignore CUDA-only overrides for quantization, INT8 linear layers and CFG batching.
-- The built-in Fooocus engine can show a lightweight RGB preview when the optional preview weights are missing.
+- Both galleries now show saved PNG, JPEG and WebP files directly from your output folder. This avoids an extra copy of each saved image in the session folder.
+- If you delete an earlier result while a batch is running, the next gallery update skips that image and shows the remaining results.
+
+Unsaved results and grids can still use temporary storage. See [how Forward handles image files and history](docs/local-backends.md).
 
 ### Choose an engine
 
@@ -40,7 +40,7 @@ For a CUDA speed test, use **stable-diffusion.cpp** and generate two images. Loo
 **The Windows package requires a compatible Python environment, even when using stable-diffusion.cpp.**
 The Forward ZIP does not include Python. The interface runs on Python and the CUDA launcher reuses the CUDA libraries bundled with PyTorch.
 
-1. Download the [Windows CUDA 12 ZIP](#download-0911-experimental) and extract it into a new folder. Use the Windows package for the launchers. GitHub’s automatic source archives are for developers.
+1. Download the [Windows CUDA 12 ZIP](#download-0912-experimental) and extract it into a new folder. Use the Windows package for the launchers. GitHub’s automatic source archives are for developers.
 2. Choose one of the following options.
    - **Already using Fooocus Advanced?** Reuse your existing `python_embeded` folder. If you extract Forward into a new subfolder next to `python_embeded`, the launcher finds it one level up. No second download or copy is needed.
    - **New installation?** [Download python_embeded.7z from Fooocus Advanced](https://github.com/micha42-dot/Fooocus_Advanced/releases/download/Experimental/python_embeded.7z) (1.57 GB). Extract the archive into the folder containing `Start-CPP.bat`. You only need the Python archive from Advanced.
@@ -487,7 +487,7 @@ Speed A1111 scheme
 
 # Fooocus
 
-For current releases, see [Fooocus Forward downloads](#download-0911-experimental).
+For current releases, see [Fooocus Forward downloads](#download-0912-experimental).
 
 # Features
 

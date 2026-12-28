@@ -28,6 +28,13 @@ Open `Fooocus/outputs/<date>/log.html` for the latest results. Large days are
 split into pages of up to 250 entries or about 1 MiB. Use **Older** and
 **Latest** to move between pages. Keep the `log-*.html` files beside the images.
 
+The progress and final galleries display saved images directly from the
+configured output folder. Deleting a saved file removes it from future gallery
+loads. An open browser tab can still display pixels it has already loaded.
+History pages can retain the prompt and settings. Temporary results, including
+unsaved edits and grids, can still use the session folder. By default Forward
+cleans up completed sessions on the next launch.
+
 When you load a saved CPP text-to-image recipe with **After generation**,
 Forward restores the starting resolution before applying the saved upscale.
 Check the model, encoder, VAE and LoRAs if a file has moved. Supply original

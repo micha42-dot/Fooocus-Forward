@@ -1836,8 +1836,12 @@ with shared.gradio_root:
                         for i, backend in enumerate(sd_cpp.SPLIT_BACKENDS):
                             names = ['None', *sd_cpp_split.lora_choices(modules.config.lora_filenames, backend)]
                             count = modules.config.default_max_lora_number
-                            results.extend(gr.update(choices=names, value=name if name in names else 'None')
-                                           for name in current[i * count:(i + 1) * count])
+                            if current:
+                                results.extend(gr.update(choices=names, value=name if name in names else 'None')
+                                               for name in current[i * count:(i + 1) * count])
+                            else:
+                                # Converting adds a choice. Leave selections made while the job ran intact.
+                                results.extend(gr.update(choices=names) for _ in range(count))
                         return results
 
                     adapter_fields = z_loras[1::3] + flux_loras[1::3] + flux3_loras[1::3] + krea_loras[1::3]
@@ -2107,7 +2111,13 @@ with shared.gradio_root:
                         fal_convert_choice = gr.Dropdown(label='LoRA in models/loras (FLUX.2 / FLUX.3 / Z-Image / Krea 2 Turbo)',
                                                          choices=sd_cpp_lora_convert.split_lora_files(modules.config))
                         fal_convert_button = gr.Button('Convert for sd.cpp', size='sm')
-                        fal_convert_status = gr.Markdown('Choose a fal.ai LoRA and click Convert for sd.cpp.')
+                        fal_convert_status = gr.Textbox(label='Conversion result', interactive=False,
+                                                        placeholder='Choose a fal.ai LoRA and click Convert for sd.cpp.')
+                        fal_convert_path = gr.Textbox(label='Verified file path', interactive=False,
+                                                      show_copy_button=True, visible=False)
+                        fal_convert_choice.change(lambda: ('', gr.update(value='', visible=False)),
+                                                 outputs=[fal_convert_status, fal_convert_path],
+                                                 queue=False, show_progress=False)
 
                         def refresh_converter(current):
                             names = sd_cpp_lora_convert.split_lora_files(modules.config)
@@ -2121,33 +2131,25 @@ with shared.gradio_root:
                                        queue=False, show_progress=False)
 
                         def convert_fal_lora_clicked(name):
-                            if not name:
-                                return gr.update(), 'Select a LoRA first.'
+                            from tools.sd_cpp.convert_fal_lora_standalone import emit
+
                             try:
-                                source = sd_cpp_lora_convert.resolve(modules.config, name)
-                                target = source.with_name(source.stem + sd_cpp_lora_convert.SDCPP_SUFFIX
-                                                          + source.suffix)
-                                report = sd_cpp_lora_convert.convert(source, target)
-                            except FileExistsError:
-                                return gr.update(), 'The converted file already exists. Nothing was overwritten.'
-                            except (OSError, ValueError, ImportError) as error:
-                                return gr.update(), escape(f'Conversion failed. {error}')
-                            if not report['mapped']:
-                                return gr.update(), 'No fal.ai PEFT keys found. No copy was created.'
-                            status = (f'Created <code>{escape(target.name)}</code>. Renamed {report["mapped"]} keys, '
-                                      f'including {report["layerwise"]} text fusion keys. '
-                                      f'Left {len(report["unmapped"])} other keys unchanged. '
-                                      'Select the converted file under Models > LoRAs.')
-                            return refresh_converter(name), status
+                                status, target = sd_cpp_lora_convert.convert_selected(modules.config, name)
+                            except (OSError, ValueError, ImportError, RuntimeError) as error:
+                                status, target = f'Conversion failed. {error}', None
+                            emit(f'[LoRA converter] {status}')
+                            if target is None:
+                                return [status, gr.update(value='', visible=False),
+                                        *(gr.update() for _ in adapter_fields)]
+                            emit(f'[LoRA converter] Verified file: {target}')
+                            return [status, gr.update(value=str(target), visible=True),
+                                    *split_lora_updates()]
 
                         fal_convert_button.click(
                             convert_fal_lora_clicked,
-                            [fal_convert_choice], [fal_convert_choice, fal_convert_status],
-                            queue=True, show_progress=True).then(
-                            refresh_files_clicked, refresh_inputs, refresh_outputs,
-                            queue=False, show_progress=False).then(
-                            split_lora_updates, adapter_fields, adapter_fields,
-                            queue=False, show_progress=False)
+                            [fal_convert_choice],
+                            [fal_convert_status, fal_convert_path, *adapter_fields],
+                            queue=True, show_progress=True)
 
             with gr.Tab(label='Audio'):
                 play_notification = gr.Checkbox(label='Play notification after rendering', value=False)

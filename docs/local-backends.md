@@ -317,9 +317,20 @@ from `tools/sd_cpp` (`Konvertiere-fal-LoRA.bat` +
 `convert_fal_lora_standalone.py`) can be dropped into any LoRA folder: drag
 the trainer file onto the .bat or double-click and type its name. All three
 rewrite the prefix to the native names without touching tensor bytes and
-write a converted `(sd-cpp)` file. Select it under Models. The converter needs
-the bundled safetensors package. Refresh All Files includes nested family folders.
-Files without matching keys produce no output. Existing files are never replaced.
+write a converted `(sd-cpp)` file beside the original. The converter needs
+the bundled safetensors package. Files without matching keys produce no
+output. Existing files are never replaced.
+
+When more than one LoRA folder is configured, the converter shows the source
+folder beside each name. After conversion, **Verified file path** gives the
+full path of the copy. You can select the original again and click **Convert
+for sd.cpp** to locate an existing copy without overwriting it. Forward checks
+that the file is readable and the LoRA menu points to it. This does not test
+whether the adapter matches your model weights.
+
+Choose the matching **Base Model** and select the copy under **Models → LoRAs**.
+The converter only lists originals. If two libraries would supply different
+copies under the same relative name, use a unique source filename.
 
 **Train against the exact local variant.** fal.ai also offers *Base*
 trainers (FLUX.2 Klein 9B Base, FLUX.3 Klein Base) that train the pretrained

@@ -29,8 +29,10 @@ split into pages of up to 250 entries or about 1 MiB. Use **Older** and
 **Latest** to move between pages. Keep the `log-*.html` files beside the images.
 
 The progress and final galleries display saved images directly from the
-configured output folder. Deleting a saved file removes it from future gallery
-loads. An open browser tab can still display pixels it has already loaded.
+configured output folder. If the configured folder includes a hidden directory
+such as `.fooocus`, Forward sends the image inline because Gradio blocks file
+links to these paths. Neither method creates a session copy of a saved image.
+Deleting a saved file removes it from future gallery loads. An open browser tab can still display pixels it has already loaded.
 History pages can retain the prompt and settings. Temporary results, including
 unsaved edits and grids, can still use the session folder. By default Forward
 cleans up completed sessions on the next launch.

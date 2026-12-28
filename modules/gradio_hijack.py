@@ -476,14 +476,15 @@ class Image(
 
 
 class Gallery(gradio.Gallery):
-    """Output galleries can serve saved images through the existing outputs allowlist."""
+    """Serve saved images directly and keep Gradio handling for transient results."""
 
-    def make_temp_copy_if_needed(self, file_path):
+    @staticmethod
+    def _saved_image(file_path):
         from modules import config
 
         path = Path(file_path).absolute()
         target = path.resolve(strict=True)
-        formats = {'.png', '.jpeg', '.jpg', '.webp'}
+        formats = {'.png': 'png', '.jpeg': 'jpeg', '.jpg': 'jpeg', '.webp': 'webp'}
         if path.suffix.lower() not in formats or target.suffix.lower() not in formats or not target.is_file():
             raise ValueError('Expected a local gallery image.')
 
@@ -491,24 +492,38 @@ class Gallery(gradio.Gallery):
         # update (--disable-image-log). Gradio must keep its own copy of those.
         session = Path(config.temp_path).absolute()
         if path.is_relative_to(session) and target.is_relative_to(session.resolve()):
-            return super().make_temp_copy_if_needed(file_path)
+            return None
 
         outputs = Path(os.path.abspath(config.path_outputs))
         if not (path.is_relative_to(outputs) and target.is_relative_to(outputs.resolve())):
             raise ValueError('Gallery image is outside the configured output and session folders.')
 
+        # Gradio 3 rejects /file= requests even when just the configured output
+        # root contains a dot-prefixed folder. Send those results inline.
+        if any(part.startswith('.') for part in outputs.parts):
+            import base64
+
+            mime = formats[target.suffix.lower()]
+            encoded = base64.b64encode(target.read_bytes()).decode('ascii')
+            return {'name': path.name, 'data': f'data:image/{mime};base64,{encoded}', 'is_file': False}
+
         # Gradio 3 inserts the name directly into /file={name}. Preserve the
         # configured path for linked output roots. Never mark originals as temp.
-        return str(path).replace('%', '%25').replace('#', '%23').replace('?', '%3F')
+        name = str(path).replace('%', '%25').replace('#', '%23').replace('?', '%3F')
+        return {'name': name, 'data': None, 'is_file': True}
 
     def postprocess(self, y):
-        # A later batch update can still contain an earlier, now deleted file.
         results = []
         for item in y or ():
+            image, caption = item if isinstance(item, (tuple, list)) else (item, None)
             try:
-                results.extend(super().postprocess([item]))
+                saved = self._saved_image(image) if isinstance(image, (str, Path)) else None
+                if saved is None:
+                    results.extend(super().postprocess([item]))
+                else:
+                    results.append(saved if caption is None else [saved, caption])
             except FileNotFoundError:
-                image = item[0] if isinstance(item, (tuple, list)) else item
+                # A batch update can still contain a result deleted since the last update.
                 if not isinstance(image, (str, Path)) or Path(image).exists():
                     raise
         return results
